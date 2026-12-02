@@ -1,7 +1,7 @@
-// Hy4 flash resident across the two cards and the APU (docs/PLAN-hy4-flash.md): the Hy4 counterpart of
+// Hy4 flash resident across the two cards and the APU (DESIGN.md, "Hy4 flash"): the Hy4 counterpart of
 // Glm5ResidentModel, on model/hy4.hpp.
 //
-// card 0: the embedding and its layers; card 1: its layers and the head; each layer's dense weights (bf16), its
+// card 0: the embedding and its layers; card 1: its layers and the head; each layer's dense weights (fp8), its
 // paged attention rows / window rings, and its hot routed experts (e4m3) on its card; the cold experts on the APU
 // (Hy4ApuExperts: one channel per card, device-ordered flags, no host waits; one compact bf16 latent row per token
 // crosses to the APU, one fp32 latent row per token comes back). Two steps in flight: card 0 runs step k + 1 while

@@ -1,5 +1,5 @@
 // Hy4 flash (hy_v4_flash, tencent/Hy4-flash-FP8): configuration, device weights, per-sequence state, the Engram
-// store and the layer forward (docs/PLAN-hy4-flash.md).
+// store and the layer forward (DESIGN.md, "Hy4 flash").
 //
 // The architecture, as transformers' modeling_hy_v4_flash.py has it (PR #50903, the oracle in tools/ref/hy4_oracle):
 // 42 layers of hc_mult = 4 identity hyper-connection streams (DeepSeek-V4's pre-mix without the Sinkhorn comb; post

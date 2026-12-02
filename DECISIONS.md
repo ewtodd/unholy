@@ -1884,5 +1884,5 @@ at its bandwidth (~185 GB/s, 109 us per matrix call; the bench: 7 experts x 3 ro
 a layer for it. A placement made from the same prompts' routing (--routing-log, in-sample): 77-82% on the cards, 45.3
 ms a step (49.9), 58.2 tok/s mean (53.5); the owner's production log does not fit these prompts (50.5 ms). So the
 hot set's fit to the workload is worth ~10%: the next lever is a per-conversation expert cache (swaps within a
-layer's slots, the APU holding every expert: 84 GB in NVFP4, fits; fp8's 168 GB does not, it would need two-way
+layer's slots, the APU holding every expert: 84 GB in NVFP4, fits; fp8's 149 GB does not, it would need two-way
 swaps).

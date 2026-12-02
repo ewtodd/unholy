@@ -450,7 +450,7 @@ int serve_glm5(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only
       eos);
 }
 
-// Hy4 flash, the FP8 release (docs/PLAN-hy4-flash.md): make_hy4_plan places the layers and experts, Hy4ResidentModel
+// Hy4 flash, the FP8 release (DESIGN.md, "Hy4 flash"): make_hy4_plan places the layers and experts, Hy4ResidentModel
 // runs them, text::hy4_chat_format(). The Engram pack (tools/ref/hy4_engram_pack.py) from --engram (default: the
 // model directory's sibling hy4-flash-engram). Prefix snapshots hold a slot's window rings (~18 MB). --experts-gguf
 // FILE: the routed experts in NVFP4 from AngelSlim's SPARK-4Bit GGUF. --spec-drafts N: the DFly2 drafter. Images

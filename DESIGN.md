@@ -1,9 +1,11 @@
 # unholy — design
 
-A vertical serving engine for **DeepSeek-V4-Flash** on one machine, `son-of-anton`:
-two Radeon AI PRO R9700 (gfx1201, 32 GB each) and the Strix Halo iGPU (gfx1151, ~124 GB
-GTT carved from the 128 GB LPDDR5X the host also runs from). C++20 + HIP, no Python at
-runtime, packaged with nix on the TheRock ROCm 10 SDK.
+A vertical serving engine for three models on one machine, `son-of-anton`: DeepSeek-V4-Flash-VE
+(**DeepSeek-V4-Flash**, llm-mode `ds4`), **GLM-5.3-Flash** (llm-mode `glm`) and **Hy4 flash**
+(llm-mode `hy4`). One llm-mode serves at a time. The machine has two Radeon AI PRO R9700
+(gfx1201, 32 GB each) and the Strix Halo iGPU (gfx1151, ~124 GB GTT carved from the 128 GB
+LPDDR5X the host also runs from). C++20 + HIP, no Python at runtime, packaged with nix on
+the TheRock ROCm 10 SDK.
 
 `STATUS.md` holds the live state and measured numbers; `DECISIONS.md` holds dated decisions
 with their evidence. This file is the target and the shape of the system.
@@ -216,6 +218,57 @@ anything at ~3 bits loses something. Order:
   (dsv4-engine DECISIONS 2026-10-08 fourth).
 - Long context: needle retrieval at 128k/256k/512k; concurrency: N streams vs N serial
   runs of the same requests must give the same outputs (greedy, same batch composition).
+
+## Hy4 flash
+
+The third model is Tencent's `tencent/Hy4-flash-FP8`, served by llm-mode `hy4` when the owner selects
+it. The owner asked for a working version at about the quality of DeepSeek-V4-Flash-VE and GLM-5.3-Flash,
+faster, for several users at 1M tokens of context, and set a gate before a hy4 mode: speculative decoding
+and vision had to work, and decode had to reach at least 20 tok/s. It is the model in production now.
+The first version served the release as it is, FP8 experts and all, so the owner judged the model and not
+a quantization of it.
+
+Shape (from transformers' `modeling_hy_v4_flash.py`, PR #50903): 42 layers of gated MLA with four identity
+hyper-connection streams. Thirty layers slide over 512 keys; twelve indexed layers select 2048 positions
+through a compressed indexer once the context passes 2048 tokens. The routed MoE has 512 experts, 16 active
+per token, on a 1536-wide latent projection; four layers (1, 11, 21, 31) add Engram n-gram memories. The
+checkpoint also carries a five-layer DFly2 drafter and a SigLIP2 vision tower. The FP8 release is 287 GB,
+of which 127 GB are the Engram tables in bf16. The dense fp8 weights stay fp8 on the cards and the kernels
+dequantize bf16(w * s), the oracle's arithmetic; routed experts are e4m3 with bf16 128x128 scales (148.6 GB).
+
+Placement follows the same shape as the other two models, with the split at layer 20: card 0 holds the
+embedding and its layers, card 1 its layers and the head. Each layer's dense weights, bf16 attention rows
+(paged for the indexed layers, a 512-row ring per slot for the window layers) and hot routed experts stay
+on its card; the cold experts live on the APU. One compact bf16 latent row per token crosses to the APU and
+one fp32 latent row per token returns, with device-side flags instead of host waits, and two steps in
+flight. The hot set is chosen from `data/expert_profile_hy4_mixed.txt`, half the owner's traffic and half
+code; `--routing-log` makes the picks of earlier runs half of the placement and adds each run's picks
+every ten minutes and at exit, so the placement follows the served traffic.
+
+The release's FP8 experts are the quality choice and the owner's preference. AngelSlim's SPARK-4Bit NVFP4
+build loads its experts straight from a GGUF into 84 GB instead of 149 GB, with 94% of the routing on the
+cards in the test plan; production serves NVFP4 for speed, while speed work targets FP8. Against the
+oracle on code at 1024 tokens, FP8 is at the noise floor (KL 5.7e-3, top-1 97.3%), NVFP4 at 2.72e-2 /
+95.9%, AngelSlim's Q4_K_M at 2.31e-2 / 95.7% and MXFP4 at 3.59e-2 / 94.7%. The Engram tables stay on
+the NVMe as a packed 61 GB set of e4m3 codes with one bf16 scale per 96-value row, exactly the values
+transformers reads. A pool of 64 readers fetches a step's rows (one read per memory, position and head)
+while the earlier layers run; a layer waits on a device-side flag only for its own memory's rows.
+
+DFly2 is the checkpoint's stateless five-layer drafter: five drafts per step, each attending to the target's
+KV rows at target layer 25 + 4 i and to the block's own rows. A draft is verified while the product of the
+drafter's probabilities for it and the drafts before it holds, at least 0.2 with NVFP4 experts and 0.4 with
+FP8 ones; rejected drafts roll back the window rings, indexer tails and Engram history. For few query rows
+the attention splits its keys over up to sixteen workgroups and merges the partial softmax states, so a
+decode step is not spent streaming indexer picks through one workgroup. Images are preprocessed bit-exactly
+as transformers' processor does, encoded by the vision tower on the APU at request parse time, and placed
+by the model's three-plane M-RoPE; the rows replace the image pads' embeddings.
+
+Validation is against the transformers implementation of the release, layer-streamed on one R9700
+(`tools/ref/hy4_oracle`). The oracle's own bf16 path differs from its fp32 twin by KL 5.83e-3 and top-1
+98.06% at 1024 tokens, and by 6.11e-2 / 94.59% at 4096; this is the noise floor, not a target to beat.
+The engine's full forward at 1024 tokens is 5.82e-3 / 97.29% against the oracle, with the same
+per-position profile at 4096. The DFly2 drafts match an independent PyTorch implementation, and greedy
+decoding gives the same tokens with drafts as without.
 
 ## Donors (and their licenses; credited in the README)
 
