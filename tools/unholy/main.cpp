@@ -114,7 +114,7 @@ int usage() {
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
                "                    [--reclaim-scratch 0|1] [--exact 0|1] [--engram DIR]\n"
-               "                    [--experts-gguf FILE | --apu-experts-gguf FILE [--expert-cache N]]\n");
+               "                    [--experts-gguf FILE | --apu-experts-gguf FILE [--expert-cache N]] [--tp2 0|1]\n");
   return 2;
 }
 
@@ -201,6 +201,7 @@ struct Options {
   long long kv_tokens = 0;
   int prefix_snapshots = -1;  // -1: the model's default (DSV4 128, GLM 32)
   int expert_cache = 0;       // Hy4: --expert-cache N spare fp8 slots per card for the per-conversation expert cache
+  bool tp2 = false;           // Hy4: --tp2 1, both cards on every layer (docs/PLAN-hy4-tp2.md)
   std::string snapshot_dir;
   int disk_snapshots = 0;
   int spec_drafts = 0;
@@ -460,7 +461,8 @@ int serve_glm5(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only
 // FILE: the routed experts in NVFP4 from AngelSlim's SPARK-4Bit GGUF; --apu-experts-gguf FILE: only the APU's cold
 // experts from it, the cards keeping the release's fp8 for theirs; with it, --expert-cache N: the per-conversation
 // expert cache (N spare slots per card; engine/expert_cache.hpp), the cards' fp8 copies following the conversations
-// served. --spec-drafts N: the DFly2 drafter. Images
+// served. --tp2 1: both cards on every layer, each with its half (docs/PLAN-hy4-tp2.md). --spec-drafts N: the DFly2
+// drafter. Images
 // (--vision, on by default): the vision tower on the APU, transformers' HYV4Flash processor layout. --routing-log FILE:
 // the expert picks of the runs that used it are half of the placement (the other half --profile's), and this run
 // adds its own every 10 minutes and at exit, so the hot experts follow the traffic over restarts.
@@ -502,6 +504,7 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   pin.nvfp4_apu_only = apu_only;
   if (o.expert_cache > 0 && !apu_only) throw std::runtime_error("--expert-cache needs --apu-experts-gguf");
   pin.expert_cache_spares = o.expert_cache;
+  pin.tp2 = o.tp2;
   const char* formats = !gk ? "FP8" : apu_only ? "FP8 on the cards, NVFP4 (GGUF) on the APU" : "NVFP4 (GGUF)";
   pin.usage = engine::load_usage_profile(o.profile, c.n_layers, c.n_experts);
   // --routing-log: the counts earlier runs saved, half of the placement; this run adds its own to the file.
@@ -629,6 +632,7 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--experts-gguf") o.experts_gguf = v;
     else if (a == "--apu-experts-gguf") o.apu_experts_gguf = v;
     else if (a == "--expert-cache") o.expert_cache = std::stoi(v);
+    else if (a == "--tp2") o.tp2 = v != "0" && v != "off" && v != "false";
     else if (a == "--profile") o.profile = v, o.profile_set = true;
     else if (a == "--routing-log") o.routing_log = v;
     else if (a == "--host") o.scfg.host = v;

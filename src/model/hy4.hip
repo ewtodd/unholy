@@ -213,6 +213,81 @@ struct LoadCtx {
     slices.push_back(std::move(s));
     items.push_back({&slices.back(), dst});
   }
+  // TP2's halves of a linear [out][in]: rows [r0, r0 + n) or columns [c0, c0 + n). fp8 slices keep their 128x128
+  // block scales (the cuts fall on block edges); a column slice is cut out of the whole tensor after run()'s upload.
+  struct Cut {
+    DevTensor src;
+    void* dst;
+    size_t rows, src_pitch, offset, width;  // bytes
+  };
+  std::vector<Cut> cuts;
+  static constexpr int kBlock = 128;
+  Hy4Linear linear_rows(const std::string& prefix, int r0, int n, bool* deq_needed) {
+    Hy4Linear l;
+    const TensorInfo& t = ck.at(prefix + ".weight");
+    if (t.shape.size() != 2 || r0 < 0 || r0 + n > t.shape[0]) throw std::runtime_error(prefix + ": bad row slice");
+    l.out = n;
+    l.in = int(t.shape[1]);
+    const size_t in = size_t(l.in);
+    *deq_needed = false;
+    if (t.dtype == DType::BF16) {
+      l.w = alloc(size_t(n) * in * 2, DType::BF16, {n, l.in});
+      slice(prefix + ".weight", in * 2, size_t(r0), size_t(n), l.w.ptr);
+      return l;
+    }
+    if (t.dtype != DType::F8_E4M3) throw std::runtime_error(prefix + ": unsupported dtype " + dtype_name(t.dtype));
+    if (r0 % kBlock || n % kBlock) throw std::runtime_error(prefix + ": fp8 row slice off the scale blocks");
+    const TensorInfo& s = ck.at(prefix + ".weight_scale_inv");
+    if (s.dtype != DType::BF16 || s.shape.size() != 2) throw std::runtime_error(prefix + ": fp8 without block scales");
+    const size_t sc = size_t(s.shape[1]);
+    DevTensor w8 = alloc(size_t(n) * in, DType::F8_E4M3, {n, l.in});
+    DevTensor s8 = alloc(size_t(n / kBlock) * sc * 2, DType::BF16, {n / kBlock, int64_t(sc)});
+    slice(prefix + ".weight", in, size_t(r0), size_t(n), w8.ptr);
+    slice(prefix + ".weight_scale_inv", sc * 2, size_t(r0 / kBlock), size_t(n / kBlock), s8.ptr);
+    if (keep_fp8) {
+      l.w8 = std::move(w8);
+      l.s8 = std::move(s8);
+      set_tab(l);
+    } else {
+      deq.push_back({std::move(w8), std::move(s8), nullptr});
+      l.w = alloc(size_t(n) * in * 2, DType::BF16, {n, l.in});
+      *deq_needed = true;
+    }
+    return l;
+  }
+  Hy4Linear linear_cols(const std::string& prefix, int c0, int n) {
+    Hy4Linear l;
+    const TensorInfo& t = ck.at(prefix + ".weight");
+    if (t.shape.size() != 2 || c0 < 0 || c0 + n > t.shape[1]) throw std::runtime_error(prefix + ": bad column slice");
+    l.out = int(t.shape[0]);
+    l.in = n;
+    const size_t out = size_t(l.out), full = size_t(t.shape[1]);
+    if (t.dtype == DType::BF16) {
+      l.w = alloc(out * size_t(n) * 2, DType::BF16, {l.out, n});
+      cuts.push_back({upload(prefix + ".weight"), l.w.ptr, out, full * 2, size_t(c0) * 2, size_t(n) * 2});
+      return l;
+    }
+    if (t.dtype != DType::F8_E4M3 || !keep_fp8)
+      throw std::runtime_error(prefix + ": a column slice needs the fp8 weights kept (or bf16)");
+    if (c0 % kBlock || n % kBlock || out % kBlock)
+      throw std::runtime_error(prefix + ": fp8 column slice off the blocks");
+    const TensorInfo& s = ck.at(prefix + ".weight_scale_inv");
+    if (s.dtype != DType::BF16 || s.shape.size() != 2) throw std::runtime_error(prefix + ": fp8 without block scales");
+    const size_t sc = size_t(s.shape[1]);
+    l.w8 = alloc(out * size_t(n), DType::F8_E4M3, {l.out, n});
+    l.s8 = alloc((out / kBlock) * size_t(n / kBlock) * 2, DType::BF16, {int64_t(out / kBlock), n / kBlock});
+    cuts.push_back({upload(prefix + ".weight"), l.w8.ptr, out, full, size_t(c0), size_t(n)});
+    cuts.push_back({upload(prefix + ".weight_scale_inv"), l.s8.ptr, out / kBlock, sc * 2, size_t(c0 / kBlock) * 2,
+                    size_t(n / kBlock) * 2});
+    set_tab(l);
+    return l;
+  }
+  void set_tab(Hy4Linear& l) {
+    const void* p[2] = {l.w8.ptr, l.s8.ptr};
+    l.tab = rt::DeviceBuffer(dev, sizeof p);
+    rt::DeviceGuard g(dev);
+    UH_CHECK(hipMemcpy(l.tab.data(), p, sizeof p, hipMemcpyHostToDevice));
+  }
   void run(hipStream_t st, std::vector<Hy4Linear*> deq_dst) {
     rt::DeviceGuard g(dev);
     if (!items.empty()) {
@@ -231,9 +306,13 @@ struct LoadCtx {
       Hy4Linear& l = *deq_dst[i];
       k::hy4_dequant_fp8(deq[i].q.p<uint8_t>(), deq[i].s.p<uint16_t>(), l.w.p<uint16_t>(), l.out, l.in, st);
     }
+    for (const Cut& c : cuts)
+      UH_CHECK(hipMemcpy2DAsync(c.dst, c.width, static_cast<const uint8_t*>(c.src.ptr) + c.offset, c.src_pitch,
+                                c.width, c.rows, hipMemcpyDeviceToDevice, st));
     UH_CHECK(hipStreamSynchronize(st));
     deq.clear();
     slices.clear();
+    cuts.clear();  // the whole tensors the column slices came from
   }
 };
 
@@ -308,6 +387,30 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
     l = lc.linear(name);
     if (fp8) deq.push_back(&l);
   };
+  // TP2: this card's heads and halves (Hy4LoadOptions::tp_shard).
+  const bool tp = opt.tp_shard >= 0;
+  const int H = c.heads(layer);
+  if (tp && (opt.tp_shard > 1 || H % 2)) throw std::runtime_error(p + ": TP2 shard 0 or 1 of an even head count");
+  const int Hh = tp ? H / 2 : H, h0 = tp ? opt.tp_shard * Hh : 0;
+  w.heads = Hh;
+  const auto rows = [&](Hy4Linear& l, const std::string& name, int per_head) {  // the card's heads' rows
+    if (!tp) return lin(l, name);
+    bool d = false;
+    l = lc.linear_rows(name, h0 * per_head, Hh * per_head, &d);
+    if (d) deq.push_back(&l);
+  };
+  const auto half_rows = [&](Hy4Linear& l, const std::string& name) {  // a gate or up projection's half
+    if (!tp) return lin(l, name);
+    const int n = int(ck.at(name + ".weight").shape[0]) / 2;
+    bool d = false;
+    l = lc.linear_rows(name, opt.tp_shard * n, n, &d);
+    if (d) deq.push_back(&l);
+  };
+  const auto half_cols = [&](Hy4Linear& l, const std::string& name, int per_head) {  // per_head 0: half the columns
+    if (!tp) return lin(l, name);
+    const int n = per_head ? Hh * per_head : int(ck.at(name + ".weight").shape[1]) / 2;
+    l = lc.linear_cols(name, opt.tp_shard * n, n);
+  };
   if (opt.load_dense) {
     lc.f32(p + "hc_attn_layer.hc_pre.hc_fn", w.hc_attn_fn);
     lc.f32(p + "hc_attn_layer.hc_pre.hc_base", w.hc_attn_base);
@@ -319,15 +422,25 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
     lc.bf16(p + "post_attention_layernorm.weight", w.post_norm);
     const std::string a = p + "self_attn.";
     lin(w.q_a, a + "q_a_proj");
-    lin(w.q_b, a + "q_b_proj");
+    rows(w.q_b, a + "q_b_proj", c.nope + c.rope);
     lin(w.kv_a, a + "kv_a_proj_with_mqa");
-    lin(w.gate, a + "linear_gate");
-    lin(w.o, a + "o_proj");
+    rows(w.gate, a + "linear_gate", c.v_dim);
+    half_cols(w.o, a + "o_proj", c.v_dim);
     lc.bf16(a + "q_a_layernorm.weight", w.q_a_norm);
     lc.bf16(a + "kv_a_layernorm.weight", w.kv_a_norm);
     lc.bf16(a + "post_proj_norm.weight", w.post_proj_norm);
-    lc.f32(a + "learnable_sink_param", w.sinks);
-    lc.bf16(a + "kv_b_proj.weight", kv_b);
+    if (tp) {  // the card's heads' sinks and kv_b rows
+      w.sinks = lc.alloc(size_t(Hh) * 4, DType::F32, {Hh});
+      lc.slice(a + "learnable_sink_param", 4, size_t(h0), size_t(Hh), w.sinks.ptr);
+      const TensorInfo& kb = ck.at(a + "kv_b_proj.weight");
+      if (kb.dtype != DType::BF16 || kb.shape.size() != 2) throw std::runtime_error(a + "kv_b_proj: expected bf16");
+      const int per = c.nope + c.v_dim;
+      kv_b = lc.alloc(size_t(Hh) * per * size_t(kb.shape[1]) * 2, DType::BF16, {int64_t(Hh) * per, kb.shape[1]});
+      lc.slice(a + "kv_b_proj.weight", size_t(kb.shape[1]) * 2, size_t(h0) * per, size_t(Hh) * per, kv_b.ptr);
+    } else {
+      lc.f32(a + "learnable_sink_param", w.sinks);
+      lc.bf16(a + "kv_b_proj.weight", kv_b);
+    }
     if (w.sparse) {
       const std::string ip = a + "compressed_indexer.";
       lin(w.idx_q, ip + "query_projection");
@@ -340,18 +453,18 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
       lc.f32(ip + "key_norm.weight", w.idx_knorm);
     }
     if (w.dense) {
-      lin(w.gate_p, m + "gate_proj");
-      lin(w.up_p, m + "up_proj");
-      lin(w.down_p, m + "down_proj");
+      half_rows(w.gate_p, m + "gate_proj");
+      half_rows(w.up_p, m + "up_proj");
+      half_cols(w.down_p, m + "down_proj", 0);
       lc.bf16(m + "post_fc2_norm.weight", w.post_mlp_norm);
     } else {
       lin(w.router, m + "gate");
       lc.f32(m + "gate.e_score_correction_bias", w.router_bias);
       lin(w.pre_expert, m + "routed_expert_down_proj");
       lin(w.post_expert, m + "routed_expert_up_proj");
-      lin(w.sh_gate, m + "shared_experts.gate_proj");
-      lin(w.sh_up, m + "shared_experts.up_proj");
-      lin(w.sh_down, m + "shared_experts.down_proj");
+      half_rows(w.sh_gate, m + "shared_experts.gate_proj");
+      half_rows(w.sh_up, m + "shared_experts.up_proj");
+      half_cols(w.sh_down, m + "shared_experts.down_proj", 0);
       lc.bf16(m + "combine_output_norm.weight", w.combine_norm);
     }
     if (w.engram >= 0) {
@@ -566,7 +679,7 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
   }
   lc.run(st, deq);
   if (kv_b) {  // the absorbed attention's per-head weights; the original is dropped
-    const int H = c.heads(layer), dn = c.nope, dv = c.v_dim, r = c.kv_lora;
+    const int H = Hh, dn = c.nope, dv = c.v_dim, r = c.kv_lora;  // this card's heads
     if (kv_b.shape.size() != 2 || kv_b.shape[0] != int64_t(H) * (dn + dv) || kv_b.shape[1] != r)
       throw std::runtime_error(p + "kv_b_proj: unexpected shape");
     w.w_ukT = lc.alloc(size_t(H) * r * dn * 2, DType::BF16, {H, r, dn});
@@ -686,19 +799,29 @@ Hy4DflyWeights load_hy4_dfly(const Checkpoint& ck, const Hy4Config& c, int dev, 
   return w;
 }
 
-size_t hy4_dense_layer_bytes(const Checkpoint& ck, const Hy4Config& c, int layer, bool dense_fp8) {
+size_t hy4_dense_layer_bytes(const Checkpoint& ck, const Hy4Config& c, int layer, bool dense_fp8, bool tp_half) {
   const std::string p = kPrefix + "layers." + std::to_string(layer) + ".";
+  // The tensors TP2 splits between the cards (load_hy4_layer's rows / half_rows / half_cols, the sinks and kv_b).
+  const auto split = [](const std::string& n) {
+    for (const char* s : {"q_b_proj", "linear_gate", "o_proj", "kv_b_proj", "learnable_sink_param", "gate_proj",
+                          "up_proj", "down_proj"})
+      if (n.find(s) != std::string::npos && n.find("routed_expert") == std::string::npos &&
+          n.find("indexer") == std::string::npos)
+        return true;
+    return false;
+  };
   size_t b = 0;
   for (const auto& t : ck.tensors()) {
     if (t.name.compare(0, p.size(), p) != 0) continue;
     if (t.name.find(".mlp.experts.") != std::string::npos) continue;
     if (t.name.find("multi_head_embedding") != std::string::npos || t.name.find("lookup_table") != std::string::npos)
       continue;
+    const size_t div = tp_half && split(t.name) ? 2 : 1;
     if (t.name.find("_scale_inv") != std::string::npos) {
-      if (dense_fp8) b += t.nbytes;  // kept with their fp8 linears
+      if (dense_fp8) b += t.nbytes / div;  // kept with their fp8 linears
       continue;
     }
-    b += t.dtype == DType::F8_E4M3 && !dense_fp8 ? t.nbytes * 2 : t.nbytes;  // (kv_b: split, original dropped)
+    b += (t.dtype == DType::F8_E4M3 && !dense_fp8 ? t.nbytes * 2 : t.nbytes) / div;  // (kv_b: split, original dropped)
   }
   (void)c;
   return b;

@@ -9,7 +9,7 @@
 //                [--probes 4096,32768,131072,524288] [--decode-steps 8] [--every 8] [--out FILE]
 //                [--decode-tokens 1,2,4,8]
 //   Hy4 flash also: [--engram DIR] [--experts-gguf F | --apu-experts-gguf F [--expert-cache N]] [--routing-log F]
-//                   [--card-margin-gb G]
+//                   [--card-margin-gb G] [--tp2 0|1]
 //
 // --out FILE: every decode step's logits (fp32, in order), for comparing builds.
 // --decode-tokens: the probes' steps take K consecutive tokens each (logits for all K: what a speculative verify
@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
   std::string engram_dir, experts_gguf, apu_experts_gguf, routing_log;  // Hy4 flash
   int expert_cache = 0;
   double card_margin_gb = 2.0;
+  bool tp2 = false;
   std::vector<int> probes = {4096, 32768, 131072, 524288}, step_tokens = {1};
   int ctx = 524288, chunk = 4096, dsteps = 8, every = 8;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
     else if (a == "--routing-log") routing_log = v;
     else if (a == "--expert-cache") expert_cache = std::stoi(v);
     else if (a == "--card-margin-gb") card_margin_gb = std::stod(v);
+    else if (a == "--tp2") tp2 = v != "0";
     else if (a == "--probes" || a == "--decode-tokens") {
       auto& list = a == "--probes" ? probes : step_tokens;
       list.clear();
@@ -121,6 +123,7 @@ int main(int argc, char** argv) {
       pin.nvfp4 = bool(gguf);
       pin.nvfp4_apu_only = apu_only;
       pin.expert_cache_spares = expert_cache;
+      pin.tp2 = tp2;
       const auto plan = engine::make_hy4_plan(pin);
       std::printf("%s", plan.summary().c_str());
       auto hm = std::make_unique<engine::Hy4ResidentModel>(*hc, *ck, engram_dir, plan, geo, chunk, max_seq, 8, 0, false,

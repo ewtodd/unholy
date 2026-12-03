@@ -28,6 +28,7 @@
 #include "gufo/json.hpp"
 #include "kernels/exl3_moe.hpp"
 #include "kernels/hy4.hpp"
+#include "kernels/tp.hpp"
 #include "kernels/moe_dispatch.hpp"
 #include "model/dsv4.hpp"
 #include "model/forward_ref.hpp"
@@ -78,6 +79,7 @@ struct Hy4Linear {
 
 struct Hy4LayerWeights {
   int layer = 0;
+  int heads = 0;  // attention heads held here: the layer's, or (TP2) half of them
   bool sparse = false, dense = false;
   int engram = -1;
   DevTensor hc_attn_fn, hc_attn_base, hc_attn_scale, hc_ffn_fn, hc_ffn_base, hc_ffn_scale;  // f32
@@ -105,6 +107,8 @@ struct Hy4LayerWeights {
   bool nv = false;            // routed experts in NVFP4 from a GGUF build (tables as mx: [w1, w3, w2] x [codes, scales])
   rt::DeviceBuffer resident;  // uint8 [E]
   int n_resident = 0;
+  rt::DeviceBuffer resident_union;  // TP2: uint8 [E] on either card (the dispatch of the card that sends the APU half)
+  int n_union = 0;
   const uint8_t* const* gu_w() const { return tab.as<const uint8_t* const>(); }
   const uint16_t* const* gu_s(int E) const { return tab.as<const uint16_t* const>() + E; }
   const uint8_t* const* dn_w(int E) const { return tab.as<const uint8_t* const>() + 2 * E; }
@@ -124,6 +128,10 @@ struct Hy4LoadOptions {
   const Checkpoint* experts_gguf = nullptr;  // NVFP4 routed experts from a GGUF build (AngelSlim's SPARK-4Bit)
   Uploader* up = nullptr;
   Uploader* experts_up = nullptr;  // for experts_gguf (null: one per call)
+  // TP2 (docs/PLAN-hy4-tp2.md): this card's half, 0 or 1 (-1: the whole layer): heads [k H/2, (k + 1) H/2) of q_b,
+  // the output gate, kv_b, the sinks and o_proj's columns; half the rows of the shared expert's (or the dense MLP's)
+  // gate and up and half the columns of its down. Needs dense_fp8 (column slices of a dequantized linear are not done).
+  int tp_shard = -1;
 };
 Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int layer, int dev, hipStream_t st,
                                const Hy4LoadOptions& opt = {});
@@ -138,7 +146,9 @@ Hy4HeadWeights load_hy4_head(const Checkpoint& ck, const Hy4Config& c, int dev, 
                              bool head = true);
 
 // Device bytes of a layer's dense part as loaded (fp8 dequantized; kv_b also split per head), and of one expert.
-size_t hy4_dense_layer_bytes(const Checkpoint& ck, const Hy4Config& c, int layer, bool dense_fp8 = true);
+// tp_half: one TP2 shard's bytes (the split linears halved, the rest whole).
+size_t hy4_dense_layer_bytes(const Checkpoint& ck, const Hy4Config& c, int layer, bool dense_fp8 = true,
+                             bool tp_half = false);
 enum class Hy4ExpertFormat : uint8_t { Fp8, Mxfp4, Nvfp4 };
 size_t hy4_expert_bytes(const Hy4Config& c, Hy4ExpertFormat f = Hy4ExpertFormat::Fp8);
 
@@ -255,14 +265,23 @@ size_t hy4_scratch_bytes(const Hy4Config& c, int max_tokens, int max_seq);
 
 // Embedding into the hc streams: x [T][hc][dim] bf16.
 void hy4_embed(const Hy4Config& c, const Hy4HeadWeights& h, const int32_t* ids, uint16_t* x, int T, hipStream_t st);
+// TP2 (docs/PLAN-hy4-tp2.md): this card's exchange with the other card (kernels/tp.hpp) and the count of exchanges it
+// has enqueued (both cards make the same ones in the same order, two per layer).
+struct Hy4Tp {
+  kernels::TpExchange ex;
+  uint32_t seq = 0;
+};
 // One layer for the whole batch; x [T][hc][dim] updated in place. Routed experts this device does not hold run
-// through `remote` (required if any are missing).
+// through `remote` (required if any are missing, unless tp).
+// tp: the layer's weights are this card's half (Hy4LoadOptions::tp_shard); the attention and FFN outputs are
+// all-reduced with the other card, so x stays the same on both. The routed experts neither card holds go to the APU
+// from one card only: the one given `remote` for this layer (the other passes null and adds nothing for them).
 // defer: the layer's last step (its FFN output normed and added to the streams) is left to the next layer's first
 // kernel, which then gets this layer as `pending` (on the same scratch, with no Engram lookup in between: the next
 // layer must not have one). Until then x lacks this layer's FFN output.
 void hy4_layer_forward(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& cache, const Hy4Scratch& s,
                        uint16_t* x, const Hy4Batch& b, hipStream_t st, RemoteExperts* remote = nullptr,
-                       const Hy4LayerWeights* pending = nullptr, bool defer = false);
+                       const Hy4LayerWeights* pending = nullptr, bool defer = false, Hy4Tp* tp = nullptr);
 // x [T][hc][dim] -> logits f32 [T][vocab] (hyper-head, norm, the fp32 LM head).
 // hn_out (optional): the normed rows the LM head reads [T][dim] (DFly2's target hidden states).
 void hy4_head_forward(const Hy4Config& c, const Hy4HeadWeights& h, const Hy4Scratch& s, const uint16_t* x, int T,

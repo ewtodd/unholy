@@ -157,25 +157,40 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
     cache[size_t(L)] = model::hy4_cache_bytes(c, c.is_sparse(L), in.geo.max_slots, in.geo.num_pages, in.dfly);
     total += dense[size_t(L)] + cache[size_t(L)];
   }
-  pl.layer_card.assign(size_t(c.n_layers), 1);
-  size_t acc = 0;
-  for (int L = 0; L < c.n_layers; ++L) {
-    const size_t b = dense[size_t(L)] + cache[size_t(L)];
-    if (acc + b / 2 > total / 2) break;
-    pl.layer_card[size_t(L)] = 0;
-    acc += b;
+  if (in.tp2) {  // both cards hold every layer: their halves of it, its whole KV; layer_card: who sends its APU half
+    pl.tp2 = true;
+    pl.layer_card.resize(size_t(c.n_layers));
+    for (int L = 0; L < c.n_layers; ++L) {
+      pl.layer_card[size_t(L)] = L % 2;
+      const size_t half = model::hy4_dense_layer_bytes(ck, c, L, true, true);
+      for (int kc = 0; kc < 2; ++kc) {
+        pl.dense[kc] += half;
+        pl.cache[kc] += cache[size_t(L)];
+      }
+    }
+    pl.dense[0] += ck.at("model.embed_tokens.weight").nbytes;
+    pl.dense[1] += ck.at("model.embed_tokens.weight").nbytes;  // card 1 embeds its own copy of the step's rows
+  } else {
+    pl.layer_card.assign(size_t(c.n_layers), 1);
+    size_t acc = 0;
+    for (int L = 0; L < c.n_layers; ++L) {
+      const size_t b = dense[size_t(L)] + cache[size_t(L)];
+      if (acc + b / 2 > total / 2) break;
+      pl.layer_card[size_t(L)] = 0;
+      acc += b;
+    }
+    if (const char* e = std::getenv("UNHOLY_HY4_CARD1_FIRST")) {  // experiments: card 1's first layer
+      const int first = std::atoi(e);
+      if (first < 1 || first >= c.n_layers) throw std::runtime_error("UNHOLY_HY4_CARD1_FIRST: out of range");
+      for (int L = 0; L < c.n_layers; ++L) pl.layer_card[size_t(L)] = L < first ? 0 : 1;
+    }
+    for (int L = 0; L < c.n_layers; ++L) {
+      const int kc = pl.layer_card[size_t(L)];
+      pl.dense[kc] += dense[size_t(L)];
+      pl.cache[kc] += cache[size_t(L)];
+    }
+    pl.dense[0] += ck.at("model.embed_tokens.weight").nbytes;
   }
-  if (const char* e = std::getenv("UNHOLY_HY4_CARD1_FIRST")) {  // experiments: card 1's first layer
-    const int first = std::atoi(e);
-    if (first < 1 || first >= c.n_layers) throw std::runtime_error("UNHOLY_HY4_CARD1_FIRST: out of range");
-    for (int L = 0; L < c.n_layers; ++L) pl.layer_card[size_t(L)] = L < first ? 0 : 1;
-  }
-  for (int L = 0; L < c.n_layers; ++L) {
-    const int kc = pl.layer_card[size_t(L)];
-    pl.dense[kc] += dense[size_t(L)];
-    pl.cache[kc] += cache[size_t(L)];
-  }
-  pl.dense[0] += ck.at("model.embed_tokens.weight").nbytes;
   pl.dense[1] += ck.at("lm_head.weight").nbytes + ck.at("model.norm.weight").nbytes;
   if (in.dfly) {  // the drafter on card 1: weights + the embedding table, scratch, hidden-state rings, head rows
     const int reqs = std::max(in.geo.max_slots, 1);
@@ -188,7 +203,8 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
     pl.scratch[kc] = model::hy4_scratch_bytes(c, in.max_tokens, in.max_seq) +
                      size_t(in.max_tokens) * c.hc * c.dim * 2 + size_t(in.max_tokens) * 16 +
                      size_t(in.geo.max_slots) * in.geo.max_pages_per_seq * 4 +
-                     (kc == 1 ? size_t(logit_rows) * (c.vocab * 4 + size_t(c.hc) * c.dim * 2) : 0);
+                     (kc == 1 ? size_t(logit_rows) * (c.vocab * 4 + size_t(c.hc) * c.dim * 2) : 0) +
+                     (in.tp2 ? 2 * size_t(in.max_tokens) * c.dim * 2 : 0);  // TP2: the two exchange buffers
     const size_t used = pl.dense[kc] + pl.cache[kc] + pl.scratch[kc] + in.card_margin;
     const size_t free = info(pl.card[kc]).free_bytes;
     if (used > free) throw std::runtime_error("plan: card " + std::to_string(kc) + " cannot hold its dense layers");
@@ -220,12 +236,28 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
     double sum = 0;
     for (double v : in.usage[size_t(L)]) sum += v;
     for (int e = 0; e < c.n_experts; ++e)
-      cands[pl.layer_card[size_t(L)]].push_back({in.usage[size_t(L)][size_t(e)] / sum, L, e});
+      cands[in.tp2 ? 0 : pl.layer_card[size_t(L)]].push_back({in.usage[size_t(L)][size_t(e)] / sum, L, e});
     layers_moe += 1.0;
   }
   pl.on_card.assign(size_t(c.n_layers), std::vector<uint8_t>(size_t(c.n_experts), 0));
   double mass_cards = 0;
-  for (int kc = 0; kc < 2; ++kc) {
+  if (in.tp2) {  // one pool over all layers; each pick to the card with fewer of its layer's (even expert work)
+    pl.expert_card.assign(size_t(c.n_layers), std::vector<int8_t>(size_t(c.n_experts), -1));
+    std::vector<int> count[2] = {std::vector<int>(size_t(c.n_layers), 0), std::vector<int>(size_t(c.n_layers), 0)};
+    std::stable_sort(cands[0].begin(), cands[0].end(), [](const Cand& a, const Cand& b) { return a.share > b.share; });
+    for (const auto& cd : cands[0]) {
+      const size_t L = size_t(cd.layer);
+      int kc = count[0][L] <= count[1][L] ? 0 : 1;
+      if (pl.experts[kc] + eb > pl.budget[kc]) kc = 1 - kc;
+      if (pl.experts[kc] + eb > pl.budget[kc]) continue;
+      pl.experts[kc] += eb;
+      ++count[kc][L];
+      pl.on_card[L][size_t(cd.expert)] = 1;
+      pl.expert_card[L][size_t(cd.expert)] = int8_t(kc);
+      mass_cards += cd.share;
+    }
+  }
+  for (int kc = 0; kc < 2 && !in.tp2; ++kc) {
     std::stable_sort(cands[kc].begin(), cands[kc].end(), [](const Cand& a, const Cand& b) { return a.share > b.share; });
     for (const auto& cd : cands[kc]) {
       if (pl.experts[kc] + eb > pl.budget[kc]) continue;
@@ -265,7 +297,7 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
 size_t hy4_snapshot_bytes(const model::Hy4Config& c, const Plan& p, int kc) {
   size_t b = 0;
   for (int L = 0; L < c.n_layers; ++L)
-    if (p.layer_card[size_t(L)] == kc) b += c.is_sparse(L) ? size_t(c.idx_pool) * c.idx_dim * 2
+    if (p.tp2 || p.layer_card[size_t(L)] == kc) b += c.is_sparse(L) ? size_t(c.idx_pool) * c.idx_dim * 2
                                                            : size_t(k::kHy4Window) * k::kHy4Row * 2;
   return (b + 4095) / 4096 * 4096;
 }
@@ -304,7 +336,7 @@ struct Hy4CacheOp {
 __global__ void hy4_cache_apply_kernel(const Hy4CacheOp* ops, int n) {
   for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) {
     const Hy4CacheOp o = ops[i];
-    if (o.admit)
+    if (o.admit && o.tab)  // (no table: a TP2 union mask)
       for (int j = 0; j < 4; ++j) o.tab[size_t(j) * size_t(o.n_experts) + size_t(o.expert)] = o.part[j];
     o.resident[o.expert] = uint8_t(o.admit);
   }
@@ -364,11 +396,12 @@ void Hy4ResidentModel::start_expert_cache(const std::vector<std::vector<double>>
     moe[size_t(L)] = 1;
     layer_card[size_t(L)] = plan_.layer_card[size_t(L)];
     for (size_t e = 0; e < plan_.on_card[size_t(L)].size(); ++e)
-      if (plan_.on_card[size_t(L)][e]) resident_card[size_t(L)][e] = layer_card[size_t(L)];
+      if (plan_.tp2) resident_card[size_t(L)][e] = plan_.expert_card[size_t(L)][e];
+      else if (plan_.on_card[size_t(L)][e]) resident_card[size_t(L)][e] = layer_card[size_t(L)];
   }
   const std::vector<int> spare_slots{cache_->spares, cache_->spares};
   cache_->policy = std::make_unique<ExpertCachePolicy>(resident_card, moe, prior, spare_slots, c_.n_active,
-                                                       /*every_card=*/false, o, layer_card);
+                                                       /*every_card=*/plan_.tp2, o, layer_card);
   for (int kc = 0; kc < 2; ++kc)
     if (cache_->policy->total_slots(kc) != int(cache_->slots[kc].size()))
       throw std::logic_error("hy4: the expert cache's slots and the policy's differ");
@@ -509,6 +542,57 @@ void Hy4ResidentModel::publish_cache_swaps(int kc, uint64_t ticket) {
   UH_CHECK_LAUNCH();
 }
 
+// TP2: both cards' filled swaps at once, at the start of step `ticket`: on the swapping card the candidate's table and
+// residency, the victim's residency; on both cards the union of experts the APU-sending card dispatches by (so the
+// candidate stops going to the APU and the victim starts, at the same step as the swapping card's change).
+void Hy4ResidentModel::publish_cache_swaps_tp2(uint64_t ticket) {
+  Cache& ch = *cache_;
+  Hy4CacheOp* ops[2] = {ch.ops[0][ticket % 2], ch.ops[1][ticket % 2]};
+  int n[2] = {0, 0};
+  const auto op = [&](int kc, model::Hy4LayerWeights& w, uint8_t* mask, int expert, int admit,
+                      const void* const* part) {
+    Hy4CacheOp& o = ops[kc][n[kc]++];
+    o = Hy4CacheOp{};
+    o.tab = part ? w.tab.as<void*>() : nullptr;
+    o.resident = mask;
+    if (part)
+      for (int j = 0; j < 4; ++j) o.part[j] = const_cast<void*>(part[j]);
+    o.expert = expert;
+    o.n_experts = c_.n_experts;
+    o.admit = admit;
+  };
+  {
+    std::lock_guard lk(ch.mu);
+    for (int kc = 0; kc < 2; ++kc)
+      while (!ch.ready[kc].empty() && std::max(n[0], n[1]) + 4 <= Cache::kMaxOps) {
+        const ExpertCachePolicy::Swap s = ch.ready[kc].front();
+        ch.ready[kc].pop_front();
+        ch.policy->published(s, ticket);
+        const size_t li = size_t(ch.layer_index[size_t(s.layer)]), lo = size_t(ch.layer_index[size_t(s.out_layer)]);
+        model::Hy4LayerWeights& win = card_[kc].w[li];
+        model::Hy4LayerWeights& wout = card_[kc].w[lo];
+        op(kc, win, win.resident.as<uint8_t>(), s.expert, 1, ch.slots[kc][size_t(s.slot)].part);
+        op(kc, wout, wout.resident.as<uint8_t>(), s.out_expert, 0, nullptr);
+        ++win.n_resident;
+        --wout.n_resident;
+        for (int j = 0; j < 2; ++j) {
+          model::Hy4LayerWeights& uin = card_[j].w[li];
+          model::Hy4LayerWeights& uout = card_[j].w[lo];
+          op(j, uin, uin.resident_union.as<uint8_t>(), s.expert, 1, nullptr);
+          op(j, uout, uout.resident_union.as<uint8_t>(), s.out_expert, 0, nullptr);
+          ++uin.n_union;
+          --uout.n_union;
+        }
+      }
+  }
+  for (int kc = 0; kc < 2; ++kc) {
+    if (n[kc] == 0) continue;
+    rt::DeviceGuard g(card_[kc].dev);
+    hy4_cache_apply_kernel<<<1, 256, 0, card_[kc].st>>>(ch.ops_dev[kc][ticket % 2], n[kc]);
+    UH_CHECK_LAUNCH();
+  }
+}
+
 Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Checkpoint& ck,
                                    const std::string& engram_dir, const Plan& plan, const model::CacheGeometry& geo,
                                    int max_tokens, int max_seq, int max_logit_rows, int snapshots, bool mxfp4,
@@ -531,7 +615,7 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
     if (!tl) throw std::runtime_error("hy4: config has no dfly_target_kv_layers");
     for (const auto& e : tl->items()) {
       const int L = int(e.as_double());
-      if (L < 0 || L >= c.n_layers || plan.layer_card[size_t(L)] != 1)
+      if (L < 0 || L >= c.n_layers || (!plan.tp2 && plan.layer_card[size_t(L)] != 1))
         throw std::runtime_error("hy4: DFly2's target layers must be on card 1");
       dfly_layer[size_t(L)] = 1;
     }
@@ -558,22 +642,44 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
     cd.pos3 = rt::DeviceBuffer(cd.dev, size_t(max_tokens) * 3 * 4);
     cd.tables = rt::DeviceBuffer(cd.dev, size_t(geo.max_slots) * geo.max_pages_per_seq * 4);
   }
+  if (plan.tp2)  // the cards pull each other's partials (kernels/tp.hpp)
+    for (int kc = 0; kc < 2; ++kc) {
+      rt::DeviceGuard g(card_[kc].dev);
+      const hipError_t e = hipDeviceEnablePeerAccess(card_[1 - kc].dev, 0);
+      if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) UH_CHECK(e);
+      (void)hipGetLastError();
+    }
   for (int L = 0; L < c.n_layers; ++L) {
-    const int kc = plan.layer_card[size_t(L)];
-    Card& cd = card_[kc];
-    {
+    // The layer split: the layer on its card; TP2: on both, each with its half and its own hot experts.
+    for (int kc = 0; kc < 2; ++kc) {
+      if (!plan.tp2 && kc != plan.layer_card[size_t(L)]) continue;
+      Card& cd = card_[kc];
       rt::DeviceGuard g(cd.dev);
+      std::vector<uint8_t> mine;
+      if (plan.tp2) {
+        mine.resize(size_t(c.n_experts));
+        for (int e = 0; e < c.n_experts; ++e) mine[size_t(e)] = plan.expert_card[size_t(L)][size_t(e)] == kc;
+      }
       model::Hy4LoadOptions lo;
-      lo.expert_mask = &plan.on_card[size_t(L)];
+      lo.expert_mask = plan.tp2 ? &mine : &plan.on_card[size_t(L)];
       lo.mxfp4 = mxfp4;
       if (!nvfp4_apu_only) {  // else the release's e4m3 experts on the cards
         lo.experts_gguf = experts_gguf;
         lo.experts_up = gup.get();
       }
       lo.up = &up;
+      lo.tp_shard = plan.tp2 ? kc : -1;
       cd.w.push_back(model::load_hy4_layer(ck, c, L, cd.dev, cd.st, lo));
+      if (plan.tp2 && !c.is_dense(L)) {  // the experts on either card: what the APU-sending card does not send
+        model::Hy4LayerWeights& lw = cd.w.back();
+        std::vector<uint8_t> either(size_t(c.n_experts));
+        lw.n_union = 0;
+        for (int e = 0; e < c.n_experts; ++e) lw.n_union += either[size_t(e)] = plan.on_card[size_t(L)][size_t(e)];
+        lw.resident_union = rt::DeviceBuffer(cd.dev, either.size());
+        UH_CHECK(hipMemcpy(lw.resident_union.data(), either.data(), either.size(), hipMemcpyHostToDevice));
+      }
       cd.cache.push_back(model::make_hy4_cache(c, L, geo.max_slots, geo.num_pages, cd.dev, cd.st,
-                                               dfly_layer[size_t(L)] != 0));
+                                               kc == 1 && dfly_layer[size_t(L)] != 0));
     }
     if (c.is_dense(L)) continue;
     std::vector<uint8_t> cold(size_t(c.n_experts));
@@ -594,6 +700,40 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
   {
     rt::DeviceGuard g(card_[0].dev);
     embed_ = model::load_hy4_head(ck, c, card_[0].dev, card_[0].st, true, false);
+  }
+  if (plan.tp2) {  // card 1 embeds the step's rows itself; the exchanges (kernels/tp.hpp)
+    {
+      rt::DeviceGuard g(card_[1].dev);
+      embed_tp_ = model::load_hy4_head(ck, c, card_[1].dev, card_[1].st, true, false);
+    }
+    UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&tp_error_), 64,
+                           hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent));
+    std::memset(tp_error_, 0, 64);
+    const size_t vals = size_t(max_tokens) * c.dim;
+    for (int kc = 0; kc < 2; ++kc) {
+      rt::DeviceGuard g(card_[kc].dev);
+      for (void*& p : tpc_[kc].buf) UH_CHECK(hipExtMallocWithFlags(&p, vals * 2, hipDeviceMallocFinegrained));
+      UH_CHECK(hipExtMallocWithFlags(reinterpret_cast<void**>(&tpc_[kc].flag), 64, hipDeviceMallocFinegrained));
+      UH_CHECK(hipMalloc(&tpc_[kc].done, 64));
+      UH_CHECK(hipMemset(tpc_[kc].flag, 0, 64));
+      UH_CHECK(hipMemset(tpc_[kc].done, 0, 64));
+      UH_CHECK(hipDeviceSynchronize());
+    }
+    int khz = 0;
+    UH_CHECK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, card_[0].dev));
+    for (int kc = 0; kc < 2; ++kc) {
+      k::TpExchange& e = tp_[kc].ex;
+      for (int b = 0; b < 2; ++b) {
+        e.mine[b] = static_cast<uint16_t*>(tpc_[kc].buf[b]);
+        e.theirs[b] = static_cast<const uint16_t*>(tpc_[1 - kc].buf[b]);
+      }
+      e.own_flag = tpc_[kc].flag;
+      e.peer_flag = tpc_[1 - kc].flag;
+      e.done = tpc_[kc].done;
+      e.error = tp_error_;
+      e.timeout_ticks = (unsigned long long)khz * 2000;  // 2 s
+      e.capacity = vals;
+    }
   }
   {
     Card& cd = card_[1];
@@ -641,7 +781,7 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
         if (cd.w[i].tab.data())
           UH_CHECK(hipMemcpy(tab.data(), cd.w[i].tab.data(), tab.size() * sizeof(void*), hipMemcpyDeviceToHost));
         for (size_t e = 0; e < E; ++e)
-          if (plan.on_card[size_t(L)][e]) {
+          if (plan.tp2 ? plan.expert_card[size_t(L)][e] == kc : plan.on_card[size_t(L)][e] != 0) {
             if (!tab[e]) throw std::runtime_error("hy4: a hot expert without a table entry");
             ch.slots[kc].push_back({{tab[e], tab[E + e], tab[2 * E + e], tab[3 * E + e]}});
           }
@@ -749,6 +889,13 @@ Hy4ResidentModel::~Hy4ResidentModel() {
     rt::DeviceGuard g(card_[1].dev);
     (void)hipStreamDestroy(dst_);
   }
+  for (int kc = 0; kc < 2; ++kc) {  // TP2's exchange buffers
+    rt::DeviceGuard g(card_[kc].dev);
+    for (void* p :
+         {tpc_[kc].buf[0], tpc_[kc].buf[1], static_cast<void*>(tpc_[kc].flag), static_cast<void*>(tpc_[kc].done)})
+      if (p) (void)hipFree(p);
+  }
+  if (tp_error_) (void)hipHostFree(tp_error_);
   if (drafted_) (void)hipEventDestroy(drafted_);
   if (dtok_host_) (void)hipHostFree(dtok_host_);
   for (uint8_t* p : snap_host_)
@@ -784,6 +931,7 @@ std::vector<std::vector<uint64_t>> Hy4ResidentModel::routing_histogram(int part)
   std::vector<std::vector<uint64_t>> h(size_t(c_.n_layers), std::vector<uint64_t>(size_t(c_.n_experts), 0));
   std::vector<uint32_t> buf(size_t(c_.n_layers) * c_.n_experts);
   for (const auto& cd : card_) {
+    if (plan_.tp2 && &cd != &card_[0]) continue;  // TP2: both cards count every pick; card 0's counts suffice
     rt::DeviceGuard g(cd.dev);
     for (int b : {model::kBufRouteHist, model::kBufRouteHistDecode}) {
       if ((part == 1 && b != model::kBufRouteHistDecode) || (part == 2 && b != model::kBufRouteHist)) continue;
@@ -961,7 +1109,8 @@ uint64_t Hy4ResidentModel::submit(const StepInput& in) {
   b.eng_ticket = uint32_t(ticket);
   const auto t_enqueue = HostTiming::clock::now();
   if (ht.on) ht.pre += HostTiming::ms(t_submit, t_enqueue);
-  for (int kc = 0; kc < 2; ++kc) {
+  if (plan_.tp2) submit_tp2(in, f, b, mrope, tables, ticket);
+  for (int kc = 0; kc < 2 && !plan_.tp2; ++kc) {
     Card& cd = card_[kc];
     rt::DeviceGuard g(cd.dev);
     if (cache_ && cache_->policy) publish_cache_swaps(kc, ticket);  // ahead of this step's kernels on the card
@@ -1031,8 +1180,57 @@ uint64_t Hy4ResidentModel::submit(const StepInput& in) {
   f.busy = true;
   f.ticket = ticket;
   f.rows = R;
+  f.tokens = T;
   if (ht.on) ht.enq += HostTiming::ms(t_enqueue, HostTiming::clock::now());
   return next_ticket_++;
+}
+
+// TP2: both cards run every layer, the host enqueueing them layer by layer in turn (so neither card waits long at an
+// exchange for the other's kernels to be queued); each card embeds the step itself and restores its own copy of the
+// slots' state; card 0 saves its snapshots after its last layer (card 1 then goes on to the head in submit()).
+void Hy4ResidentModel::submit_tp2(const StepInput& in, Flight& f, const model::Hy4Batch& base, bool mrope,
+                                  bool tables, uint64_t ticket) {
+  const int T = int(in.ids.size()), D = c_.dim;
+  model::Hy4Batch b[2] = {base, base};
+  if (cache_ && cache_->policy) publish_cache_swaps_tp2(ticket);  // ahead of this step's kernels on both cards
+  for (int kc = 0; kc < 2; ++kc) {
+    Card& cd = card_[kc];
+    rt::DeviceGuard g(cd.dev);
+    k::copy_kernel(cd.ids.data(), f.io_host, size_t(T) * 4, cd.st);
+    k::copy_kernel(cd.pos.data(), f.io_host + max_tokens_, size_t(T) * 4, cd.st);
+    if (mrope) k::copy_kernel(cd.pos3.data(), f.pos3_host, size_t(T) * 3 * 4, cd.st);
+    if (tables) k::copy_kernel(cd.tables.data(), f.tables_host, tables_.size() * 4, cd.st);
+    b[kc].pos = cd.pos.as<int32_t>();
+    b[kc].pos3 = mrope ? cd.pos3.as<int32_t>() : nullptr;
+    b[kc].tables = cd.tables.as<int32_t>();
+    model::hy4_embed(c_, kc == 0 ? embed_ : embed_tp_, cd.ids.as<int32_t>(), cd.x.as<uint16_t>(), T, cd.st);
+    size_t off = 0;  // image rows over their pad tokens' embeddings (every iHC stream), from the pinned buffer
+    for (const ImageRows& im : in.image_rows) {
+      k::put_rows_hc(f.img_host + off * D, im.n, cd.x.as<uint16_t>(), im.t0, D, c_.hc, cd.st);
+      off += size_t(im.n);
+    }
+    if (kc == 1 && dfly_) UH_CHECK(hipStreamWaitEvent(cd.st, drafted_, 0));  // the last draft()'s restores and reads
+    state_copies(kc, in.restore, false);
+  }
+  const size_t n = card_[0].w.size();
+  bool deferred = false;
+  for (size_t i = 0; i < n; ++i) {
+    const bool defer = i + 1 < n && card_[0].w[i + 1].engram < 0;
+    const int sender = plan_.layer_card[size_t(card_[0].w[i].layer)];  // sends the experts on neither card
+    for (int kc = 0; kc < 2; ++kc) {
+      Card& cd = card_[kc];
+      rt::DeviceGuard g(cd.dev);
+      model::hy4_layer_forward(c_, cd.w[i], cd.cache[i], cd.scratch, cd.x.as<uint16_t>(), b[kc], cd.st,
+                               kc == sender ? chan_[kc].get() : nullptr, deferred ? &cd.w[i - 1] : nullptr, defer,
+                               &tp_[kc]);
+    }
+    deferred = defer;
+  }
+  Card& c0 = card_[0];
+  rt::DeviceGuard g(c0.dev);
+  state_copies(0, in.save, true);
+  f.saved_wait = in.sync_saves && !in.save.empty();
+  if (f.saved_wait) UH_CHECK(hipEventRecord(f.saved, c0.st));
 }
 
 // Restores first (card 0's caches on its stream, ahead of its next step; card 1's on the draft stream, which card 1's
@@ -1134,6 +1332,27 @@ void Hy4ResidentModel::wait(uint64_t ticket, std::vector<float>& out) {
   if (cache_ && cache_->policy) {  // the slots this step's swaps evicted are free
     std::lock_guard lk(cache_->mu);
     cache_->policy->waited(ticket);
+  }
+  // UNHOLY_HY4_TP2_CHECK=1: the two cards' streams after the step must be the same bits (every replicated kernel is
+  // deterministic and the all-reduce gives both the same sums); a difference is printed once per step.
+  static const bool tp2_check = std::getenv("UNHOLY_HY4_TP2_CHECK") != nullptr;
+  if (plan_.tp2 && tp2_check) {
+    const size_t n = size_t(f.tokens) * c_.hc * c_.dim;
+    std::vector<uint16_t> x[2];
+    for (int kc = 0; kc < 2; ++kc) {
+      rt::DeviceGuard g(card_[kc].dev);
+      UH_CHECK(hipStreamSynchronize(card_[kc].st));
+      x[kc].resize(n);
+      UH_CHECK(hipMemcpy(x[kc].data(), card_[kc].x.data(), n * 2, hipMemcpyDeviceToHost));
+    }
+    size_t diff = 0;
+    for (size_t i = 0; i < n; ++i) diff += x[0][i] != x[1][i];
+    if (diff) std::fprintf(stderr, "hy4 TP2 check: step %llu, %zu of %zu stream values differ between the cards\n",
+                           static_cast<unsigned long long>(ticket), diff, n);
+  }
+  if (tp_error_ && __atomic_load_n(tp_error_, __ATOMIC_ACQUIRE)) {  // an exchange waited past its timeout
+    *tp_error_ = 0;
+    throw std::runtime_error("hy4 TP2: a card waited 2 s for the other at an exchange; this step's outputs are wrong");
   }
   const auto t1 = HostTiming::clock::now();
   out.resize(size_t(f.rows) * c_.vocab);

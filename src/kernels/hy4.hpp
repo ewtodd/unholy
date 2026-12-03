@@ -164,9 +164,12 @@ void hy4_swiglu_clamp(const bf16* gu, bf16* h, int rows, int I, float limit, hip
 void hy4_scale_rows(bf16* y, const float* w, int rows, int dim, hipStream_t st, const int* r0_dev = nullptr,
                     const int* r1_dev = nullptr);
 // out[t] = bf16(sum of t's local pair rows (p < *remote0, pidx order) + remote[tok2u[t]] (fp32 rows, if >= 0)), fp32
-// accumulation. remote null: every pair is local.
+// accumulation. remote null: every pair is local. mine (TP2, with row_expert): only pairs whose expert it marks.
 void hy4_moe_sum(const bf16* pair_out, const int32_t* pidx, const int* remote0, const int32_t* tok2u,
-                 const float* remote, bf16* out, int T, int K, int dim, hipStream_t st);
+                 const float* remote, bf16* out, int T, int K, int dim, hipStream_t st,
+                 const int32_t* row_expert = nullptr, const uint8_t* mine = nullptr);
+// TP2: tiles[0, *n) keeps the tiles whose expert keep marks, in order (one block); *n becomes their count.
+void hy4_keep_tiles(Exl3Tile* tiles, int* n, const uint8_t* keep, hipStream_t st);
 // The remote side's pair rows from its compact token rows: xa[p] = in[p2u[p]] for p in [plan->remote0, plan->P)
 // (grid sized for max_rows).
 void hy4_gather_remote(const bf16* in, const int32_t* p2u, const MoePlan* plan, bf16* xa, int dim, int max_rows,

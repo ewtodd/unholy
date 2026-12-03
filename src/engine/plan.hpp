@@ -57,8 +57,10 @@ struct PlanInput {
 struct Plan {
   int card[2] = {-1, -1};
   int apu = -1;
-  std::vector<int> layer_card;               // [layer] -> 0 / 1
-  std::vector<std::vector<uint8_t>> on_card;  // [layer][expert] 1 = on the layer's card
+  std::vector<int> layer_card;               // [layer] -> 0 / 1 (TP2: the card that sends the layer's APU half)
+  std::vector<std::vector<uint8_t>> on_card;  // [layer][expert] 1 = on the layer's card (TP2: on either card)
+  bool tp2 = false;                           // Hy4 TP2: every layer on both cards (docs/PLAN-hy4-tp2.md)
+  std::vector<std::vector<int8_t>> expert_card;  // TP2: [layer][expert] the card holding it, -1 none
   size_t dense[2] = {0, 0}, cache[2] = {0, 0}, scratch[2] = {0, 0}, experts[2] = {0, 0}, budget[2] = {0, 0};
   size_t apu_experts = 0, apu_free = 0;
   size_t dspark_card = 0, dspark_apu = 0;

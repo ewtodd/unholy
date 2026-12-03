@@ -258,13 +258,15 @@ std::string Plan::summary() const {
   for (int k = 0; k < 2; ++k) {
     size_t hot = 0;
     for (size_t L = 0; L < on_card.size(); ++L)
-      if (layer_card[L] == k)
-        for (auto v : on_card[L]) hot += v;
+      for (size_t e = 0; e < on_card[L].size(); ++e)
+        hot += tp2 ? expert_card[L][e] == k : layer_card[L] == k && on_card[L][e];
+    char layers[64];
+    if (tp2) std::snprintf(layers, sizeof layers, "every layer (TP2 half)");
+    else std::snprintf(layers, sizeof layers, "layers %d-%d", first[k], last[k]);
     std::snprintf(buf, sizeof buf,
-                  "card %d (dev %d): layers %d-%d  dense %.2f GB  cache %.2f GB  scratch %.2f GB  hot experts %zu "
+                  "card %d (dev %d): %s  dense %.2f GB  cache %.2f GB  scratch %.2f GB  hot experts %zu "
                   "(%.2f GB of %.2f GB budget)\n",
-                  k, card[k], first[k], last[k], gb(dense[k]), gb(cache[k]), gb(scratch[k]), hot, gb(experts[k]),
-                  gb(budget[k]));
+                  k, card[k], layers, gb(dense[k]), gb(cache[k]), gb(scratch[k]), hot, gb(experts[k]), gb(budget[k]));
     s << buf;
   }
   std::snprintf(buf, sizeof buf, "apu (dev %d): cold experts %.2f GB of %.2f GB free; predicted routing on cards %.1f%%\n",

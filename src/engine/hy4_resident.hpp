@@ -92,6 +92,9 @@ struct Hy4PlanInput {
   // The per-conversation expert cache (with nvfp4_apu_only): this many spare fp8 expert slots per card, kept out of the
   // hot experts' budget, and every expert in NVFP4 on the APU (not only the cold ones). 0: off.
   int expert_cache_spares = 0;
+  // TP2 (docs/PLAN-hy4-tp2.md): every layer on both cards, each with its half (Hy4LoadOptions::tp_shard), the KV copied
+  // to both, one pool of hot experts over all layers dealt to the cards evenly per layer.
+  bool tp2 = false;
 };
 Plan make_hy4_plan(const Hy4PlanInput& in);
 // Pinned host bytes of one prefix snapshot on card k (its window rings and indexer tails of one slot), and the
@@ -191,7 +194,7 @@ class Hy4ResidentModel final : public StepModel {
     uint32_t* eng_flag = nullptr;  // [4] coherent: memory m's rows of this flight's step are in place (= its ticket)
     hipEvent_t handoff = nullptr, consumed = nullptr, done = nullptr, saved = nullptr;
     uint64_t ticket = 0;
-    int rows = 0;
+    int rows = 0, tokens = 0;
     bool busy = false, saved_wait = false;
   };
   Flight flight_[2];
@@ -210,9 +213,21 @@ class Hy4ResidentModel final : public StepModel {
   uint64_t next_ticket_ = 1;
   std::vector<int32_t> tables_;
   bool tables_dirty_ = false;
+  // TP2 (plan_.tp2): card 1's own embedding table; each card's exchange buffers and flags (fine-grained), its block
+  // counter, its exchange; a wait that timed out sets the mapped error word, which wait() checks.
+  model::Hy4HeadWeights embed_tp_;
+  struct TpCard {
+    void* buf[2] = {nullptr, nullptr};
+    uint32_t* flag = nullptr;
+    uint32_t* done = nullptr;
+  } tpc_[2];
+  uint32_t* tp_error_ = nullptr;
+  model::Hy4Tp tp_[2];
+  void submit_tp2(const StepInput& in, Flight& f, const model::Hy4Batch& b, bool mrope, bool tables, uint64_t ticket);
   struct Cache;
   std::unique_ptr<Cache> cache_;
   void publish_cache_swaps(int kc, uint64_t ticket);
+  void publish_cache_swaps_tp2(uint64_t ticket);
 };
 
 }  // namespace unholy::engine

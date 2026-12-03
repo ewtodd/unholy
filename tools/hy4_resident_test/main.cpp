@@ -4,13 +4,14 @@
 //
 //   unholy-hy4-resident-test --model DIR --oracle DIR [--engram DIR] [--profile FILE] [--chunk C] [--slots N]
 //                            [--card-margin-gb G] [--out logits.bin] [--experts-gguf F | --apu-experts-gguf F]
-//                            [--routing-log F] [--expert-cache N]
+//                            [--routing-log F] [--expert-cache N] [--tp2]
 //
 // --experts-gguf F: every routed expert in NVFP4 from F; --apu-experts-gguf F: only the APU's cold ones (the cards
 // keep the release's fp8). --routing-log F: serve's routing log mixed into --profile's placement as serve does it.
 // --expert-cache N (with --apu-experts-gguf): the per-conversation expert cache with N spare slots per card, running
 // while the test does (its stats at the end); with UNHOLY_HY4_CACHE_MARGIN=0 UNHOLY_HY4_CACHE_MIN_PICKS=-1e9 it
 // swaps at its full rate all along, a check that swapping never corrupts a step.
+// --tp2: both cards on every layer, each with its half (docs/PLAN-hy4-tp2.md).
 //
 // --slots N runs the sequence in slot N - 1 of N (block tables offset by the earlier slots' pages): a slot other than 0.
 //
@@ -59,7 +60,7 @@ int main(int argc, char** argv) {
               profile = "data/expert_profile_hy4_code4k.txt", out_path, experts_gguf, apu_experts_gguf, routing_log;
   int chunk = 512, slots = 1, spec = 0, expert_cache = 0;
   std::string spec_only;
-  bool mxfp4 = false;
+  bool mxfp4 = false, tp2 = false;
   double margin = 2.0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
     else if (a == "--card-margin-gb") margin = std::stod(next());
     else if (a == "--out") out_path = next();
     else if (a == "--mxfp4") mxfp4 = true;
+    else if (a == "--tp2") tp2 = true;
     else if (a == "--experts-gguf") experts_gguf = next();
     else if (a == "--apu-experts-gguf") apu_experts_gguf = next();
     else if (a == "--routing-log") routing_log = next();
@@ -120,6 +122,7 @@ int main(int argc, char** argv) {
     pin.nvfp4 = bool(gk);
     pin.nvfp4_apu_only = apu_only;
     pin.expert_cache_spares = expert_cache;
+    pin.tp2 = tp2;
     pin.dfly = spec > 0;
     pin.vision = image;
     const auto plan = engine::make_hy4_plan(pin);

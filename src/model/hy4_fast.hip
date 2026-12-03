@@ -133,7 +133,7 @@ void value_up(const Hy4Config& c, const bf16* w_uv, const bf16* ol, const bf16* 
 
 void attention(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& cache, const Hy4Scratch& s, const bf16* hn,
                bf16* out, const Hy4Batch& b, hipStream_t st) {
-  const int T = b.T, D = c.dim, H = c.heads(w.layer), R = k::kHy4Row;
+  const int T = b.T, D = c.dim, H = w.heads, R = k::kHy4Row;  // (TP2: this card's heads)
   const float theta = c.theta(w.layer);
   bf16* qr = s.at<bf16>(kBufQr);
   bf16* kv = s.at<bf16>(kBufKv);
@@ -262,11 +262,20 @@ void dense_mlp(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s
 
 int cap_tiles(const Hy4Config& c, int T, int tile_rows) { return T * c.n_active / tile_rows + c.n_experts + 1; }
 
+// tp: this card's half of the layer; the experts it does not hold go to the APU only when `remote` is given (the other
+// card sends them), else they add nothing here.
 void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, const bf16* hn, bf16* out, int T,
-         hipStream_t st, RemoteExperts* remote) {
-  const int D = c.dim, E = c.n_experts, K = c.n_active, P = T * K, Lt = c.latent, I = c.moe_inter;
-  const bool any_remote = w.n_resident < E;
-  if (any_remote && (!remote || !remote->can_enqueue())) throw std::runtime_error("hy4: remote experts need a backend");
+         hipStream_t st, RemoteExperts* remote, bool tp) {
+  const int D = c.dim, E = c.n_experts, K = c.n_active, P = T * K, Lt = c.latent, I = w.sh_down.in;
+  // TP2's sending card dispatches by the experts on either card, so only those on neither go to the APU; its expert
+  // kernels and its sum then keep to its own (resident).
+  const bool sender = tp && remote;
+  if (sender && !w.resident_union.data()) throw std::runtime_error("hy4: TP2 without the cards' union of experts");
+  const uint8_t* dispatch_resident = sender ? w.resident_union.as<uint8_t>() : w.resident.as<uint8_t>();
+  const bool any_remote = (sender ? w.n_union : w.n_resident) < E;
+  if (any_remote && !tp && !remote) throw std::runtime_error("hy4: remote experts need a backend");
+  if (remote && !remote->can_enqueue()) throw std::runtime_error("hy4: the remote backend cannot take this layer");
+  const bool to_apu = any_remote && remote;  // this card sends the experts neither card holds
   float* logits = s.at<float>(kBufLogits);
   int32_t* sel = s.at<int32_t>(kBufSel);
   float* rw = s.at<float>(kBufRw);
@@ -290,31 +299,31 @@ void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, cons
   uint32_t* hist = s.at<uint32_t>(hist_buf) + size_t(w.layer) * E;
   const int tile_rows = hy4_expert_tile_rows(w.mx, T);
   const int ct = cap_tiles(c, T, tile_rows);
-  if (any_remote && (size_t(P) > remote->capacity_rows || ct > remote->max_tiles))
+  if (to_apu && (size_t(P) > remote->capacity_rows || ct > remote->max_tiles))
     throw std::runtime_error("hy4: remote staging too small");
   if (small) {
-    k::MoeSmallArgs ma{sel, rw, T, K, hist, w.resident.as<uint8_t>(), E, P, ct, tile_rows, plan, lt, rtl, eidx, ewt,
-                       row_expert, pidx, any_remote, any_remote, tok2u, u2t,
-                       any_remote ? remote->p2u_host : nullptr, any_remote ? remote->u2p_host : nullptr,
-                       any_remote ? remote->plan_host : nullptr, any_remote ? remote->tiles_host : nullptr,
-                       any_remote ? remote->w_host : nullptr, any_remote ? remote->e_host : nullptr};
+    k::MoeSmallArgs ma{sel, rw, T, K, hist, dispatch_resident, E, P, ct, tile_rows, plan, lt, rtl, eidx, ewt,
+                       row_expert, pidx, to_apu, to_apu, tok2u, u2t,
+                       to_apu ? remote->p2u_host : nullptr, to_apu ? remote->u2p_host : nullptr,
+                       to_apu ? remote->plan_host : nullptr, to_apu ? remote->tiles_host : nullptr,
+                       to_apu ? remote->w_host : nullptr, to_apu ? remote->e_host : nullptr};
     ma.route_logits = logits;
     ma.route_bias = w.router_bias.p<float>();
     ma.route_scale = c.route_scale;
-    if (any_remote) {
+    if (to_apu) {
       ma.x = lat;
       ma.dim = Lt;
       ma.x_dst = remote->in_host;
     }
     k::moe_dispatch_small(ma, st);
-    if (any_remote) remote->enqueue(w.layer, st, P);
+    if (to_apu) remote->enqueue(w.layer, st, P);
   } else {
     k::moe_count(sel, T, K, s.at<int32_t>(kBufMoeCount), E, st, hist);
-    k::moe_plan(s.at<int32_t>(kBufMoeCount), w.resident.as<uint8_t>(), E, P, plan, lt, rtl, s.at<int32_t>(kBufMoeOff),
+    k::moe_plan(s.at<int32_t>(kBufMoeCount), dispatch_resident, E, P, plan, lt, rtl, s.at<int32_t>(kBufMoeOff),
                 s.at<int32_t>(kBufMoeFill), ct, st, tile_rows);
     k::moe_scatter(sel, rw, T, K, s.at<int32_t>(kBufMoeOff), s.at<int32_t>(kBufMoeFill), eidx, ewt, row_expert, pidx,
                    st);
-    if (any_remote) {  // the remote tokens' latent rows to the APU, which starts once the card stream gets here
+    if (to_apu) {  // the remote tokens' latent rows to the APU, which starts once the card stream gets here
       k::remote_tokens(pidx, eidx, T, K, plan, tok2u, u2t, remote->p2u_host, remote->u2p_host, st);
       k::stage_remote(plan, rtl, ewt, row_expert, remote->plan_host, remote->tiles_host, remote->w_host,
                       remote->e_host, P, st);
@@ -324,6 +333,7 @@ void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, cons
   }
   bf16* pin = s.at<bf16>(kBufExpIn);
   bf16* pout = s.at<bf16>(kBufPout);
+  if (sender) k::hy4_keep_tiles(lt, &plan->n_local_tiles, w.resident.as<uint8_t>(), st);  // not the other card's
   k::gather_rows(lat, eidx, pin, P, Lt, st);
   if (w.n_resident > 0)
     hy4_experts_dev(c, w, pin, ewt, lt, std::min(P, ct), &plan->n_local_tiles, P, s.at<bf16>(kBufGu), s.at<bf16>(kBufEh),
@@ -343,15 +353,21 @@ void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, cons
   }
   linear(w.sh_down, sh, I, shared, D, T, st);
   bf16* msum = s.at<bf16>(kBufMsum);
-  if (any_remote) {
+  if (to_apu) {
     remote->join(st);
     k::hy4_moe_sum(pout, pidx, &plan->remote0, tok2u, reinterpret_cast<const float*>(remote->out_host), msum, T, K, Lt,
-                   st);
-  } else {
-    k::hy4_moe_sum(pout, pidx, nullptr, nullptr, nullptr, msum, T, K, Lt, st);
+                   st, sender ? row_expert : nullptr, sender ? w.resident.as<uint8_t>() : nullptr);
+  } else {  // (tp: only this card's pairs; the rest are the other card's or the sender's to add)
+    k::hy4_moe_sum(pout, pidx, any_remote ? &plan->remote0 : nullptr, nullptr, nullptr, msum, T, K, Lt, st,
+                   tp ? row_expert : nullptr, tp ? w.resident.as<uint8_t>() : nullptr);
   }
   // routed + shared, normed (combine_norm) by the layer's / the next layer's hc kernel
   linear(w.post_expert, msum, Lt, out, D, T, st, shared);
+}
+
+// TP2: x [T][D], this card's partial, becomes the sum of both cards' (kernels/tp.hpp).
+void tp_sum(Hy4Tp* tp, bf16* x, int T, int D, hipStream_t st) {
+  if (tp) k::tp_allreduce(tp->ex, x, size_t(T) * D, ++tp->seq, st);
 }
 
 void engram(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, uint16_t* x, const Hy4Batch& b,
@@ -473,7 +489,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
 
 void hy4_layer_forward(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& cache, const Hy4Scratch& s,
                        uint16_t* x, const Hy4Batch& b, hipStream_t st, RemoteExperts* remote,
-                       const Hy4LayerWeights* pending, bool defer) {
+                       const Hy4LayerWeights* pending, bool defer, Hy4Tp* tp) {
   const int T = b.T, D = c.dim;
   if (T > s.max_tokens) throw std::runtime_error("hy4_layer_forward: batch larger than the scratch");
   if (T <= 0) return;
@@ -498,11 +514,13 @@ void hy4_layer_forward(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& c
                    w.hc_attn_fn.p<float>(), w.hc_attn_scale.p<float>(), w.hc_attn_base.p<float>(), h, post, T, c.hc,
                    D, c.eps, c.hc_eps, c.hc_mag, w.input_norm.p<bf16>(), hn, ws, s.max_tokens, st);
   attention(c, w, cache, s, hn, out, b, st);
+  tp_sum(tp, out, T, D, st);  // (TP2: o_proj over this card's heads)
   k::hy4_ihc_fused(out, w.post_proj_norm.p<bf16>(), post, x, w.hc_ffn_fn.p<float>(), w.hc_ffn_scale.p<float>(),
                    w.hc_ffn_base.p<float>(), h, post, T, c.hc, D, c.eps, c.hc_eps, c.hc_mag, w.post_norm.p<bf16>(),
                    hn, ws, s.max_tokens, st);
   if (w.dense) dense_mlp(c, w, s, hn, out, T, st);
-  else moe(c, w, s, hn, out, T, st, remote);
+  else moe(c, w, s, hn, out, T, st, remote, tp != nullptr);
+  tp_sum(tp, out, T, D, st);  // (TP2: this card's experts, shared half, MLP half)
   if (defer) return;
   norm(out, D, ffn_norm(w), T, D, c.eps, st);
   k::hy4_ihc_post(out, x, post, T, c.hc, D, st);

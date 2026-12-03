@@ -148,9 +148,10 @@ add_executable(unholy-glm-ref tools/glm_ref/main.hip)
 target_link_libraries(unholy-glm-ref PRIVATE unholy_glm)
 install(TARGETS unholy-glm-ref RUNTIME DESTINATION bin)
 
-# Hy4 flash (docs/PLAN-hy4-flash.md).
+# Hy4 flash (DESIGN.md, "Hy4 flash"; TP2: docs/PLAN-hy4-tp2.md).
 add_library(unholy_hy4 STATIC
   src/kernels/hy4.hip
+  src/kernels/tp.hip
   src/model/hy4.hip
   src/model/hy4_fast.hip
   src/model/hy4_vision.hip

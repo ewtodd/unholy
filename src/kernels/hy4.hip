@@ -766,7 +766,8 @@ __global__ void scale_rows_kernel(bf16* y, const float* w, int rows, int dim, co
 }
 
 __global__ void moe_sum_kernel(const bf16* pair_out, const int32_t* pidx, const int* remote0, const int32_t* tok2u,
-                               const float* remote, bf16* out, int T, int K, int dim) {
+                               const float* remote, bf16* out, int T, int K, int dim, const int32_t* row_expert,
+                               const uint8_t* mine) {
   const size_t n = size_t(T) * dim;
   const int r0 = remote0 ? *remote0 : 1 << 30;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -774,7 +775,7 @@ __global__ void moe_sum_kernel(const bf16* pair_out, const int32_t* pidx, const 
     float acc = 0.0f;
     for (int j = 0; j < K; ++j) {
       const int p = pidx[t * K + j];
-      if (p < r0) acc += bf16_to_f32(pair_out[size_t(p) * dim + d]);
+      if (p < r0 && (!mine || mine[row_expert[p]])) acc += bf16_to_f32(pair_out[size_t(p) * dim + d]);
     }
     if (remote && tok2u) {
       const int u = tok2u[t];
@@ -1720,9 +1721,11 @@ void hy4_scale_rows(bf16* y, const float* w, int rows, int dim, hipStream_t st, 
 }
 
 void hy4_moe_sum(const bf16* pair_out, const int32_t* pidx, const int* remote0, const int32_t* tok2u,
-                 const float* remote, bf16* out, int T, int K, int dim, hipStream_t st) {
+                 const float* remote, bf16* out, int T, int K, int dim, hipStream_t st, const int32_t* row_expert,
+                 const uint8_t* mine) {
   if (T <= 0) return;
-  moe_sum_kernel<<<grid1d(size_t(T) * dim), 256, 0, st>>>(pair_out, pidx, remote0, tok2u, remote, out, T, K, dim);
+  moe_sum_kernel<<<grid1d(size_t(T) * dim), 256, 0, st>>>(pair_out, pidx, remote0, tok2u, remote, out, T, K, dim,
+                                                          row_expert, mine);
   UH_CHECK_LAUNCH();
 }
 
@@ -2034,6 +2037,47 @@ void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, h
 void hy4_bf16_to_f32(const bf16* x, float* y, size_t n, hipStream_t st) {
   if (!n) return;
   bf16_f32_kernel<<<grid1d(n), 256, 0, st>>>(x, y, n);
+  UH_CHECK_LAUNCH();
+}
+
+}  // namespace unholy::kernels
+
+namespace unholy::kernels {
+
+namespace {
+
+// One block: an in-order compaction of tiles[0, *n) by keep[expert] (a scan over 256-tile chunks).
+__global__ void keep_tiles_kernel(Exl3Tile* tiles, int* n, const uint8_t* keep) {
+  __shared__ int base, part[256];
+  const int total = *n, tid = int(threadIdx.x);
+  if (tid == 0) base = 0;
+  __syncthreads();
+  for (int c0 = 0; c0 < total; c0 += 256) {
+    const int i = c0 + tid;
+    Exl3Tile t{};
+    const bool k = i < total && keep[(t = tiles[i]).expert];
+    part[tid] = k;
+    __syncthreads();
+    for (int s = 1; s < 256; s <<= 1) {  // inclusive scan
+      const int v = tid >= s ? part[tid - s] : 0;
+      __syncthreads();
+      part[tid] += v;
+      __syncthreads();
+    }
+    const int at = base + part[tid] - 1, sum = part[255];
+    __syncthreads();  // every thread read its tile before any is overwritten (at <= i)
+    if (k) tiles[at] = t;
+    __syncthreads();
+    if (tid == 0) base += sum;
+    __syncthreads();
+  }
+  if (tid == 0) *n = base;
+}
+
+}  // namespace
+
+void hy4_keep_tiles(Exl3Tile* tiles, int* n, const uint8_t* keep, hipStream_t st) {
+  keep_tiles_kernel<<<1, 256, 0, st>>>(tiles, n, keep);
   UH_CHECK_LAUNCH();
 }
 
