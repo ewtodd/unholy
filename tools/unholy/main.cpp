@@ -70,6 +70,7 @@
 #include <condition_variable>
 #include <stop_token>
 #include <csignal>
+#include <sys/resource.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -702,6 +703,14 @@ int serve(int argc, char** argv, bool plan_only) {
 
 int main(int argc, char** argv) {
   if (argc < 2) return usage();
+  {  // every file descriptor the hard limit allows: each loader keeps two per checkpoint shard open (Hy4: 148 shards;
+     // the expert cache's fillers add two loaders), past the soft limit's usual 1024
+    rlimit r{};
+    if (getrlimit(RLIMIT_NOFILE, &r) == 0 && r.rlim_cur < r.rlim_max) {
+      r.rlim_cur = r.rlim_max;
+      (void)setrlimit(RLIMIT_NOFILE, &r);
+    }
+  }
   try {
     if (!std::strcmp(argv[1], "serve")) return serve(argc, argv, false);
     if (!std::strcmp(argv[1], "plan")) return serve(argc, argv, true);  // placement only, nothing loaded

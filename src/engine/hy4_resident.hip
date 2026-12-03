@@ -364,6 +364,10 @@ void Hy4ResidentModel::start_expert_cache(const std::vector<std::vector<double>>
     if (cache_->policy->total_slots(kc) != int(cache_->slots[kc].size()))
       throw std::logic_error("hy4: the expert cache's slots and the policy's differ");
   Cache& ch = *cache_;
+  for (int kc = 0; kc < 2; ++kc) {  // its loaders now, not at load: each keeps two descriptors per checkpoint shard
+    rt::DeviceGuard g(card_[kc].dev);
+    ch.up[kc] = std::make_unique<model::Uploader>(*ch.ck, size_t(8) << 20);
+  }
   for (int kc = 0; kc < 2; ++kc)
     ch.filler[kc] = std::thread([this, kc] {
       Cache& ch = *cache_;
@@ -656,7 +660,6 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
         UH_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&ch.ops_dev[kc][f]), ch.ops[kc][f], 0));
       }
       UH_CHECK(hipStreamCreateWithFlags(&ch.copy_st[kc], hipStreamNonBlocking));
-      ch.up[kc] = std::make_unique<model::Uploader>(ck, size_t(8) << 20);
     }
   }
   if (vision) {
