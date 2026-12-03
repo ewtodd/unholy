@@ -191,7 +191,10 @@ add_executable(unholy tools/unholy/main.cpp)
 set_source_files_properties(tools/unholy/main.cpp PROPERTIES LANGUAGE HIP)
 target_compile_definitions(unholy PRIVATE UNHOLY_DATA_DIR="${CMAKE_INSTALL_PREFIX}/share/unholy")
 target_link_libraries(unholy PRIVATE unholy_server unholy_engine)
-install(TARGETS unholy unholy-text-test unholy-sched-test unholy-vision-test RUNTIME DESTINATION bin)
+
+add_executable(unholy-server-test tools/server_test/main.cpp)
+target_link_libraries(unholy-server-test PRIVATE unholy_server)
+install(TARGETS unholy unholy-text-test unholy-sched-test unholy-vision-test unholy-server-test RUNTIME DESTINATION bin)
 install(FILES data/expert_profile_dsv4engine_code32k.txt data/expert_profile_unholy_mixed.txt
               data/expert_profile_unholy_code32k.txt data/expert_profile_glm53_mixed.txt
               data/expert_profile_glm53_broad.txt data/expert_profile_hy4_code4k.txt data/expert_profile_hy4_mixed.txt

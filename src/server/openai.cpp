@@ -123,6 +123,15 @@ double num(const Value& req, std::string_view key, double def) {
   return v->as_double();
 }
 
+// A JSON integer in [0, vocab): as_int() alone would silently turn junk and floats into token 0.
+int32_t token_id(const Value& v, int vocab, std::string_view key) {
+  const std::string name(key);
+  if (!v.is_number() || !v.number_is_int()) throw HttpError(400, "'" + name + "' must contain token ids");
+  const long long id = v.as_int();
+  if (id < 0 || id >= vocab) throw HttpError(400, "'" + name + "' contains a token id out of range");
+  return int32_t(id);
+}
+
 struct Params {
   engine::GenRequest gen;
   std::vector<std::string> stop;
@@ -137,7 +146,7 @@ bool sampling_in_range(const engine::SamplingParams& s) {
 }
 
 // def: the server's defaults (the checkpoint's generation_config.json) for the sampling fields a request omits.
-Params parse_params(const Value& req, bool chat, int default_max_tokens, const engine::SamplingParams& def) {
+Params parse_params(const Value& req, bool chat, int default_max_tokens, const engine::SamplingParams& def, int vocab) {
   Params p;
   auto& s = p.gen.sampling;
   s.temperature = float(num(req, "temperature", def.temperature));
@@ -155,12 +164,17 @@ Params parse_params(const Value& req, bool chat, int default_max_tokens, const e
   if (mt && mt->is_number() && p.gen.max_tokens <= 0) throw HttpError(400, "max_tokens must be at least 1");
   if (const Value* v = req.find("stop"); v && !v->is_null()) {
     if (v->is_string()) p.stop.push_back(v->str());
-    else if (v->is_array())
-      for (const Value& x : v->items()) p.stop.push_back(x.str());
-    else throw HttpError(400, "'stop' must be a string or an array of strings");
+    else if (v->is_array()) {
+      for (const Value& x : v->items()) {
+        if (!x.is_string()) throw HttpError(400, "'stop' must be a string or an array of strings");
+        p.stop.push_back(x.str());
+      }
+    } else throw HttpError(400, "'stop' must be a string or an array of strings");
   }
-  if (const Value* v = req.find("stop_token_ids"); v && v->is_array())
-    for (const Value& x : v->items()) p.gen.stop_token_ids.push_back(int32_t(x.as_int()));
+  if (const Value* v = req.find("stop_token_ids"); v && !v->is_null()) {
+    if (!v->is_array()) throw HttpError(400, "'stop_token_ids' must be an array of token ids");
+    for (const Value& x : v->items()) p.gen.stop_token_ids.push_back(token_id(x, vocab, "stop_token_ids"));
+  }
   if (const Value* v = req.find("ignore_eos")) p.gen.ignore_eos = v->truthy();
   if (const Value* v = req.find("n"); v && v->is_number() && v->as_int() != 1)
     throw HttpError(400, "only n = 1 is supported");
@@ -561,15 +575,24 @@ struct OpenAIServer::Impl {
     engine::FinishReason reason = engine::FinishReason::None;
     std::string error;
     int completion = 0, cached = 0;
+    // Outputs arrive every few tens of milliseconds during decode, so a check only on a pop timeout
+    // never runs. Check on a wall-clock schedule instead, whether or not an output arrived.
+    constexpr auto kCheckInterval = std::chrono::milliseconds(200);
+    auto last_check = std::chrono::steady_clock::now();
     for (;;) {
+      const auto wait = std::max(std::chrono::milliseconds(1),
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     kCheckInterval - (std::chrono::steady_clock::now() - last_check)));
       engine::GenOutput o;
-      if (!ch->pop(o, std::chrono::milliseconds(500))) {
+      const bool got = ch->pop(o, wait);
+      if (std::chrono::steady_clock::now() - last_check >= kCheckInterval) {
         if (req.is_connection_closed()) {
           eng.abort(rid);
           throw HttpError(499, "client closed the connection");
         }
-        continue;
+        last_check = std::chrono::steady_clock::now();
       }
+      if (!got) continue;
       cached = std::max(cached, o.cached_tokens);
       completion = std::max(completion, o.completion_tokens);
       if (job->p.logprobs) samples.insert(samples.end(), o.samples.begin(), o.samples.end());
@@ -651,7 +674,7 @@ struct OpenAIServer::Impl {
     Value body = parse_body(req);
     auto job = std::make_shared<Job>();
     job->chat = true;
-    job->p = parse_params(body, true, cfg.default_max_tokens, cfg.sampling);
+    job->p = parse_params(body, true, cfg.default_max_tokens, cfg.sampling, tok.vocab_size());
     if (const Value* tc = body.find("tool_choice"); tc && tc->is_string() && tc->str() == "none") body.erase("tools");
     if (const Value* t = body.find("tools"); t && t->is_array()) job->tools = *t;
     const text::RenderedChat r = fmt.render(body);
@@ -726,20 +749,17 @@ struct OpenAIServer::Impl {
     check_auth(req);
     const Value body = parse_body(req);
     auto job = std::make_shared<Job>();
-    job->p = parse_params(body, false, cfg.default_max_tokens, cfg.sampling);
-    const Value& pr = body.at("prompt");
-    if (pr.is_string()) {
-      job->prompt_text = pr.str();
-      job->prompt = tok.encode(pr.str());
-    } else if (pr.is_array() && pr.size() > 0 && pr.items()[0].is_number()) {
-      for (const Value& v : pr.items()) {
-        const auto id = int32_t(v.as_int());
-        if (id < 0 || id >= tok.vocab_size()) throw HttpError(400, "token id out of range");
-        job->prompt.push_back(id);
-      }
+    job->p = parse_params(body, false, cfg.default_max_tokens, cfg.sampling, tok.vocab_size());
+    const Value* pr = body.find("prompt");
+    if (!pr || pr->is_null()) throw HttpError(400, "'prompt' is required");
+    if (pr->is_string()) {
+      job->prompt_text = pr->str();
+      job->prompt = tok.encode(pr->str());
+    } else if (pr->is_array() && pr->size() > 0 && pr->items()[0].is_number()) {
+      for (const Value& v : pr->items()) job->prompt.push_back(token_id(v, tok.vocab_size(), "prompt"));
       job->prompt_text = tok.decode(job->prompt);
-    } else if (pr.is_array() && pr.size() == 1 && pr.items()[0].is_string()) {
-      job->prompt_text = pr.items()[0].str();
+    } else if (pr->is_array() && pr->size() == 1 && pr->items()[0].is_string()) {
+      job->prompt_text = pr->items()[0].str();
       job->prompt = tok.encode(job->prompt_text);
     } else {
       throw HttpError(400, "'prompt' must be a string, one string in an array, or token ids");
@@ -797,7 +817,9 @@ struct OpenAIServer::Impl {
                check_auth(req);
                const Value body = parse_body(req);
                std::vector<int32_t> ids;
-               for (const Value& v : body.at("tokens").items()) ids.push_back(int32_t(v.as_int()));
+               const Value* tokens = body.find("tokens");
+               if (!tokens || !tokens->is_array()) throw HttpError(400, "'tokens' must be an array of token ids");
+               for (const Value& v : tokens->items()) ids.push_back(token_id(v, tok.vocab_size(), "tokens"));
                Value b = Value::object();
                b.set("prompt", Value(text::sanitize_utf8(tok.decode(ids))));
                send_json(res, b);
