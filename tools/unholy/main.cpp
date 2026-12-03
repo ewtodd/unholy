@@ -31,9 +31,10 @@
 // --spec-min-conf C: verify only the leading drafts whose confidence-head score is >= C (default 0.5: on
 // short-context code and prose, 5 drafts at 0.5 gave 33.6 / 23.9 tok/s vs 30.0 / 19.1 verifying all).
 // Hy4 flash: its DFly2 drafter (5 tokens per step; card 1); a draft's confidence is the product of the drafter's
-// probabilities of it and the drafts before it, default 0.2 with NVFP4 experts and 0.4 with fp8 ones (2026-11-20,
-// averaged over code, prose and reasoning prompts; NVFP4: product >= 0.15 / 0.3 / 0.4 45.7 / 45.6 / 43.1 tok/s, each
-// draft's own probability >= 0.7 / 0.5 / 0.3 / 0 ~44 / 42.7 / 42.6 / 42.4; fp8: product >= 0.2 / 0.4 31.6 / 34.9).
+// probabilities of it and the drafts before it, default 0.2 with NVFP4 experts and 0.4 with fp8 ones on the cards
+// (2026-11-20, averaged over code, prose and reasoning prompts; NVFP4: product >= 0.15 / 0.3 / 0.4 45.7 / 45.6 / 43.1
+// tok/s, each draft's own probability >= 0.7 / 0.5 / 0.3 / 0 ~44 / 42.7 / 42.6 / 42.4; fp8: product >= 0.2 / 0.4
+// 31.6 / 34.9; 2026-12-02, fp8 on the cards and NVFP4 on the APU: 0.2 / 0.3 / 0.4 45.2 / 45.5 / 47.6).
 //
 // Prefill scheduling: decodes always go first; prefill chunks fill the rest of the step's token budget
 // (--max-batch-tokens) in --prefill-order: `shortest` (default) packs the least remaining prompt first,
@@ -112,7 +113,7 @@ int usage() {
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
                "                    [--reclaim-scratch 0|1] [--exact 0|1] [--engram DIR]\n"
-               "                    [--experts-gguf FILE]\n");
+               "                    [--experts-gguf FILE | --apu-experts-gguf FILE]\n");
   return 2;
 }
 
@@ -190,7 +191,8 @@ std::string engine_line(const engine::EngineStats& a, const engine::EngineStats&
 
 // Everything the command line sets.
 struct Options {
-  std::string model_dir, exl3_dir, engram_dir, experts_gguf, profile = std::string(UNHOLY_DATA_DIR) + "/expert_profile_unholy_mixed.txt";
+  std::string model_dir, exl3_dir, engram_dir, experts_gguf, apu_experts_gguf;
+  std::string profile = std::string(UNHOLY_DATA_DIR) + "/expert_profile_unholy_mixed.txt";
   bool profile_set = false;  // --profile given (otherwise each family has its default)
   std::string routing_log;   // Hy4: --routing-log FILE (served routing counts, mixed into the placement)
   server::ServerConfig scfg;
@@ -453,7 +455,8 @@ int serve_glm5(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only
 // Hy4 flash, the FP8 release (DESIGN.md, "Hy4 flash"): make_hy4_plan places the layers and experts, Hy4ResidentModel
 // runs them, text::hy4_chat_format(). The Engram pack (tools/ref/hy4_engram_pack.py) from --engram (default: the
 // model directory's sibling hy4-flash-engram). Prefix snapshots hold a slot's window rings (~18 MB). --experts-gguf
-// FILE: the routed experts in NVFP4 from AngelSlim's SPARK-4Bit GGUF. --spec-drafts N: the DFly2 drafter. Images
+// FILE: the routed experts in NVFP4 from AngelSlim's SPARK-4Bit GGUF; --apu-experts-gguf FILE: only the APU's cold
+// experts from it, the cards keeping the release's fp8 for theirs. --spec-drafts N: the DFly2 drafter. Images
 // (--vision, on by default): the vision tower on the APU, transformers' HYV4Flash processor layout. --routing-log FILE:
 // the expert picks of the runs that used it are half of the placement (the other half --profile's), and this run
 // adds its own every 10 minutes and at exit, so the hot experts follow the traffic over restarts.
@@ -463,8 +466,12 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   // DFly2 drafts 5 tokens per step (--spec-drafts N verifies up to N of them).
   const bool dfly = o.spec_drafts > 0 && model::hy4_has_dfly(*ck);
   o.spec_drafts = dfly ? std::min(o.spec_drafts, model::kHy4DraftTokens) : 0;
-  // The drafts' cumulative probability (see the header): verifying a row costs more with fp8 experts (more of them on
-  // the APU), so they verify fewer.
+  if (!o.experts_gguf.empty() && !o.apu_experts_gguf.empty())
+    throw std::runtime_error("--experts-gguf (every routed expert) or --apu-experts-gguf (the APU's), not both");
+  const bool apu_only = !o.apu_experts_gguf.empty();
+  const std::string& gguf = apu_only ? o.apu_experts_gguf : o.experts_gguf;
+  // The drafts' cumulative probability (see the header): verifying a row costs more with fp8 experts on the cards
+  // (fewer fit, more of the routing goes to the APU), so they verify fewer; with NVFP4 only on the APU as well.
   if (!o.spec_min_conf_set) o.spec_min_conf = o.experts_gguf.empty() ? 0.4f : 0.2f;
   if (!o.model_name_set) o.scfg.model_name = "hy4-flash";
   if (o.prefix_snapshots < 0) o.prefix_snapshots = 64;
@@ -483,11 +490,13 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   geo.num_pages = int((kv_tokens + model::kPageTokens - 1) / model::kPageTokens);
 
   std::unique_ptr<model::Checkpoint> gk;  // NVFP4 experts from a GGUF build (AngelSlim's SPARK-4Bit)
-  if (!o.experts_gguf.empty()) gk = model::Checkpoint::open_gguf({o.experts_gguf});
+  if (!gguf.empty()) gk = model::Checkpoint::open_gguf({gguf});
   engine::Hy4PlanInput pin;
   pin.cfg = &c;
   pin.ck = ck.get();
   pin.nvfp4 = bool(gk);
+  pin.nvfp4_apu_only = apu_only;
+  const char* formats = !gk ? "FP8" : apu_only ? "FP8 on the cards, NVFP4 (GGUF) on the APU" : "NVFP4 (GGUF)";
   pin.usage = engine::load_usage_profile(o.profile, c.n_layers, c.n_experts);
   // --routing-log: the counts earlier runs saved, half of the placement; this run adds its own to the file.
   const auto logged = o.routing_log.empty() ? std::vector<std::vector<uint64_t>>{}
@@ -510,7 +519,7 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
     std::printf("geometry: kv pool %lld tokens (%d pages), up to %d tokens per request, %d requests at once; step %d "
                 "tokens; Hy4 flash, %s experts\n",
                 (long long)(geo.num_pages) * model::kPageTokens, geo.num_pages, max_seq, o.max_slots, o.max_batch,
-                gk ? "NVFP4 (GGUF)" : "FP8");
+                formats);
     try {
       std::printf("%s", engine::make_hy4_plan(pin).summary().c_str());
     } catch (const std::exception& e) {
@@ -526,9 +535,9 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   std::printf("engram pack: %s\n", o.engram_dir.c_str());
   std::fflush(stdout);
   const auto t0 = std::chrono::steady_clock::now();
-  if (gk) std::printf("routed experts: NVFP4 from %s\n", o.experts_gguf.c_str());
+  if (gk) std::printf("routed experts: %s, NVFP4 from %s\n", formats, gguf.c_str());
   engine::Hy4ResidentModel model(c, *ck, o.engram_dir, plan, geo, o.max_batch, max_seq, pin.max_logit_rows,
-                                 plan.snapshots, false, gk.get(), dfly, vision);
+                                 plan.snapshots, false, gk.get(), dfly, vision, apu_only);
   if (vision) std::printf("vision tower on the APU\n");
   if (dfly) std::printf("DFly2 drafts: %d per step verified\n", o.spec_drafts);
   std::printf("loaded in %.1f s; kv pool %lld tokens, up to %d per request, %d requests at once\n",
@@ -604,6 +613,7 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--exl3") o.exl3_dir = v;
     else if (a == "--engram") o.engram_dir = v;
     else if (a == "--experts-gguf") o.experts_gguf = v;
+    else if (a == "--apu-experts-gguf") o.apu_experts_gguf = v;
     else if (a == "--profile") o.profile = v, o.profile_set = true;
     else if (a == "--routing-log") o.routing_log = v;
     else if (a == "--host") o.scfg.host = v;

@@ -2,9 +2,11 @@
 // Glm5ResidentModel, on model/hy4.hpp.
 //
 // card 0: the embedding and its layers; card 1: its layers and the head; each layer's dense weights (fp8), its
-// paged attention rows / window rings, and its hot routed experts (e4m3) on its card; the cold experts on the APU
+// paged attention rows / window rings, and its hot routed experts on its card; the cold experts on the APU
 // (Hy4ApuExperts: one channel per card, device-ordered flags, no host waits; one compact bf16 latent row per token
-// crosses to the APU, one fp32 latent row per token comes back). Two steps in flight: card 0 runs step k + 1 while
+// crosses to the APU, one fp32 latent row per token comes back). The routed experts are the release's e4m3, or NVFP4
+// from a GGUF build: everywhere, or (nvfp4_apu_only) only the APU's cold ones, the cards keeping e4m3 for the routing
+// that lands on them (the kernels dispatch on each device's weights). Two steps in flight: card 0 runs step k + 1 while
 // card 1 finishes step k; the residual crosses once per step through pinned memory. The Engram rows of a step are
 // looked up on the host at submit (the store reads the SSD pack) into pinned memory the cards read directly; each
 // slot keeps its last two tokens for the n-grams of its next chunk. Prefix snapshots: a slot's window rings, its
@@ -83,7 +85,8 @@ struct Hy4PlanInput {
   int snapshots = 0;
   bool mxfp4 = false;  // routed experts converted to MXFP4 at load
   bool nvfp4 = false;  // routed experts in NVFP4 from a GGUF build
-  bool dfly = false;   // the DFly2 drafter (card 1: its weights, the embedding table, its scratch)
+  bool nvfp4_apu_only = false;  // with nvfp4: only the APU's cold experts NVFP4, the cards' hot ones the release's fp8
+  bool dfly = false;  // the DFly2 drafter (card 1: its weights, the embedding table, its scratch)
   bool vision = false;  // the vision tower (the APU: its weights and a scratch for the largest image)
 };
 Plan make_hy4_plan(const Hy4PlanInput& in);
@@ -96,7 +99,8 @@ class Hy4ResidentModel final : public StepModel {
   Hy4ResidentModel(const model::Hy4Config& c, const model::Checkpoint& ck, const std::string& engram_dir,
                    const Plan& plan, const model::CacheGeometry& geo, int max_tokens, int max_seq,
                    int max_logit_rows = 0, int snapshots = 0, bool mxfp4 = false,
-                   const model::Checkpoint* experts_gguf = nullptr, bool dfly = false, bool vision = false);
+                   const model::Checkpoint* experts_gguf = nullptr, bool dfly = false, bool vision = false,
+                   bool nvfp4_apu_only = false);
   ~Hy4ResidentModel() override;
 
   int vocab() const override { return c_.vocab; }

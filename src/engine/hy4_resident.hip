@@ -196,9 +196,12 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
     double share;
     int layer, expert;
   };
-  const size_t eb = model::hy4_expert_bytes(c, in.nvfp4   ? model::Hy4ExpertFormat::Nvfp4
-                                              : in.mxfp4 ? model::Hy4ExpertFormat::Mxfp4
-                                                         : model::Hy4ExpertFormat::Fp8);
+  const auto format = [&](bool apu) {
+    return in.nvfp4 && (apu || !in.nvfp4_apu_only) ? model::Hy4ExpertFormat::Nvfp4
+           : in.mxfp4                              ? model::Hy4ExpertFormat::Mxfp4
+                                                   : model::Hy4ExpertFormat::Fp8;
+  };
+  const size_t eb = model::hy4_expert_bytes(c, format(false)), apu_eb = model::hy4_expert_bytes(c, format(true));
   std::vector<Cand> cands[2];
   double layers_moe = 0;
   for (int L = 0; L < c.n_layers; ++L) {
@@ -222,7 +225,7 @@ Plan make_hy4_plan(const Hy4PlanInput& in) {
   }
   for (int kc = 0; kc < 2; ++kc)
     for (const auto& cd : cands[kc])
-      if (!pl.on_card[size_t(cd.layer)][size_t(cd.expert)]) pl.apu_experts += eb;
+      if (!pl.on_card[size_t(cd.layer)][size_t(cd.expert)]) pl.apu_experts += apu_eb;
   pl.routed_on_cards = mass_cards / std::max(layers_moe, 1.0);
   pl.apu_free = info(pl.apu).free_bytes;
   const size_t cap = size_t(in.max_tokens) * c.n_active;
@@ -276,11 +279,13 @@ struct Hy4ResidentModel::Vision {
 Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Checkpoint& ck,
                                    const std::string& engram_dir, const Plan& plan, const model::CacheGeometry& geo,
                                    int max_tokens, int max_seq, int max_logit_rows, int snapshots, bool mxfp4,
-                                   const model::Checkpoint* experts_gguf, bool dfly, bool vision)
+                                   const model::Checkpoint* experts_gguf, bool dfly, bool vision,
+                                   bool nvfp4_apu_only)
     : c_(c), plan_(plan), geo_(geo), max_tokens_(max_tokens),
       max_logit_rows_(max_logit_rows > 0 ? std::min(max_logit_rows, max_tokens) : max_tokens),
       snapshots_(snapshots) {
   if (geo.max_pages_per_seq * k::kHy4PageRows < max_seq) throw std::runtime_error("hy4: block table too narrow");
+  if (nvfp4_apu_only && !experts_gguf) throw std::runtime_error("hy4: NVFP4 on the APU needs the GGUF build");
   engram_ = std::make_unique<model::Hy4Engram>(engram_dir, c);
   last2_.assign(size_t(geo.max_slots) * 2, -1);
   dfly_ = dfly;
@@ -326,8 +331,10 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
       model::Hy4LoadOptions lo;
       lo.expert_mask = &plan.on_card[size_t(L)];
       lo.mxfp4 = mxfp4;
-      lo.experts_gguf = experts_gguf;
-      lo.experts_up = gup.get();
+      if (!nvfp4_apu_only) {  // else the release's e4m3 experts on the cards
+        lo.experts_gguf = experts_gguf;
+        lo.experts_up = gup.get();
+      }
       lo.up = &up;
       cd.w.push_back(model::load_hy4_layer(ck, c, L, cd.dev, cd.st, lo));
       cd.cache.push_back(model::make_hy4_cache(c, L, geo.max_slots, geo.num_pages, cd.dev, cd.st,

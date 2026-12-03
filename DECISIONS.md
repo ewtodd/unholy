@@ -1886,3 +1886,33 @@ ms a step (49.9), 58.2 tok/s mean (53.5); the owner's production log does not fi
 hot set's fit to the workload is worth ~10%: the next lever is a per-conversation expert cache (swaps within a
 layer's slots, the APU holding every expert: 84 GB in NVFP4, fits; fp8's 149 GB does not, it would need two-way
 swaps).
+
+## 2026-12-02 — Hy4 flash: fp8 experts on the cards, NVFP4 on the APU
+
+The owner prefers the release's fp8 experts; production serves AngelSlim's NVFP4 for speed (fp8 37.9 vs NVFP4 52.2
+tok/s below). The difference is the APU's: fp8 experts are twice NVFP4's size, so fewer fit on the cards and each cold
+one the APU streams costs twice the bytes. `--apu-experts-gguf FILE` (serve and unholy-hy4-resident-test) keeps the
+release's fp8 for the cards' hot experts and loads only the APU's cold ones from the GGUF. No kernel changed: each
+device's layer weights carry their format and the expert dispatch reads it; fp8 and NVFP4 take the same tile rows.
+The plan sizes the cards' experts as fp8 and the APU's as NVFP4 (cold experts 64.9 GB, vs 115.3 GB fp8 and 50.3 GB
+NVFP4).
+
+Measured with tools/box/hy4-formats.sh (production paused; /work/runs/2026-12-02-hy4-formats), the placement as
+production's: data/expert_profile_hy4_mixed.txt plus a copy of production's routing log.
+- Served decode, one stream, drafts on, code / prose / reasoning twice each, mean: fp8 37.9 tok/s (draft rule 0.4),
+  the hybrid 47.6 (0.4; 45.5 at 0.3, 45.2 at 0.2), NVFP4 52.2 (0.2). Code and prose alone: 33.3 / 40.2 / 45.4. The
+  cards took 37.4% / 37.2% / 59.9% of these prompts' routing (the plan predicted 48.4 / 48.4 / 68.1%).
+- Accuracy with the expert room serve leaves the cards beside its 1M-token pool (resident test, --card-margin-gb
+  11.8; 47% of the routing predicted on the cards for fp8 and the hybrid, 66.5% for NVFP4), mean KL / top-1:
+  code1024 against the oracle fp8 7.38e-3 / 97.58%, hybrid 1.90e-2 / 96.12%, NVFP4 2.57e-2 / 95.54%; code4096
+  against its fp32 twin 7.00e-2 / 94.03%, 9.05e-2 / 92.64%, 1.44e-1 / 91.40%. With the test's own larger room (64%
+  predicted on the cards): hybrid 1.23e-2 / 97.29% and 8.75e-2 / 93.59% (fp8 8.72e-3 / 97.67%, 6.76e-2 / 94.52%;
+  NVFP4 2.47e-2 / 95.74%, 1.51e-1 / 91.28%).
+
+So the hybrid keeps three quarters of NVFP4's speed gain (+25% over fp8, -9% against NVFP4) and gives back between a
+quarter and two thirds of NVFP4's accuracy loss, depending on how much of the routing lands on the cards. Its quality
+follows the cards' share; the per-conversation expert cache (above) would raise both its speed and its fp8 share. The
+draft rule stays 0.4 for it: a verify row's cost is set by the cards' fp8 experts and the share left to the APU.
+fp8's own KL moves with the placement (7.4e-3 and 8.7e-3 here, 5.1e-3 with 2026-11-21's): the card and APU kernels
+round differently and the mean is carried by a few positions (median 2e-5). Which format production serves is the
+owner's choice.

@@ -108,7 +108,9 @@ older names of `--max-num-seqs`, `--max-model-len` and `--kv-tokens`.
       still have no cause (DECISIONS 2026-10-15: not the 230 W cap, no PCIe AER errors, VRAM ECC
       off).
 - [ ] The owner prefers the release's FP8 experts for quality, while production runs NVFP4 for
-      speed; speed work therefore targets FP8, where fewer experts fit on the cards.
+      speed; speed work therefore targets FP8, where fewer experts fit on the cards. 2026-12-02:
+      `--apu-experts-gguf` keeps FP8 on the cards and NVFP4 on the APU: 47.6 tok/s against 37.9 (FP8)
+      and 52.2 (NVFP4), accuracy between the two (DECISIONS 2026-12-02).
 
 The milestone checklist below is DeepSeek-V4's history; it is kept as written, and the live state of
 all three models is above.

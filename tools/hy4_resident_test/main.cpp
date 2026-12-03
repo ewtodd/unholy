@@ -3,7 +3,11 @@
 // as prefill steps of --chunk tokens and then one-token decode steps, every position's logits compared by KL and top-1.
 //
 //   unholy-hy4-resident-test --model DIR --oracle DIR [--engram DIR] [--profile FILE] [--chunk C] [--slots N]
-//                            [--card-margin-gb G] [--out logits.bin]
+//                            [--card-margin-gb G] [--out logits.bin] [--experts-gguf F | --apu-experts-gguf F]
+//                            [--routing-log F]
+//
+// --experts-gguf F: every routed expert in NVFP4 from F; --apu-experts-gguf F: only the APU's cold ones (the cards
+// keep the release's fp8). --routing-log F: serve's routing log mixed into --profile's placement as serve does it.
 //
 // --slots N runs the sequence in slot N - 1 of N (block tables offset by the earlier slots' pages): a slot other than 0.
 //
@@ -49,7 +53,7 @@ std::string read_text(const std::string& p) {
 
 int main(int argc, char** argv) {
   std::string model_dir = "/scratch/models/hy4-flash-fp8", engram = "/scratch/models/hy4-flash-engram", oracle,
-              profile = "data/expert_profile_hy4_code4k.txt", out_path, experts_gguf;
+              profile = "data/expert_profile_hy4_code4k.txt", out_path, experts_gguf, apu_experts_gguf, routing_log;
   int chunk = 512, slots = 1, spec = 0;
   std::string spec_only;
   bool mxfp4 = false;
@@ -67,6 +71,8 @@ int main(int argc, char** argv) {
     else if (a == "--out") out_path = next();
     else if (a == "--mxfp4") mxfp4 = true;
     else if (a == "--experts-gguf") experts_gguf = next();
+    else if (a == "--apu-experts-gguf") apu_experts_gguf = next();
+    else if (a == "--routing-log") routing_log = next();
     else if (a == "--spec") spec = std::stoi(next());
     else if (a == "--spec-only") spec_only = next();
     else {
@@ -78,7 +84,11 @@ int main(int argc, char** argv) {
   try {
     auto ck = model::Checkpoint::open(model_dir);
     std::unique_ptr<model::Checkpoint> gk;
-    if (!experts_gguf.empty()) gk = model::Checkpoint::open_gguf({experts_gguf});
+    if (!experts_gguf.empty() && !apu_experts_gguf.empty())
+      throw std::runtime_error("--experts-gguf or --apu-experts-gguf, not both");
+    const bool apu_only = !apu_experts_gguf.empty();
+    const std::string& gguf = apu_only ? apu_experts_gguf : experts_gguf;
+    if (!gguf.empty()) gk = model::Checkpoint::open_gguf({gguf});
     const auto c = model::Hy4Config::from_hf(ck->config());
     const auto meta = gufo::json::parse(read_text(oracle + "/meta.json"));
     const int S = int(meta.member_size("S")), P = int(meta.member_size("prompt"));
@@ -95,6 +105,8 @@ int main(int argc, char** argv) {
     pin.cfg = &c;
     pin.ck = ck.get();
     pin.usage = engine::load_usage_profile(profile, c.n_layers, c.n_experts);
+    if (!routing_log.empty())  // as serve --routing-log: the logged picks half of the placement
+      pin.usage = engine::mix_usage(pin.usage, engine::load_routing_counts(routing_log, c.n_layers, c.n_experts), 0.5);
     pin.geo = geo;
     pin.max_tokens = chunk;
     pin.max_seq = max_seq;
@@ -102,11 +114,13 @@ int main(int argc, char** argv) {
     pin.card_margin = size_t(margin * double(1ull << 30));
     pin.mxfp4 = mxfp4;
     pin.nvfp4 = bool(gk);
+    pin.nvfp4_apu_only = apu_only;
     pin.dfly = spec > 0;
     pin.vision = image;
     const auto plan = engine::make_hy4_plan(pin);
     std::printf("%s", plan.summary().c_str());
-    engine::Hy4ResidentModel m(c, *ck, engram, plan, geo, chunk, max_seq, chunk, 0, mxfp4, gk.get(), spec > 0, image);
+    engine::Hy4ResidentModel m(c, *ck, engram, plan, geo, chunk, max_seq, chunk, 0, mxfp4, gk.get(), spec > 0, image,
+                               apu_only);
     // The image: its block of pads, rows from our preprocessing and tower, the M-RoPE layout.
     std::vector<engine::MropeBlock> blocks;
     std::vector<uint16_t> img_rows;
