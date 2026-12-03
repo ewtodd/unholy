@@ -1620,11 +1620,13 @@ void hy4_mla_attn(const bf16* q, int H, const Hy4Keys& keys, const int32_t* idx,
   float* po = ws;
   float* pml = S > 1 ? ws + size_t(n) * S * H * L : nullptr;
   const dim3 grid(static_cast<unsigned>(n), static_cast<unsigned>(S));
-  if (H == 32)
+  if (H == 16)  // TP2: half of an indexed layer's 32 heads
+    mla_attn_kernel<16><<<grid, 64, 0, st>>>(q, keys, idx, w, window, pos, sinks, o, scale, counts, S, po, pml);
+  else if (H == 32)
     mla_attn_kernel<32><<<grid, 128, 0, st>>>(q, keys, idx, w, window, pos, sinks, o, scale, counts, S, po, pml);
   else if (H == 64)
     mla_attn_kernel<64><<<grid, 256, 0, st>>>(q, keys, idx, w, window, pos, sinks, o, scale, counts, S, po, pml);
-  else throw std::runtime_error("hy4_mla_attn: 32 or 64 heads");
+  else throw std::runtime_error("hy4_mla_attn: 16, 32 or 64 heads");
   UH_CHECK_LAUNCH();
   if (S > 1) {
     mla_combine_kernel<<<n * H, 128, 0, st>>>(po, pml, o, H, S);

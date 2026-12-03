@@ -72,6 +72,9 @@ today; the partial sums round once more, bf16 level), the spec test (drafted == 
 (tools/box/hy4-formats.sh / hy4-cache.sh: decode means, step times, the replay), unholy-curve's K sweep. Production
 switches only on the owner's word.
 
+**Status 2026-12-02:** phase A built and correct, but 1.13x on one row and no faster on multi-row steps (DECISIONS
+2026-12-02, "Hy4 TP2, phase A measured"); --tp2 stays off, B and later are on hold.
+
 **B Context-split KV** (if the owner wants 1M tokens with today's expert room).
 
 **Later:** the LM head by vocabulary halves (1.5 ms on card 1 alone today), DFly2 over both cards (5.5 ms), the

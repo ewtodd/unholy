@@ -1999,3 +1999,26 @@ TP2 (every layer split over both cards, experts spread over both for every layer
   (pages over the cards, merged softmax partials, a top-2048 merge for the indexer) or a 512k pool keeps ~4700: 48.4%.
 - Estimates from the traces: one row ~33 -> ~20-21 ms (1.6x plain decode); a 6-row verify ~60 -> ~45 ms and an
   8-row step ~70 -> ~55 ms (1.3x), the APU then the limit; more streams, more rows, less gain.
+
+## 2026-12-02 — Hy4 TP2, phase A measured: correct, little faster; not for production
+
+Phase A of docs/PLAN-hy4-tp2.md (4643ba5, the 16-head attention instantiation after it) on the box
+(/work/runs/2026-12-02-hy4-tp2-a, -b; tools/box/hy4-tp2.sh):
+- Correct. Without --tp2 the hybrid's code1024 run gives the same KL line as before TP2 (1.234e-02 / 97.29%, every
+  digit). With it: code1024 1.285e-2 / 97.38% (512-token chunks), 1.281e-2 / 97.29% (16-token chunks); code4096
+  against the fp32 twin 1.015e-1 / 93.52% (the layer split, similar placement: 8.75e-2 / 93.59%); the cards' streams
+  bit-identical every step (UNHOLY_HY4_TP2_CHECK); DFly2 drafted == plain greedy 200 of 200.
+- Little faster. unholy-curve at 32k (production's placement, margin 9.7): 1 token 33.1 -> 29.3 ms, 2 tokens 38.7 ->
+  36.5, 4 / 6 / 8 tokens unchanged (48.2 / 58.4 / 67.5 -> 48.7 / 58.3 / 67.5); prefill 1020 -> 847 tok/s; the host's
+  submit 2.0 -> 4.2 ms a step.
+- Why (rocprofv3, 8k): each card now runs every layer's kernels, 1450 a step instead of ~600, and most are
+  latency-bound, so halving them does not halve their time (the fp8 GEMVs 59 -> 31 us a call, 12.2 ms over both cards
+  before, 7.0 ms on each now); the replicated work (hyper-connection mixes, routing and dispatch, the indexer) runs on
+  both; the 16-head attention takes 139 us a call against 60 us for 32 heads (half the threads stream the same keys);
+  the exchanges' waits are 3.3-4.3 ms a step. At eight rows the APU computes 35.8 ms of NVFP4 experts a step and the
+  cards wait for it (15-17 ms in tp_reduce, 11-13 ms on its flags): TP2 cannot help multi-row steps, which is what
+  verify steps and several agents at once make.
+So --tp2 stays off. The layer split is unchanged by the TP2 code (checked bit for bit). What bounds the steps the owner
+runs most (several streams, drafts) is the APU's cold experts; for one row, the launches. Either would have to move
+before TP2 could pay: fewer, fused kernels (the all-reduce folded into its neighbours, a 16-head attention that shares
+the key stream), and less work on the APU.
