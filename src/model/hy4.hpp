@@ -231,6 +231,7 @@ enum Hy4Buf : int {
   kBufLogits, kBufSel, kBufRw, kBufLat, kBufEIdx, kBufEWt, kBufRowExpert, kBufPidx, kBufTok2u,  // MoE
   kBufExpIn, kBufGu, kBufEh, kBufPout, kBufMsum, kBufRouted, kBufShared, kBufShG, kBufShU, kBufShH,
   kBufMoeCount, kBufMoeOff, kBufMoeFill, kBufMoePlan, kBufMoeLTiles, kBufMoeRTiles, kBufRouteHist,
+  kBufRouteHistDecode,  // the routing histogram of steps of up to kHy4DecodeHistTokens tokens (the rest: kBufRouteHist)
   kBufMlpG, kBufMlpU, kBufMlpH,                                                              // dense MLP
   kBufEngRows, kBufEngKv,                                                                    // Engram
   kBufDenseTiles,                                                                            // fp8 linears
@@ -277,6 +278,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
 // Rows per expert tile for a step of `tokens` tokens: fp8 kHy4GemvRows up to kHy4GemvTokens tokens, else kHy4TileRows; MXFP4 the mx GEMV's when mx_use_gemv(tokens),
 // else kExl3TileRows. hy4_max_tiles: the tile list's room for a step of up to max_tokens tokens.
 constexpr int kHy4GemvTokens = 32;  // steps of up to this many tokens take the fp8 GEMVs
+constexpr int kHy4DecodeHistTokens = 64;  // steps of up to this many tokens count in kBufRouteHistDecode (8 x 6 rows)
 int hy4_expert_tile_rows(bool mx, int tokens);
 int hy4_max_tiles(const Hy4Config& c, int max_tokens);
 

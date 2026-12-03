@@ -6,9 +6,10 @@
 // few spare slots. A swap fills a free slot with a candidate expert, then (at a step boundary) makes the candidate
 // resident and its victim not; the victim's slot is free again once that step has finished.
 //
-// Demand: the routing histogram's growth since the last tick, decayed by routed tokens (half every
-// half_life_tokens), plus the placement profile worth prior_tokens tokens of picks. A candidate replaces a victim when
-// its demand beats the victim's by the margin factor plus min_picks picks.
+// Demand: the routing histogram's growth since the last tick (Hy4: decode-sized steps; prefill-sized ones weigh
+// other_weight, as the cache serves decode), decayed by routed tokens (half every half_life_tokens), plus the
+// placement profile worth prior_tokens tokens of picks. A candidate replaces a victim when its demand beats the
+// victim's by the margin factor plus min_picks picks.
 #pragma once
 
 #include <cstdint>
@@ -24,7 +25,13 @@ struct ExpertCacheOptions {
   double margin = 1.5;             // a candidate's demand must exceed margin x its victim's ...
   double min_picks = 2;            // ... plus this many picks
   int max_swaps_per_tick = 16;     // swaps started per card per tick
+  double other_weight = 0.1;       // tick's second histogram (prefill-sized steps): a pick counts this much
 };
+
+// Defaults, overridden by UNHOLY_HY4_CACHE_{HALF_LIFE,PRIOR,MARGIN,MIN_PICKS,PREFILL_WEIGHT} (other_weight) and
+// UNHOLY_HY4_CACHE_RATE (swaps per second per card, default 150) with UNHOLY_HY4_CACHE_TICK_MS (default 100), which
+// also sets tick_ms.
+ExpertCacheOptions expert_cache_options_from_env(int& tick_ms);
 
 class ExpertCachePolicy {
  public:
@@ -40,9 +47,11 @@ class ExpertCachePolicy {
     int layer = -1, expert = -1;       // the candidate
     int out_layer = -1, out_expert = -1;  // the victim
   };
-  // counts: the cumulative routing histogram [layer][expert] (a smaller count than the last tick's: a reset). Returns
-  // the swaps to start: each holds a free slot until published or cancelled.
-  std::vector<Swap> tick(const std::vector<std::vector<uint64_t>>& counts);
+  // counts: the cumulative routing histogram [layer][expert] (a smaller count than the last tick's: a reset); other
+  // (optional): a second one whose picks weigh other_weight each (Hy4: prefill-sized steps, counts the decode-sized
+  // ones), not in picks(). Returns the swaps to start: each holds a free slot until published or cancelled.
+  std::vector<Swap> tick(const std::vector<std::vector<uint64_t>>& counts,
+                         const std::vector<std::vector<uint64_t>>* other = nullptr);
   // The candidate is in its slot and the step `ticket` makes it resident (and the victim not): the victim's slot is
   // free once waited(ticket') for some ticket' >= ticket.
   void published(const Swap& s, uint64_t ticket);
@@ -68,7 +77,7 @@ class ExpertCachePolicy {
   std::vector<std::vector<int>> slot_;
   std::vector<std::vector<double>> prior_;   // per layer, sums to 1 over the experts
   std::vector<std::vector<double>> recent_;  // decayed picks
-  std::vector<std::vector<uint64_t>> last_;  // the histogram at the last tick
+  std::vector<std::vector<uint64_t>> last_, last_other_;  // the histograms at the last tick
   bool have_last_ = false;
   std::vector<int> slots_;
   std::vector<std::vector<int>> free_;

@@ -1040,7 +1040,8 @@ std::vector<size_t> scratch_sizes(const Hy4Config& c, int max_tokens, int max_se
       2 * sizeof(k::MoePlan),
       (max_tiles + E + 1) * sizeof(k::Exl3Tile),
       (max_tiles + E + 1) * sizeof(k::Exl3Tile),
-      size_t(c.n_layers) * E * 4,         // routing histogram
+      size_t(c.n_layers) * E * 4,         // routing histogram: prefill-sized steps
+      size_t(c.n_layers) * E * 4,         // routing histogram: decode-sized steps
       T * c.inter * 2, T * c.inter * 2, T * c.inter * 2,  // dense MLP
       T * 1536 * 2,                       // Engram rows
       T * 5 * D * 4,                      // Engram projections (fp32)

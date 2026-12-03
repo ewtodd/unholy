@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace unholy::engine {
@@ -49,37 +50,49 @@ double ExpertCachePolicy::demand(int layer, int expert) const {
   return recent_[size_t(layer)][size_t(expert)] + o_.prior_tokens * top_k_ * prior_[size_t(layer)][size_t(expert)];
 }
 
-std::vector<ExpertCachePolicy::Swap> ExpertCachePolicy::tick(const std::vector<std::vector<uint64_t>>& counts) {
-  if (counts.size() != size_t(n_layers_)) throw std::invalid_argument("expert cache: histogram of another model");
+std::vector<ExpertCachePolicy::Swap> ExpertCachePolicy::tick(const std::vector<std::vector<uint64_t>>& counts,
+                                                             const std::vector<std::vector<uint64_t>>* other) {
+  for (const auto* h : {&counts, other}) {
+    if (!h) continue;
+    if (h->size() != size_t(n_layers_)) throw std::invalid_argument("expert cache: histogram of another model");
+    for (const auto& row : *h)
+      if (row.size() != size_t(n_experts_)) throw std::invalid_argument("expert cache: histogram width");
+  }
   if (!have_last_) {
     last_ = counts;
+    if (other) last_other_ = *other;
     have_last_ = true;
     return {};
   }
-  uint64_t total = 0;
+  if (other && last_other_.empty()) last_other_ = *other;
+  const auto grew = [](uint64_t now, uint64_t before) { return now >= before ? now - before : now; };  // a reset
+  double weighted = 0;
   int moe_layers = 0;
-  std::vector<std::vector<uint64_t>> delta(static_cast<size_t>(n_layers_));
+  std::vector<std::vector<double>> delta(static_cast<size_t>(n_layers_));
   for (int L = 0; L < n_layers_; ++L) {
-    if (counts[size_t(L)].size() != size_t(n_experts_)) throw std::invalid_argument("expert cache: histogram width");
     if (layer_card_[size_t(L)] < 0) continue;
     ++moe_layers;
     auto& d = delta[size_t(L)];
     d.resize(size_t(n_experts_));
     for (int e = 0; e < n_experts_; ++e) {
-      const uint64_t now = counts[size_t(L)][size_t(e)], before = last_[size_t(L)][size_t(e)];
-      d[size_t(e)] = now >= before ? now - before : now;  // a reset starts the count again
-      total += d[size_t(e)];
-      if (state_[size_t(L)][size_t(e)] & kResident) picks_cards_ += d[size_t(e)];
+      const uint64_t g = grew(counts[size_t(L)][size_t(e)], last_[size_t(L)][size_t(e)]);
+      picks_ += g;
+      if (state_[size_t(L)][size_t(e)] & kResident) picks_cards_ += g;
+      d[size_t(e)] = double(g);
+      if (other)
+        d[size_t(e)] +=
+            o_.other_weight * double(grew((*other)[size_t(L)][size_t(e)], last_other_[size_t(L)][size_t(e)]));
+      weighted += d[size_t(e)];
     }
   }
   last_ = counts;
-  picks_ += total;
-  const double tokens = moe_layers ? double(total) / (double(top_k_) * moe_layers) : 0.0;
+  if (other) last_other_ = *other;
+  const double tokens = moe_layers ? weighted / (double(top_k_) * moe_layers) : 0.0;
   const double decay = std::pow(0.5, tokens / o_.half_life_tokens);
   for (int L = 0; L < n_layers_; ++L)
     if (layer_card_[size_t(L)] >= 0)
       for (int e = 0; e < n_experts_; ++e)
-        recent_[size_t(L)][size_t(e)] = recent_[size_t(L)][size_t(e)] * decay + double(delta[size_t(L)][size_t(e)]);
+        recent_[size_t(L)][size_t(e)] = recent_[size_t(L)][size_t(e)] * decay + delta[size_t(L)][size_t(e)];
 
   std::vector<Swap> out;
   struct Entry {
@@ -147,6 +160,27 @@ void ExpertCachePolicy::waited(uint64_t ticket) {
                                   [&](const Releasing& r) { return r.ticket > ticket; });
   for (auto r = it; r != releasing_.end(); ++r) free_[size_t(r->card)].push_back(r->slot);
   releasing_.erase(it, releasing_.end());
+}
+
+}  // namespace unholy::engine
+
+namespace unholy::engine {
+
+ExpertCacheOptions expert_cache_options_from_env(int& tick_ms) {
+  const auto env = [](const char* name, double def) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atof(v) : def;
+  };
+  ExpertCacheOptions o;
+  o.half_life_tokens = env("UNHOLY_HY4_CACHE_HALF_LIFE", o.half_life_tokens);
+  o.prior_tokens = env("UNHOLY_HY4_CACHE_PRIOR", o.prior_tokens);
+  o.margin = env("UNHOLY_HY4_CACHE_MARGIN", o.margin);
+  o.min_picks = env("UNHOLY_HY4_CACHE_MIN_PICKS", o.min_picks);
+  o.other_weight = env("UNHOLY_HY4_CACHE_PREFILL_WEIGHT", o.other_weight);
+  tick_ms = std::max(1, int(env("UNHOLY_HY4_CACHE_TICK_MS", 100)));
+  const double rate = env("UNHOLY_HY4_CACHE_RATE", 150);
+  o.max_swaps_per_tick = std::max(1, int(rate * tick_ms / 1000.0 + 0.5));
+  return o;
 }
 
 }  // namespace unholy::engine

@@ -285,7 +285,9 @@ void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, cons
   int32_t* pidx = s.at<int32_t>(kBufPidx);
   int32_t* tok2u = s.at<int32_t>(kBufTok2u);
   int32_t* u2t = tok2u + T;
-  uint32_t* hist = s.at<uint32_t>(kBufRouteHist) + size_t(w.layer) * E;  // the running routing histogram
+  // The running routing histograms: decode-sized steps (decodes, verify rows, at most a prefill's short tail) apart.
+  const Hy4Buf hist_buf = T <= kHy4DecodeHistTokens ? kBufRouteHistDecode : kBufRouteHist;
+  uint32_t* hist = s.at<uint32_t>(hist_buf) + size_t(w.layer) * E;
   const int tile_rows = hy4_expert_tile_rows(w.mx, T);
   const int ct = cap_tiles(c, T, tile_rows);
   if (any_remote && (size_t(P) > remote->capacity_rows || ct > remote->max_tiles))

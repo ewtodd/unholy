@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/expert_cache.hpp"
 #include "engine/plan.hpp"
 #include "engine/step.hpp"
 #include "kernels/hy4.hpp"
@@ -88,6 +89,9 @@ struct Hy4PlanInput {
   bool nvfp4_apu_only = false;  // with nvfp4: only the APU's cold experts NVFP4, the cards' hot ones the release's fp8
   bool dfly = false;  // the DFly2 drafter (card 1: its weights, the embedding table, its scratch)
   bool vision = false;  // the vision tower (the APU: its weights and a scratch for the largest image)
+  // The per-conversation expert cache (with nvfp4_apu_only): this many spare fp8 expert slots per card, kept out of the
+  // hot experts' budget, and every expert in NVFP4 on the APU (not only the cold ones). 0: off.
+  int expert_cache_spares = 0;
 };
 Plan make_hy4_plan(const Hy4PlanInput& in);
 // Pinned host bytes of one prefix snapshot on card k (its window rings and indexer tails of one slot), and the
@@ -100,8 +104,16 @@ class Hy4ResidentModel final : public StepModel {
                    const Plan& plan, const model::CacheGeometry& geo, int max_tokens, int max_seq,
                    int max_logit_rows = 0, int snapshots = 0, bool mxfp4 = false,
                    const model::Checkpoint* experts_gguf = nullptr, bool dfly = false, bool vision = false,
-                   bool nvfp4_apu_only = false);
+                   bool nvfp4_apu_only = false, int expert_cache_spares = 0);
   ~Hy4ResidentModel() override;
+
+  // The per-conversation expert cache (needs expert_cache_spares > 0 at construction): a thread reads the routing
+  // histogram every tick_ms and chooses swaps (engine/expert_cache.hpp, prior: the placement profile), one filler
+  // thread per card reads each candidate's fp8 slices from the checkpoint into a spare slot, and submit() publishes
+  // the filled ones at the start of each card's part of a step (one kernel rewrites the layers' expert tables and
+  // residency on the card's stream, so the steps before it keep the old ones).
+  void start_expert_cache(const std::vector<std::vector<double>>& prior, const ExpertCacheOptions& o, int tick_ms);
+  std::string expert_cache_stats() const;
 
   int vocab() const override { return c_.vocab; }
   int max_tokens() const override { return max_tokens_; }
@@ -127,7 +139,8 @@ class Hy4ResidentModel final : public StepModel {
   void encode_image(const vision::Hy4Patches& p, std::vector<uint16_t>& rows);
 
   const Plan& plan() const { return plan_; }
-  std::vector<std::vector<uint64_t>> routing_histogram() const;
+  // The running routing histogram [layer][expert]: part 0 every step, 1 decode-sized steps, 2 the others.
+  std::vector<std::vector<uint64_t>> routing_histogram(int part = 0) const;
   void reset_routing_histogram();
   std::string routing_share() const;
 
@@ -197,6 +210,9 @@ class Hy4ResidentModel final : public StepModel {
   uint64_t next_ticket_ = 1;
   std::vector<int32_t> tables_;
   bool tables_dirty_ = false;
+  struct Cache;
+  std::unique_ptr<Cache> cache_;
+  void publish_cache_swaps(int kc, uint64_t ticket);
 };
 
 }  // namespace unholy::engine

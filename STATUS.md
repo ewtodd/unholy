@@ -99,9 +99,10 @@ older names of `--max-num-seqs`, `--max-model-len` and `--kv-tokens`.
 - [ ] Only 48% (card 1's layers) to 66% (card 0's) of the pairs in the served prompts are on the
       cards, where the plan predicted 73%. A placement made from those prompts' routing in sample
       gives 77-82% on the cards, 45.3 ms a step and 58.2 tok/s mean against 49.9 ms and 53.5;
-      the owner's production log does not fit those prompts (50.5 ms). The next lever is a
-      per-conversation expert cache, swapping within a layer's slots: the APU holds every NVFP4
-      expert (84 GB), but not the FP8 ones (149 GB), which would need two-way swaps.
+      the owner's production log does not fit those prompts (50.5 ms). 2026-12-02: the
+      per-conversation expert cache is in (`--expert-cache`, with FP8 on the cards and every expert
+      in NVFP4 on the APU); its share of the decode routing is 51-60%, bounded by the cards' 4640
+      FP8 slots.
 - [ ] A six-row verify step reads three to four times the expert bytes of a one-row decode step
       (the APU's cold experts take 32 ms instead of 11 ms), which holds back the draft gain.
 - [ ] Rare logits outliers in full engine-batch runs, one request in some runs at concurrency 1,
@@ -110,7 +111,9 @@ older names of `--max-num-seqs`, `--max-model-len` and `--kv-tokens`.
 - [ ] The owner prefers the release's FP8 experts for quality, while production runs NVFP4 for
       speed; speed work therefore targets FP8, where fewer experts fit on the cards. 2026-12-02:
       `--apu-experts-gguf` keeps FP8 on the cards and NVFP4 on the APU: 47.6 tok/s against 37.9 (FP8)
-      and 52.2 (NVFP4), accuracy between the two (DECISIONS 2026-12-02).
+      and 52.2 (NVFP4), accuracy between the two; `--expert-cache 32` moves the cards' FP8 copies with
+      the conversations: decode steps 4-9% shorter, 55% of the decode routing on the cards instead of
+      48% (DECISIONS 2026-12-02).
 
 The milestone checklist below is DeepSeek-V4's history; it is kept as written, and the live state of
 all three models is above.

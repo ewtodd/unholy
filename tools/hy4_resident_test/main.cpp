@@ -4,10 +4,13 @@
 //
 //   unholy-hy4-resident-test --model DIR --oracle DIR [--engram DIR] [--profile FILE] [--chunk C] [--slots N]
 //                            [--card-margin-gb G] [--out logits.bin] [--experts-gguf F | --apu-experts-gguf F]
-//                            [--routing-log F]
+//                            [--routing-log F] [--expert-cache N]
 //
 // --experts-gguf F: every routed expert in NVFP4 from F; --apu-experts-gguf F: only the APU's cold ones (the cards
 // keep the release's fp8). --routing-log F: serve's routing log mixed into --profile's placement as serve does it.
+// --expert-cache N (with --apu-experts-gguf): the per-conversation expert cache with N spare slots per card, running
+// while the test does (its stats at the end); with UNHOLY_HY4_CACHE_MARGIN=0 UNHOLY_HY4_CACHE_MIN_PICKS=-1e9 it
+// swaps at its full rate all along, a check that swapping never corrupts a step.
 //
 // --slots N runs the sequence in slot N - 1 of N (block tables offset by the earlier slots' pages): a slot other than 0.
 //
@@ -54,7 +57,7 @@ std::string read_text(const std::string& p) {
 int main(int argc, char** argv) {
   std::string model_dir = "/scratch/models/hy4-flash-fp8", engram = "/scratch/models/hy4-flash-engram", oracle,
               profile = "data/expert_profile_hy4_code4k.txt", out_path, experts_gguf, apu_experts_gguf, routing_log;
-  int chunk = 512, slots = 1, spec = 0;
+  int chunk = 512, slots = 1, spec = 0, expert_cache = 0;
   std::string spec_only;
   bool mxfp4 = false;
   double margin = 2.0;
@@ -73,6 +76,7 @@ int main(int argc, char** argv) {
     else if (a == "--experts-gguf") experts_gguf = next();
     else if (a == "--apu-experts-gguf") apu_experts_gguf = next();
     else if (a == "--routing-log") routing_log = next();
+    else if (a == "--expert-cache") expert_cache = std::stoi(next());
     else if (a == "--spec") spec = std::stoi(next());
     else if (a == "--spec-only") spec_only = next();
     else {
@@ -115,12 +119,17 @@ int main(int argc, char** argv) {
     pin.mxfp4 = mxfp4;
     pin.nvfp4 = bool(gk);
     pin.nvfp4_apu_only = apu_only;
+    pin.expert_cache_spares = expert_cache;
     pin.dfly = spec > 0;
     pin.vision = image;
     const auto plan = engine::make_hy4_plan(pin);
     std::printf("%s", plan.summary().c_str());
     engine::Hy4ResidentModel m(c, *ck, engram, plan, geo, chunk, max_seq, chunk, 0, mxfp4, gk.get(), spec > 0, image,
-                               apu_only);
+                               apu_only, expert_cache);
+    if (expert_cache > 0) {  // the cache running through the test (UNHOLY_HY4_CACHE_*: e.g. churn with MARGIN=0)
+      int tick_ms = 100;
+      m.start_expert_cache(pin.usage, engine::expert_cache_options_from_env(tick_ms), tick_ms);
+    }
     // The image: its block of pads, rows from our preprocessing and tower, the M-RoPE layout.
     std::vector<engine::MropeBlock> blocks;
     std::vector<uint16_t> img_rows;
@@ -347,6 +356,7 @@ int main(int argc, char** argv) {
     std::sort(kls.begin(), kls.end());
     std::printf("resident, slot %d of %d, %d positions: mean KL %.3e  median %.3e  p99 %.3e  top-1 agreement %.2f%%\n",
                 slot, slots, S, kl_sum / S, kls[kls.size() / 2], kls[kls.size() * 99 / 100], 100.0 * agree / S);
+    std::printf("max KL %.3e\n%s", kls.back(), m.expert_cache_stats().c_str());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;

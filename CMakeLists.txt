@@ -91,6 +91,8 @@ add_executable(unholy-sampler-test tools/sampler_test/main.cpp)
 target_link_libraries(unholy-sampler-test PRIVATE unholy_sched)
 add_executable(unholy-sched-test tools/sched_test/main.cpp)
 target_link_libraries(unholy-sched-test PRIVATE unholy_sched)
+add_executable(unholy-expert-cache-test tools/expert_cache_test/main.cpp)
+target_link_libraries(unholy-expert-cache-test PRIVATE unholy_sched)
 
 # Reference kernels + the DSV4 reference model path.
 add_library(unholy_ref STATIC
@@ -169,7 +171,7 @@ add_library(unholy_engine STATIC
 )
 set_source_files_properties(src/engine/plan.cpp PROPERTIES LANGUAGE HIP)
 target_include_directories(unholy_engine PUBLIC src third_party)
-target_link_libraries(unholy_engine PUBLIC unholy_ref unholy_glm unholy_hy4)
+target_link_libraries(unholy_engine PUBLIC unholy_ref unholy_glm unholy_hy4 unholy_sched)
 
 add_executable(unholy-resident-test tools/resident_test/main.hip)
 target_link_libraries(unholy-resident-test PRIVATE unholy_engine)
@@ -195,7 +197,8 @@ target_link_libraries(unholy PRIVATE unholy_server unholy_engine)
 
 add_executable(unholy-server-test tools/server_test/main.cpp)
 target_link_libraries(unholy-server-test PRIVATE unholy_server)
-install(TARGETS unholy unholy-text-test unholy-sched-test unholy-vision-test unholy-server-test RUNTIME DESTINATION bin)
+install(TARGETS unholy unholy-text-test unholy-sched-test unholy-expert-cache-test unholy-vision-test unholy-server-test
+        RUNTIME DESTINATION bin)
 install(FILES data/expert_profile_dsv4engine_code32k.txt data/expert_profile_unholy_mixed.txt
               data/expert_profile_unholy_code32k.txt data/expert_profile_glm53_mixed.txt
               data/expert_profile_glm53_broad.txt data/expert_profile_hy4_code4k.txt data/expert_profile_hy4_mixed.txt

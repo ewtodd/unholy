@@ -1916,3 +1916,34 @@ draft rule stays 0.4 for it: a verify row's cost is set by the cards' fp8 expert
 fp8's own KL moves with the placement (7.4e-3 and 8.7e-3 here, 5.1e-3 with 2026-11-21's): the card and APU kernels
 round differently and the mean is carried by a few positions (median 2e-5). Which format production serves is the
 owner's choice.
+
+## 2026-12-02 — Hy4 flash: a per-conversation expert cache on the cards
+
+With fp8 experts on the cards and NVFP4 on the APU (above), the cards hold 4640 of the 20992 routed experts and take
+37-48% of the routing; what is not on them runs in NVFP4 on the APU, slower and less accurate. `--expert-cache N`
+(with `--apu-experts-gguf`) lets the cards' fp8 copies follow the conversations being served:
+- The APU holds every expert in NVFP4 (83.6 GB instead of 64.9), so a card can drop an expert by its table alone.
+  Each card keeps N spare slots (32: 227 MB, out of the hot experts' room); a card's slots serve any of its layers.
+- engine/expert_cache.hpp (host-only): a thread reads the routing histograms every 100 ms; an expert's demand is its
+  recent picks, halved every 2048 routed tokens, plus the placement profile worth 256 tokens; a candidate replaces the
+  card's least-wanted resident when it beats it 1.5 times plus 2 picks, up to 150 swaps a second per card.
+- A filler thread per card reads the candidate's four fp8 slices (7.1 MB) from the release with O_DIRECT into a spare
+  slot on its own stream. submit() publishes the filled swaps at the start of each card's part of a step, one kernel
+  rewriting the layers' expert tables and residency on the card's stream: the steps before it keep the old tables, and
+  the victim's slot is free once that step is waited.
+- The routing histogram is now kept in two parts, steps of up to 64 tokens (decodes, verify rows) and the rest;
+  routing_histogram(), the routing log and the endpoints still sum both. The cache weighs a prefill pick 0.1: counting
+  every pick alike, its demand followed each turn's prefill, and an agent session's decode gained nothing (60.7 vs
+  61.0 ms a step below).
+
+Checks: unholy-expert-cache-test (CPU: the policy's slot ledger and behaviour; written by Hy4 flash as a son-of-anton
+delegate). Churn (tools/box/hy4-cache.sh): the resident test with the cache swapping at its full rate all along
+(margin 0, ~2270 swaps a run), against the oracle: code1024 in 16-token chunks KL 1.87e-2 vs 1.94e-2 without the
+cache, code4096 in 64-token chunks against its fp32 twin 9.93e-2 vs 9.25e-2, medians equal, no failed fill.
+
+Served (production flags; /work/runs/2026-12-02-hy4-cache), as decode step time (tok/s over tokens per step, so the
+drafts' acceptance, which the runs' sampled outputs change, falls out): short prompts with 600-token answers 56.9 ->
+51.9 ms (-8.8%); a recorded agent session replayed (tools/box/replay-chat.py, 23 turns to 64k tokens of context, 256
+tokens each) 60.7 -> 58.1 ms (-4.3%). The cards took 55% of the decode picks (51-60% a minute) where the load's
+placement predicts 48%. A 512-token half-life with 300 swaps a second: 57% on the cards, no faster (52.7 / 58.7 ms),
+the swaps' own traffic eating the gain.
