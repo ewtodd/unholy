@@ -356,10 +356,19 @@ void Hy4ResidentModel::start_expert_cache(const std::vector<std::vector<double>>
   if (!cache_) throw std::runtime_error("hy4: the expert cache needs spare slots at load");
   if (cache_->policy) throw std::runtime_error("hy4: the expert cache runs already");
   std::vector<int> layer_card(size_t(c_.n_layers), -1);
-  for (int L = 0; L < c_.n_layers; ++L)
-    if (!c_.is_dense(L)) layer_card[size_t(L)] = plan_.layer_card[size_t(L)];
+  std::vector<uint8_t> moe(size_t(c_.n_layers), 0);
+  std::vector<std::vector<int>> resident_card(size_t(c_.n_layers));
+  for (int L = 0; L < c_.n_layers; ++L) {
+    resident_card[size_t(L)].assign(plan_.on_card[size_t(L)].size(), -1);
+    if (c_.is_dense(L)) continue;
+    moe[size_t(L)] = 1;
+    layer_card[size_t(L)] = plan_.layer_card[size_t(L)];
+    for (size_t e = 0; e < plan_.on_card[size_t(L)].size(); ++e)
+      if (plan_.on_card[size_t(L)][e]) resident_card[size_t(L)][e] = layer_card[size_t(L)];
+  }
   const std::vector<int> spare_slots{cache_->spares, cache_->spares};
-  cache_->policy = std::make_unique<ExpertCachePolicy>(layer_card, plan_.on_card, prior, spare_slots, c_.n_active, o);
+  cache_->policy = std::make_unique<ExpertCachePolicy>(resident_card, moe, prior, spare_slots, c_.n_active,
+                                                       /*every_card=*/false, o, layer_card);
   for (int kc = 0; kc < 2; ++kc)
     if (cache_->policy->total_slots(kc) != int(cache_->slots[kc].size()))
       throw std::logic_error("hy4: the expert cache's slots and the policy's differ");

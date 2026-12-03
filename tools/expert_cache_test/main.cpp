@@ -41,7 +41,24 @@ struct Config {
   std::vector<std::vector<double>> prior;
   std::vector<int> spare;
   ExpertCacheOptions o;
-  ExpertCachePolicy make() const { return ExpertCachePolicy(card, resident, prior, spare, top_k, o); }
+  // TP2 (every_card): card[L] only tells MoE (>= 0) from dense (-1) layers, and resident_card (when set) says where
+  // each expert starts; otherwise resident marks the experts on their layer's card.
+  bool every_card = false;
+  std::vector<std::vector<int>> resident_card;
+  ExpertCachePolicy make() const {
+    std::vector<std::vector<int>> start = resident_card;
+    if (start.empty()) {
+      start.assign(card.size(), std::vector<int>(size_t(experts), -1));
+      for (size_t L = 0; L < card.size(); ++L)
+        for (int e = 0; e < experts; ++e)
+          if (resident[L][size_t(e)]) start[L][size_t(e)] = card[L];
+    }
+    std::vector<uint8_t> moe(card.size(), 0);
+    for (size_t L = 0; L < card.size(); ++L) moe[L] = card[L] >= 0;
+    // The one-card-per-layer behaviour is given each layer's card explicitly, as the engine does.
+    return every_card ? ExpertCachePolicy(start, moe, prior, spare, top_k, true, o)
+                      : ExpertCachePolicy(start, moe, prior, spare, top_k, false, o, card);
+  }
 };
 
 std::vector<double> uniform_weights(int n) { return std::vector<double>(size_t(n), 1.0); }
@@ -152,18 +169,26 @@ struct Driver {
     if (pending)
       for (const Swap& s : *pending) ++held[size_t(s.card)];
     for (int L = 0; L < int(cfg.card.size()); ++L) {
-      const int k = cfg.card[size_t(L)];
       for (int e = 0; e < cfg.experts; ++e) {
         const bool res = p.resident(L, e);
         const int slot = p.slot_of(L, e);
-        if (k < 0) {
+        const int k = cfg.every_card && res ? p.card_of(L, e) : cfg.card[size_t(L)];
+        if (cfg.card[size_t(L)] < 0) {
           if (res || slot != -1) {
             std::printf("  dense layer %d expert %d has state/slot %d/%d\n", L, e, int(res), slot);
             return false;
           }
           continue;
         }
-        if (slot >= p.total_slots(k)) {
+        if (res && (k < 0 || p.card_of(L, e) != k)) {
+          std::printf("  layer %d expert %d resident on card %d, want %d\n", L, e, p.card_of(L, e), k);
+          return false;
+        }
+        if (!res && p.card_of(L, e) != -1) {
+          std::printf("  layer %d expert %d not resident but on card %d\n", L, e, p.card_of(L, e));
+          return false;
+        }
+        if (k >= 0 && slot >= p.total_slots(k)) {
           std::printf("  layer %d expert %d slot %d outside card %d's %d slots\n", L, e, slot, k, p.total_slots(k));
           return false;
         }
@@ -186,10 +211,19 @@ struct Driver {
     return true;
   }
   bool swaps_ok(const std::vector<Swap>& swaps) const {
+    std::set<std::pair<int, int>> candidates, victims;
     for (const Swap& s : swaps) {
-      if (s.card < 0 || s.card >= int(cfg.spare.size()) || cfg.card[size_t(s.layer)] != s.card ||
-          cfg.card[size_t(s.out_layer)] != s.card || s.slot < 0 || s.slot >= p.total_slots(s.card) ||
-          p.resident(s.layer, s.expert) || !p.resident(s.out_layer, s.out_expert) || p.slot_of(s.layer, s.expert) != -1 ||
+      // One tick must not take a candidate twice (the two cards), nor evict one victim twice.
+      if (!candidates.insert({s.layer, s.expert}).second || !victims.insert({s.out_layer, s.out_expert}).second) {
+        std::printf("  swap taken twice in one tick: %d:%d for %d:%d\n", s.layer, s.expert, s.out_layer, s.out_expert);
+        return false;
+      }
+      const bool cards_ok = cfg.every_card ? cfg.card[size_t(s.layer)] >= 0 && cfg.card[size_t(s.out_layer)] >= 0 &&
+                                                 p.card_of(s.out_layer, s.out_expert) == s.card
+                                           : cfg.card[size_t(s.layer)] == s.card &&
+                                                 cfg.card[size_t(s.out_layer)] == s.card;
+      if (s.card < 0 || s.card >= int(cfg.spare.size()) || !cards_ok || p.card_of(s.layer, s.expert) != -1 ||
+          s.slot < 0 || s.slot >= p.total_slots(s.card) || p.resident(s.layer, s.expert) || !p.resident(s.out_layer, s.out_expert) || p.slot_of(s.layer, s.expert) != -1 ||
           p.slot_of(s.out_layer, s.out_expert) < 0) {
         std::printf("  invalid swap: card %d (layer cards %d/%d) slot %d, %d:%d (res %d slot %d) for %d:%d (res %d slot %d)\n",
                     s.card, cfg.card[size_t(s.layer)], cfg.card[size_t(s.out_layer)], s.slot, s.layer, s.expert,
@@ -527,6 +561,188 @@ void following_case() {
         std::to_string(fast) + " vs " + std::to_string(slow) + " ticks");
 }
 
+// TP2: a dense layer and four MoE layers, 32 experts each. Experts 0..7 of every MoE layer start on card 0 and 8..15 on
+// card 1 (32 residents per card), with 3 / 5 spare slots. The prior marks the same 0..15 as the placement profile.
+Config tp2_config() {
+  Config c;
+  c.every_card = true;
+  c.card = {-1, 0, 0, 0, 0};  // only MoE (>= 0) against dense: every layer is on both cards
+  c.experts = 32;
+  c.top_k = 4;
+  c.spare = {3, 5};
+  c.o.half_life_tokens = 256;
+  c.o.prior_tokens = 64;
+  const int n = int(c.card.size());
+  c.resident_card.assign(size_t(n), std::vector<int>(size_t(c.experts), -1));
+  c.prior.assign(size_t(n), std::vector<double>(size_t(c.experts), 1.0 / c.experts));
+  for (int L = 1; L < n; ++L) {
+    for (int e = 0; e < c.experts; ++e) c.prior[size_t(L)][size_t(e)] = e < 16 ? 0.875 / 16 : 0.125 / 16;
+    for (int e = 0; e < 16; ++e) c.resident_card[size_t(L)][size_t(e)] = e / 8;
+  }
+  return c;
+}
+
+// The hot set of a TP2 layer: sixteen experts, shifted per layer so that the hot sets differ between layers.
+std::vector<int> tp2_hot(int layer) {
+  std::vector<int> hot;
+  for (int i = 0; i < 16; ++i) hot.push_back((16 + 3 * layer + i) % 32);
+  return hot;
+}
+
+int residents_on_card(const ExpertCachePolicy& p, int card, int layers, int experts) {
+  int n = 0;
+  for (int L = 0; L < layers; ++L)
+    for (int e = 0; e < experts; ++e) n += p.card_of(L, e) == card;
+  return n;
+}
+
+void tp2_layout_case() {
+  Config c = tp2_config();
+  ExpertCachePolicy p = c.make();
+  bool ok = true;
+  std::vector<int> next(2, 0);
+  for (int L = 0; L < int(c.card.size()); ++L)
+    for (int e = 0; e < c.experts; ++e) {
+      const int k = c.resident_card[size_t(L)][size_t(e)];
+      ok = ok && p.card_of(L, e) == k && p.resident(L, e) == (k >= 0);
+      ok = ok && p.slot_of(L, e) == (k >= 0 ? next[size_t(k)]++ : -1);
+    }
+  for (int k = 0; k < 2; ++k)
+    ok = ok && p.total_slots(k) == next[size_t(k)] + c.spare[size_t(k)] && p.free_slots(k) == c.spare[size_t(k)];
+  // Both cards hold residents of the same layers, 8 per layer each.
+  for (int L = 1; L < 5; ++L) {
+    int on[2] = {0, 0};
+    for (int e = 0; e < c.experts; ++e)
+      if (p.card_of(L, e) >= 0) ++on[p.card_of(L, e)];
+    ok = ok && on[0] == 8 && on[1] == 8;
+  }
+  check("tp2 layout: both cards, every layer", ok && next[0] == 32 && next[1] == 32);
+  Driver d(c, std::vector<std::vector<double>>(size_t(c.card.size()), uniform_weights(c.experts)));
+  d.add_tokens(32);
+  check("tp2 layout: first tick idle", d.p.tick(d.counts).empty() && d.ledger_ok());
+  bool threw = false;
+  try {  // a dense layer cannot hold residents
+    Config bad = tp2_config();
+    bad.resident_card[0][0] = 0;
+    bad.make();
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check("tp2 layout: dense residents throw", threw);
+}
+
+void tp2_convergence_case() {
+  Config c = tp2_config();
+  const int layers = int(c.card.size());
+  std::vector<std::vector<double>> w(size_t(layers), uniform_weights(c.experts));
+  for (int L = 1; L < layers; ++L) w[size_t(L)] = set_weights(c.experts, tp2_hot(L));
+  Driver d(c, w);
+  d.add_tokens(128);
+  d.p.tick(d.counts);
+  const uint64_t p0 = d.p.picks(), c0 = d.p.picks_on_cards();
+  bool ok = d.ledger_ok(), constant = true;
+  int ticks = 0;
+  bool settled = false;
+  for (; ticks < 200 && !settled; ++ticks) {
+    d.step(128);
+    ok = ok && d.last_swaps_ok && d.ledger_ok();  // swaps_ok also checks that no tick takes a candidate twice
+    for (int k = 0; k < 2; ++k) constant = constant && residents_on_card(d.p, k, layers, c.experts) == 32;
+    settled = true;
+    for (int L = 1; L < layers; ++L) {
+      if (!residents_in(L, d.p, tp2_hot(L), c.experts)) settled = false;
+      if (count_residents(L, d.p, c.experts) != 16) settled = false;  // 4 layers x 16 = both cards' 64 slots
+    }
+  }
+  const double first = c0 ? double(c0) / p0 : 0.0;
+  for (int i = 0; i < 120; ++i) {
+    d.step(128);
+    ok = ok && d.last_swaps_ok && d.ledger_ok();
+    for (int k = 0; k < 2; ++k) constant = constant && residents_on_card(d.p, k, layers, c.experts) == 32;
+  }
+  const double last = d.p.picks() ? double(d.p.picks_on_cards()) / d.p.picks() : 0.0;
+  // Residency of each expert is on exactly one card by construction of card_of; the ledger counts every resident once,
+  // so two cards cannot hold one expert and the totals still match.
+  check("tp2 convergence: residency follows", settled && ok, std::to_string(ticks) + " ticks, " +
+                                                                  std::to_string(d.p.swaps_published()) + " swaps");
+  check("tp2 convergence: card counts constant", constant);
+  check("tp2 convergence: on-card share rises", last > 0.9 && last > first + 0.4,
+        std::to_string(int(100 * first)) + "% -> " + std::to_string(int(100 * last)) + "%");
+  bool both = false;
+  int seen[2] = {0, 0};
+  for (int L = 1; L < layers; ++L)
+    for (int e = 0; e < c.experts; ++e)
+      if (d.p.card_of(L, e) >= 0) ++seen[d.p.card_of(L, e)];
+  both = seen[0] == 32 && seen[1] == 32;
+  check("tp2 convergence: both cards full", both, std::to_string(seen[0]) + " / " + std::to_string(seen[1]));
+}
+
+void tp2_distinct_case() {
+  // Both cards have free slots and want the same few hot experts: their swaps of one tick must differ, and each
+  // card's swap count stays within its own limit.
+  Config c = tp2_config();
+  c.spare = {6, 6};
+  c.o.max_swaps_per_tick = 4;
+  const int layers = int(c.card.size());
+  std::vector<std::vector<double>> w(size_t(layers), uniform_weights(c.experts));
+  for (int L = 1; L < layers; ++L) w[size_t(L)] = set_weights(c.experts, tp2_hot(L));
+  Driver d(c, w);
+  d.add_tokens(64);
+  d.p.tick(d.counts);
+  bool ok = true, both_cards = false;
+  std::set<std::pair<int, int>> taken;
+  for (int i = 0; i < 6; ++i) {
+    d.add_tokens(64);
+    const auto swaps = d.p.tick(d.counts);
+    ok = ok && d.swaps_ok(swaps) && d.ledger_ok(&swaps);
+    int per_card[2] = {0, 0};
+    for (const Swap& s : swaps) {
+      ++per_card[s.card];
+      ok = ok && taken.insert({s.layer, s.expert}).second;  // also never again once resident
+    }
+    ok = ok && per_card[0] <= 4 && per_card[1] <= 4;
+    both_cards = both_cards || (per_card[0] > 0 && per_card[1] > 0);
+    d.publish(swaps, d.ticket++);
+  }
+  check("tp2 distinct: no shared candidate", ok && both_cards);
+}
+
+void tp2_ledger_case() {
+  // The ledger holds with swaps pending, partly cancelled, published at a later ticket and released late.
+  Config c = tp2_config();
+  const int layers = int(c.card.size());
+  std::vector<std::vector<double>> w(size_t(layers), uniform_weights(c.experts));
+  for (int L = 1; L < layers; ++L) w[size_t(L)] = set_weights(c.experts, tp2_hot(L));
+  Driver d(c, w);
+  d.add_tokens(64);
+  d.p.tick(d.counts);
+  d.add_tokens(64);
+  auto swaps = d.p.tick(d.counts);
+  bool ok = !swaps.empty() && d.swaps_ok(swaps) && d.ledger_ok(&swaps);
+  std::vector<Swap> kept;
+  for (size_t i = 0; i < swaps.size(); ++i) {
+    if (i % 2) {
+      d.p.cancelled(swaps[i]);
+    } else {
+      kept.push_back(swaps[i]);
+    }
+  }
+  ok = ok && d.ledger_ok(&kept);
+  for (const Swap& s : kept) {
+    d.releasing.emplace_back(500, s.card, d.p.slot_of(s.out_layer, s.out_expert));
+    d.p.published(s, 500);
+  }
+  ok = ok && d.ledger_ok();
+  d.p.waited(499);
+  ok = ok && d.ledger_ok();
+  d.p.waited(500);
+  d.releasing.clear();
+  ok = ok && d.ledger_ok();
+  for (const Swap& s : kept)
+    ok = ok && d.p.card_of(s.layer, s.expert) == s.card && d.p.card_of(s.out_layer, s.out_expert) == -1;
+  check("tp2 ledger: pending, cancelled, released", ok, std::to_string(kept.size()) + " of " +
+                                                            std::to_string(swaps.size()) + " kept");
+}
+
 }  // namespace
 
 int main() {
@@ -540,6 +756,10 @@ int main() {
   accounting_case();
   errors_case();
   following_case();
+  tp2_layout_case();
+  tp2_convergence_case();
+  tp2_distinct_case();
+  tp2_ledger_case();
   std::printf("%s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

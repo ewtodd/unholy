@@ -1,10 +1,11 @@
 // Which routed experts the cards hold, following the conversations being served: the policy of the per-conversation
 // expert cache (Hy4 flash, engine/hy4_resident.hpp; DECISIONS 2026-12-02). Host-only, no devices.
 //
-// Every expert of a layer lives on the APU; its layer's card holds copies of some of them in slots. A card's slots are
-// interchangeable between its layers (every layer's experts have the same size): the experts resident at load, plus a
-// few spare slots. A swap fills a free slot with a candidate expert, then (at a step boundary) makes the candidate
-// resident and its victim not; the victim's slot is free again once that step has finished.
+// Every expert of a layer lives on the APU; its layer's card (with every_card, TP2: either card) holds copies of
+// some of them in slots. A card's slots are interchangeable between its layers (every layer's experts have the same
+// size): the experts resident at load, plus a few spare slots. A swap fills a free slot with a candidate expert, then
+// (at a step boundary) makes the candidate resident and its victim not; the victim's slot is free again once that
+// step has finished.
 //
 // Demand: the routing histogram's growth since the last tick (Hy4: decode-sized steps; prefill-sized ones weigh
 // other_weight, as the cache serves decode), decayed by routed tokens (half every half_life_tokens), plus the
@@ -35,12 +36,16 @@ ExpertCacheOptions expert_cache_options_from_env(int& tick_ms);
 
 class ExpertCachePolicy {
  public:
-  // layer_card[L]: the card holding layer L's copies (-1: a dense layer); resident[L][e]: on the card at load, in
-  // slots 0.. of that card in (layer, expert) order; prior: the placement profile; spare_slots[k]: card k's slots
-  // beyond those; top_k: experts routed per token.
-  ExpertCachePolicy(const std::vector<int>& layer_card, const std::vector<std::vector<uint8_t>>& resident,
+  // resident_card[L][e]: where the expert starts: -1 = on no card, k = in a slot of card k (slots 0.. of each card in
+  // (layer, expert) order, then the card's spares); moe[L]: 1 = an MoE layer, 0 = dense (no residents, never a
+  // candidate); prior: the placement profile; spare_slots[k]: card k's slots beyond the residents; top_k: experts
+  // routed per token. every_card (TP2): both cards run every layer, so a card's slots take an expert of any MoE layer
+  // and an expert is resident on at most one card. Without it each MoE layer belongs to one card, the only one its
+  // experts go to: layer_card[L] names it and may be left empty when every MoE layer starts with at least one
+  // resident, which then gives its card (residents of one layer on two cards throw).
+  ExpertCachePolicy(const std::vector<std::vector<int>>& resident_card, const std::vector<uint8_t>& moe,
                     const std::vector<std::vector<double>>& prior, const std::vector<int>& spare_slots, int top_k,
-                    ExpertCacheOptions o = {});
+                    bool every_card, ExpertCacheOptions o = {}, const std::vector<int>& layer_card = {});
 
   struct Swap {
     int card = -1, slot = -1;          // the slot the candidate goes into
@@ -60,6 +65,8 @@ class ExpertCachePolicy {
   void waited(uint64_t ticket);
 
   bool resident(int layer, int expert) const { return state_[size_t(layer)][size_t(expert)] & kResident; }
+  // The card holding the expert in a slot, -1 if none.
+  int card_of(int layer, int expert) const { return card_[size_t(layer)][size_t(expert)]; }
   int slot_of(int layer, int expert) const { return slot_[size_t(layer)][size_t(expert)]; }
   int free_slots(int card) const { return int(free_[size_t(card)].size()); }
   int total_slots(int card) const { return slots_[size_t(card)]; }
@@ -72,7 +79,10 @@ class ExpertCachePolicy {
   static constexpr uint8_t kResident = 1, kIncoming = 2, kOutgoing = 4;
   ExpertCacheOptions o_;
   int top_k_, n_layers_, n_experts_;
-  std::vector<int> layer_card_;
+  bool every_card_;
+  std::vector<int> layer_card_;  // without every_card: the card of each MoE layer's experts, -1 for dense layers
+  std::vector<uint8_t> moe_;
+  std::vector<std::vector<int>> card_;  // the card of each resident expert, -1 otherwise
   std::vector<std::vector<uint8_t>> state_;
   std::vector<std::vector<int>> slot_;
   std::vector<std::vector<double>> prior_;   // per layer, sums to 1 over the experts

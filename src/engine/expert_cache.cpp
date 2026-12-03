@@ -7,35 +7,54 @@
 
 namespace unholy::engine {
 
-ExpertCachePolicy::ExpertCachePolicy(const std::vector<int>& layer_card,
-                                     const std::vector<std::vector<uint8_t>>& resident,
-                                     const std::vector<std::vector<double>>& prior,
-                                     const std::vector<int>& spare_slots, int top_k, ExpertCacheOptions o)
-    : o_(o), top_k_(top_k), n_layers_(int(layer_card.size())), layer_card_(layer_card) {
-  if (resident.size() != layer_card.size() || prior.size() != layer_card.size() || resident.empty())
+ExpertCachePolicy::ExpertCachePolicy(const std::vector<std::vector<int>>& resident_card,
+                                     const std::vector<uint8_t>& moe, const std::vector<std::vector<double>>& prior,
+                                     const std::vector<int>& spare_slots, int top_k, bool every_card,
+                                     ExpertCacheOptions o, const std::vector<int>& layer_card)
+    : o_(o), top_k_(top_k), n_layers_(int(resident_card.size())), every_card_(every_card), moe_(moe) {
+  if (moe.size() != resident_card.size() || prior.size() != resident_card.size() || resident_card.empty() ||
+      (!layer_card.empty() && layer_card.size() != resident_card.size()))
     throw std::invalid_argument("expert cache: per-layer tables of different lengths");
-  n_experts_ = int(resident[0].size());
+  n_experts_ = int(resident_card[0].size());
   if (top_k_ <= 0 || n_experts_ <= 0) throw std::invalid_argument("expert cache: no experts");
   const int cards = int(spare_slots.size());
   state_.assign(size_t(n_layers_), std::vector<uint8_t>(size_t(n_experts_), 0));
   slot_.assign(size_t(n_layers_), std::vector<int>(size_t(n_experts_), -1));
+  card_.assign(size_t(n_layers_), std::vector<int>(size_t(n_experts_), -1));
   prior_.assign(size_t(n_layers_), std::vector<double>(size_t(n_experts_), 0.0));
   recent_.assign(size_t(n_layers_), std::vector<double>(size_t(n_experts_), 0.0));
   slots_.assign(size_t(cards), 0);
   free_.assign(size_t(cards), {});
+  layer_card_.assign(size_t(n_layers_), -1);
   for (int L = 0; L < n_layers_; ++L) {
-    const int k = layer_card_[size_t(L)];
-    if (k >= cards) throw std::invalid_argument("expert cache: layer on an unknown card");
-    if (resident[size_t(L)].size() != size_t(n_experts_) || prior[size_t(L)].size() != size_t(n_experts_))
+    if (resident_card[size_t(L)].size() != size_t(n_experts_) || prior[size_t(L)].size() != size_t(n_experts_))
       throw std::invalid_argument("expert cache: a layer with a different expert count");
-    if (k < 0) continue;
+    int owner = layer_card.empty() ? -1 : layer_card[size_t(L)];
+    if (owner >= cards) throw std::invalid_argument("expert cache: layer on an unknown card");
+    for (int e = 0; e < n_experts_; ++e) {
+      const int k = resident_card[size_t(L)][size_t(e)];
+      if (k < -1 || k >= cards) throw std::invalid_argument("expert cache: resident on an unknown card");
+      if (k < 0) continue;
+      if (!moe_[size_t(L)]) throw std::invalid_argument("expert cache: a dense layer with residents");
+      if (!every_card_) {
+        if (owner < 0) owner = k;
+        if (owner != k) throw std::invalid_argument("expert cache: a layer with residents on two cards");
+      }
+    }
+    if (!moe_[size_t(L)]) continue;
+    if (!every_card_) {
+      if (owner < 0) throw std::invalid_argument("expert cache: a layer on no card");
+      layer_card_[size_t(L)] = owner;
+    }
     double sum = 0;
     for (double v : prior[size_t(L)]) sum += std::max(v, 0.0);
     for (int e = 0; e < n_experts_; ++e) {
       prior_[size_t(L)][size_t(e)] = sum > 0 ? std::max(prior[size_t(L)][size_t(e)], 0.0) / sum : 1.0 / n_experts_;
-      if (resident[size_t(L)][size_t(e)]) {
+      const int k = resident_card[size_t(L)][size_t(e)];
+      if (k >= 0) {
         state_[size_t(L)][size_t(e)] = kResident;
         slot_[size_t(L)][size_t(e)] = slots_[size_t(k)]++;
+        card_[size_t(L)][size_t(e)] = k;
       }
     }
   }
@@ -70,7 +89,7 @@ std::vector<ExpertCachePolicy::Swap> ExpertCachePolicy::tick(const std::vector<s
   int moe_layers = 0;
   std::vector<std::vector<double>> delta(static_cast<size_t>(n_layers_));
   for (int L = 0; L < n_layers_; ++L) {
-    if (layer_card_[size_t(L)] < 0) continue;
+    if (!moe_[size_t(L)]) continue;
     ++moe_layers;
     auto& d = delta[size_t(L)];
     d.resize(size_t(n_experts_));
@@ -90,7 +109,7 @@ std::vector<ExpertCachePolicy::Swap> ExpertCachePolicy::tick(const std::vector<s
   const double tokens = moe_layers ? weighted / (double(top_k_) * moe_layers) : 0.0;
   const double decay = std::pow(0.5, tokens / o_.half_life_tokens);
   for (int L = 0; L < n_layers_; ++L)
-    if (layer_card_[size_t(L)] >= 0)
+    if (moe_[size_t(L)])
       for (int e = 0; e < n_experts_; ++e)
         recent_[size_t(L)][size_t(e)] = recent_[size_t(L)][size_t(e)] * decay + delta[size_t(L)][size_t(e)];
 
@@ -104,11 +123,12 @@ std::vector<ExpertCachePolicy::Swap> ExpertCachePolicy::tick(const std::vector<s
     if (m <= 0) continue;
     std::vector<Entry> in, res;
     for (int L = 0; L < n_layers_; ++L) {
-      if (layer_card_[size_t(L)] != k) continue;
+      if (!moe_[size_t(L)] || (!every_card_ && layer_card_[size_t(L)] != k)) continue;
       for (int e = 0; e < n_experts_; ++e) {
+        // A candidate an earlier card took in this tick is incoming already, so no other card sees it as free.
         const uint8_t s = state_[size_t(L)][size_t(e)];
         if (s == 0) in.push_back({demand(L, e), L, e});
-        else if (s == kResident) res.push_back({demand(L, e), L, e});
+        else if (s == kResident && card_[size_t(L)][size_t(e)] == k) res.push_back({demand(L, e), L, e});
       }
     }
     const int n = std::min({m, int(in.size()), int(res.size())});
@@ -143,8 +163,10 @@ void ExpertCachePolicy::published(const Swap& s, uint64_t ticket) {
   if (in != kIncoming || vs != (kResident | kOutgoing)) throw std::logic_error("expert cache: publishing a stale swap");
   releasing_.push_back({ticket, s.card, slot_[size_t(s.out_layer)][size_t(s.out_expert)]});
   slot_[size_t(s.out_layer)][size_t(s.out_expert)] = -1;
+  card_[size_t(s.out_layer)][size_t(s.out_expert)] = -1;
   vs = 0;
   slot_[size_t(s.layer)][size_t(s.expert)] = s.slot;
+  card_[size_t(s.layer)][size_t(s.expert)] = s.card;
   in = kResident;
   ++published_;
 }
