@@ -1,0 +1,84 @@
+// Which routed experts the cards hold, following the conversations being served: the policy of the per-conversation
+// expert cache (Hy4 flash, engine/hy4_resident.hpp; DECISIONS 2026-12-02). Host-only, no devices.
+//
+// Every expert of a layer lives on the APU; its layer's card holds copies of some of them in slots. A card's slots are
+// interchangeable between its layers (every layer's experts have the same size): the experts resident at load, plus a
+// few spare slots. A swap fills a free slot with a candidate expert, then (at a step boundary) makes the candidate
+// resident and its victim not; the victim's slot is free again once that step has finished.
+//
+// Demand: the routing histogram's growth since the last tick, decayed by routed tokens (half every
+// half_life_tokens), plus the placement profile worth prior_tokens tokens of picks. A candidate replaces a victim when
+// its demand beats the victim's by the margin factor plus min_picks picks.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include <cstddef>
+
+namespace unholy::engine {
+
+struct ExpertCacheOptions {
+  double half_life_tokens = 2048;  // recent demand halves every this many routed tokens
+  double prior_tokens = 256;       // the placement profile counts as this many tokens of picks
+  double margin = 1.5;             // a candidate's demand must exceed margin x its victim's ...
+  double min_picks = 2;            // ... plus this many picks
+  int max_swaps_per_tick = 16;     // swaps started per card per tick
+};
+
+class ExpertCachePolicy {
+ public:
+  // layer_card[L]: the card holding layer L's copies (-1: a dense layer); resident[L][e]: on the card at load, in
+  // slots 0.. of that card in (layer, expert) order; prior: the placement profile; spare_slots[k]: card k's slots
+  // beyond those; top_k: experts routed per token.
+  ExpertCachePolicy(const std::vector<int>& layer_card, const std::vector<std::vector<uint8_t>>& resident,
+                    const std::vector<std::vector<double>>& prior, const std::vector<int>& spare_slots, int top_k,
+                    ExpertCacheOptions o = {});
+
+  struct Swap {
+    int card = -1, slot = -1;          // the slot the candidate goes into
+    int layer = -1, expert = -1;       // the candidate
+    int out_layer = -1, out_expert = -1;  // the victim
+  };
+  // counts: the cumulative routing histogram [layer][expert] (a smaller count than the last tick's: a reset). Returns
+  // the swaps to start: each holds a free slot until published or cancelled.
+  std::vector<Swap> tick(const std::vector<std::vector<uint64_t>>& counts);
+  // The candidate is in its slot and the step `ticket` makes it resident (and the victim not): the victim's slot is
+  // free once waited(ticket') for some ticket' >= ticket.
+  void published(const Swap& s, uint64_t ticket);
+  // A swap that could not be filled: its slot is free again, nothing changes.
+  void cancelled(const Swap& s);
+  void waited(uint64_t ticket);
+
+  bool resident(int layer, int expert) const { return state_[size_t(layer)][size_t(expert)] & kResident; }
+  int slot_of(int layer, int expert) const { return slot_[size_t(layer)][size_t(expert)]; }
+  int free_slots(int card) const { return int(free_[size_t(card)].size()); }
+  int total_slots(int card) const { return slots_[size_t(card)]; }
+  // Picks routed since the first tick, and those whose expert was resident on its card at that tick.
+  uint64_t picks() const { return picks_; }
+  uint64_t picks_on_cards() const { return picks_cards_; }
+  uint64_t swaps_published() const { return published_; }
+
+ private:
+  static constexpr uint8_t kResident = 1, kIncoming = 2, kOutgoing = 4;
+  ExpertCacheOptions o_;
+  int top_k_, n_layers_, n_experts_;
+  std::vector<int> layer_card_;
+  std::vector<std::vector<uint8_t>> state_;
+  std::vector<std::vector<int>> slot_;
+  std::vector<std::vector<double>> prior_;   // per layer, sums to 1 over the experts
+  std::vector<std::vector<double>> recent_;  // decayed picks
+  std::vector<std::vector<uint64_t>> last_;  // the histogram at the last tick
+  bool have_last_ = false;
+  std::vector<int> slots_;
+  std::vector<std::vector<int>> free_;
+  struct Releasing {
+    uint64_t ticket;
+    int card, slot;
+  };
+  std::vector<Releasing> releasing_;
+  uint64_t picks_ = 0, picks_cards_ = 0, published_ = 0;
+  double demand(int layer, int expert) const;
+};
+
+}  // namespace unholy::engine

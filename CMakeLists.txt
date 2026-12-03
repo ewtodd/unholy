@@ -81,6 +81,7 @@ target_link_libraries(unholy-hy4-preprocess PRIVATE unholy_vision)
 add_library(unholy_sched STATIC
   src/engine/engine.cpp
   src/engine/sampler.cpp
+  src/engine/expert_cache.cpp
 )
 target_include_directories(unholy_sched PUBLIC src)
 find_package(Threads REQUIRED)
