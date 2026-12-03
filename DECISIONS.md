@@ -1972,3 +1972,30 @@ experts, 44.6% predicted, a little under serve's 4640 and 48%), the expert cache
 - With the expert cache on, these short probes are no faster (32k: 35.1 ms one row, 60.4 ms six): the cache was still
   swapping during the timed steps (1339 swaps, 55% of the picks on the cards). Its gain shows in longer decodes
   (above); whether a fill's 7 MB copy delays the step's own small transfers on the shared uplink is open.
+
+## 2026-12-02 — Hy4 flash: where a decode step goes, and what a TP2 split of the cards would gain
+
+rocprofv3 traces of `unholy-curve` steps at 32k (production's placement, 48.8% predicted on the cards, cache off;
+/work/runs/2026-12-02-hy4-profile, -tp2), per step, under the profiler (36.7 ms one row, 70.7 ms eight):
+
+| | 1 row | 8 rows |
+|---|---|---|
+| card 0 computing / waiting on the APU / launch gaps | 13.3 / 0.8 / 2.7 ms | 21.6 / 10.2 / 2.8 ms |
+| card 1 computing / waiting on the APU / launch gaps | 15.2 / 0.8 / 3.4 ms | 26.4 / 7.3 / 3.7 ms |
+| APU computing (NVFP4 experts) | 7.2 ms | 38.5 ms |
+
+The cards take turns (the layer split): each is idle half of every step, one stream or several (all streams' rows
+are one step; the micro-batch overlap stays off, 2026-10). At one row the step is the cards reading their weights
+once each; the APU hides behind them. With more rows the cards' time grows slowly (each weight still read once) and
+the APU's fast (more distinct cold experts): at eight rows it is the critical path.
+
+TP2 (every layer split over both cards, experts spread over both for every layer), checked three ways:
+- unholy-allreduce-bench (new): 3072 fp32 per row, 84 dependent exchanges per token through the PEX switch, each
+  card's partial in its fine-grained memory and a remote flag, the reader pulling: +9.1 us per exchange at 1 row
+  (0.76 ms a token), +15 us at 8 rows (1.26 ms a step), 42-64 us at 64, ~1 ms at 2048 (82-85 ms a prefill step;
+  bf16 would halve it). Sums checked. Stream-level flags cost about the same from 8 rows up.
+- Expert room: one pool over all layers places as well as two (48.1% vs 48.0% with the same 4640 slots). With the
+  KV cache copied to both cards at the 1M-token pool, ~2520 slots fit: 32.9% predicted. Splitting the KV by context
+  (pages over the cards, merged softmax partials, a top-2048 merge for the indexer) or a 512k pool keeps ~4700: 48.4%.
+- Estimates from the traces: one row ~33 -> ~20-21 ms (1.6x plain decode); a 6-row verify ~60 -> ~45 ms and an
+  8-row step ~70 -> ~55 ms (1.3x), the APU then the limit; more streams, more rows, less gain.
