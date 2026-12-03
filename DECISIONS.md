@@ -1947,3 +1947,28 @@ drafts' acceptance, which the runs' sampled outputs change, falls out): short pr
 tokens each) 60.7 -> 58.1 ms (-4.3%). The cards took 55% of the decode picks (51-60% a minute) where the load's
 placement predicts 48%. A 512-token half-life with 300 swaps a second: 57% on the cards, no faster (52.7 / 58.7 ms),
 the swaps' own traffic eating the gain.
+
+## 2026-12-02 — what a Hy4 flash verify step costs (fp8 on the cards, NVFP4 on the APU)
+
+`unholy-curve` now runs Hy4 flash (`--apu-experts-gguf`, `--routing-log`, `--card-margin-gb`, `--expert-cache`).
+Steps of K consecutive tokens with logits for every row (a verify step without its drafter), median of 16, the code
+ids at 4k and 32k, production's placement (profile plus routing log; --card-margin-gb 11.8 left the cards 4116 hot
+experts, 44.6% predicted, a little under serve's 4640 and 48%), the expert cache off:
+
+| K | 4k | 32k |
+|---:|---:|---:|
+| 1 | 32.6 ms | 33.2 ms |
+| 2 | 1.16x | 1.18x |
+| 3 | 1.32x | 1.34x |
+| 4 | 1.41x | 1.50x |
+| 6 | 1.74x | 1.81x |
+| 8 | 2.03x | 2.10x |
+
+- Each extra row costs ~5 ms (4.8-5.4), against ~6 ms for DSV4 and ~12.5 ms for GLM (2026-10-29): the APU streaming
+  the cold experts the row adds, now in NVFP4. A six-row verify step is 1.74-1.81x a one-row step; with the drafter's
+  5.5 ms, drafting pays from about 2 accepted tokens a step, and code and prose run at 2.0-2.3 (reasoning 3.2-3.7).
+- Without drafts one stream decodes at 30 tok/s (33 ms a token); served with drafts, 40-45 on code and prose and
+  55-65 on short reasoning.
+- With the expert cache on, these short probes are no faster (32k: 35.1 ms one row, 60.4 ms six): the cache was still
+  swapping during the timed steps (1339 swaps, 55% of the picks on the cards). Its gain shows in longer decodes
+  (above); whether a fill's 7 MB copy delays the step's own small transfers on the shared uplink is open.
