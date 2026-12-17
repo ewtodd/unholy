@@ -427,6 +427,8 @@ def main():
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--dump-blocks", default="", help="comma list of block indices whose output streams to dump")
     ap.add_argument("--blocks", type=int, default=0, help="run only the first N blocks (debugging; no logits)")
+    ap.add_argument("--index-topk", type=int, default=0,
+                    help="override the indexer's top-k (e.g. 1000000: dense attention, to check the selection)")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
@@ -435,6 +437,8 @@ def main():
     params = json.load(open(os.path.join(args.ckpt, "params.json")))
     num = Num(args.fp32)
     m = Model(ck, params, num)
+    if args.index_topk:
+        m.index_topk = args.index_topk
     ids_all = np.fromfile(args.ids, dtype=np.uint32).astype(np.int64)
     ids = torch.from_numpy(ids_all[: args.prompt])
     S = ids.shape[0]
@@ -456,7 +460,7 @@ def main():
             os.makedirs(os.path.join(args.out, "blocks"), exist_ok=True)
             X.numpy().astype(np.float32).tofile(os.path.join(args.out, "blocks", f"h_{b:03d}.bin"))
     meta = {"S": S, "fp32": args.fp32, "blocks_run": n_blocks, "ids": args.ids, "ckpt": args.ckpt,
-            "sparse_rows": stats.get("sparse_rows", 0)}
+            "index_topk": m.index_topk, "sparse_rows": stats.get("sparse_rows", 0)}
     if n_blocks == len(m.blocks):
         f = num.rb(torch.sigmoid(ck.f32("wide_residual_readout.read_logit")))
         mix = f[0] * X[:, 0]
@@ -466,6 +470,7 @@ def main():
         out_w = ck.get("output.weight").float()  # the head in fp32 (unemb_logits_in_fp32)
         nxt = torch.from_numpy(ids_all[1: S + 1])
         nll, hits, counted = 0.0, 0, 0
+        row_nll = []
         with open(os.path.join(args.out, "logits.bin"), "wb") as f:
             for r0 in range(0, S, 256):
                 logits = h[r0: r0 + 256] @ out_w.T
@@ -473,12 +478,16 @@ def main():
                 n = max(0, min(logits.shape[0], nxt.shape[0] - r0))
                 if n:
                     lp = torch.log_softmax(logits[:n], -1)
-                    nll -= float(lp.gather(1, nxt[r0: r0 + n, None]).sum())
+                    r = -lp.gather(1, nxt[r0: r0 + n, None])[:, 0]
+                    row_nll.append(r)
+                    nll += float(r.sum())
                     hits += int((logits[:n].argmax(-1) == nxt[r0: r0 + n]).sum())
                     counted += n
         if counted:
             meta["mean_nll"] = nll / counted
             meta["top1"] = hits / counted
+            r = torch.cat(row_nll)
+            meta["mean_nll_by_quarter"] = [float(c.mean()) for c in r.chunk(4)]
         meta["vocab"] = int(out_w.shape[0])
     with open(os.path.join(args.out, "routing.json"), "w") as f:
         json.dump(routing, f)

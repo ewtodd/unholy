@@ -107,12 +107,25 @@ streams for code1024 / code4096, plus an fp32 twin for its noise floor. Self-che
 here: greedy continuations make sense, GSM8K-chat on a handful, and the fork's own GDP recurrence test as an
 equation-level check.
 
+## Oracle results (2026-12-17, son-of-anton CPU, `/work/data/nemochonk/oracle/`)
+
+| run | mean NLL | top-1 vs next id | vs its fp32 twin (KL, top-1 agreement) | time |
+|---|---:|---:|---|---:|
+| code1024 | 0.553 | 84.9% | 4.51e-3, 98.63% | 74 s |
+| code4096 | 0.723 | 82.3% | 5.40e-3, 97.88% | 190 s |
+
+Ids: `/work/data/nemochonk/ids_code32768.bin` (the shared code corpus through tekken, BOS first). The sparse path at
+4096 (16384 rows past the 2048-key limit): NLL by quarter top-2048 0.555 / 1.131 / 0.530 / 0.677, the same run with
+dense attention (`--index-topk 1000000`) 0.555 / 1.130 / 0.530 / 0.686: selection costs nothing (slightly better, as
+trained). The quarter that is dense in both still moves by 0.0016: the CPU oracle has a little run-to-run noise
+(BLAS blocking), far below the bf16 floor. unholy's gate is KL at that floor (~5e-3) against code1024 / code4096.
+
 ## Phases
 
 | phase | what | gate |
 |---|---|---|
 | N0 | download, hashes, formats (done 2026-12-17) | - |
-| N1 | oracle (tools/ref/nemochonk_oracle/run.py) + tekken / chat format (mistral-common) | code256: mean NLL 0.88, top-1 77.7% (2026-12-17); its fp32 twin's distance |
+| N1 | oracle (tools/ref/nemochonk_oracle/run.py) + tekken / chat format (mistral-common) | done 2026-12-17, below |
 | N2 | reference forward on the APU (simple kernels) | KL at the oracle's floor, code1024 + code4096 |
 | N3 | serve: one-device plan, chat, snapshots; MTP-3 | owner tries it in place of gufo-deepseek |
 | N4 | speed: GDP chunked prefill, fused decode, shortlist drafts | decode / prefill near the estimates |
