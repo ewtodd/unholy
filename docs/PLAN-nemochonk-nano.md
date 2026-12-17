@@ -13,14 +13,15 @@ CuTe DSL, FLA / Triton). No llama.cpp, transformers or ROCm support exists yet.
 ## The model
 
 72 sublayers in Mistral's consolidated format (`layers.0..71`), pattern
-`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`, i.e. 44 blocks:
+`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`; a block is one mixer (`M` or `*`) and
+at most one feed-forward after it (`-` or `E`), so 40 blocks:
 
 | block | count | what |
 |---|---:|---|
-| GDP (`M`) | 12 | gated DeltaProduct linear attention: 24 heads, key 128, value 64, 3 Householder steps per token, short conv (4) on q / k / v, softplus decay (A_log, dt_bias), sigmoid beta per step, L2-normed q / k, gated RMSNorm (silu gate, `wo_gate`) then `wo`. bf16. |
-| GDP + shortcut MoE (`ME`) | 20 | the same mixer, and a latent MoE whose routed branch reads the block's input (before the mixer writes), its shared expert after |
+| GDP (`M`) | 8 | gated DeltaProduct linear attention: 24 heads, key 128, value 64, 3 Householder steps per token, short conv (4) on q / k / v, softplus decay (A_log, dt_bias), sigmoid beta per step, L2-normed q / k, gated RMSNorm (silu gate, `wo_gate`) then `wo`. bf16. |
+| GDP + dense MLP (`M-`) | 4 | the first two and last two blocks; squared ReLU, 3072 -> 12288 -> 3072 |
+| GDP + shortcut MoE (`ME`) | 20 | a latent MoE whose routed branch reads the block's input (before the mixer writes), its shared expert after |
 | attention + shortcut MoE (`*E`) | 8 | NoPE MQA (16 heads x 256, one KV head) with DSA-style sparse selection: an indexer (4 heads x 128, LayerNorms with bias, fp8) picks the top 2048 keys; fp8 KV cache |
-| dense MLP (`-`) | 4 | squared ReLU, 3072 -> 12288 -> 3072 |
 
 - Wide residual: 3 streams of 3072. A branch reads `RMSNorm(sum_k sigmoid(read_k) X_k)` and writes
   `X_k <- r_k X_k + 2 sigmoid(write_k) U` (r_k = 1 - 0.1 sigmoid(-retention_k)). Readout before the final norm the
@@ -111,7 +112,7 @@ equation-level check.
 | phase | what | gate |
 |---|---|---|
 | N0 | download, hashes, formats (done 2026-12-17) | - |
-| N1 | oracle + tekken / chat format (mistral-common) | sensible greedy text; tokens identical to mistral-common |
+| N1 | oracle (tools/ref/nemochonk_oracle/run.py) + tekken / chat format (mistral-common) | code256: mean NLL 0.88, top-1 77.7% (2026-12-17); its fp32 twin's distance |
 | N2 | reference forward on the APU (simple kernels) | KL at the oracle's floor, code1024 + code4096 |
 | N3 | serve: one-device plan, chat, snapshots; MTP-3 | owner tries it in place of gufo-deepseek |
 | N4 | speed: GDP chunked prefill, fused decode, shortlist drafts | decode / prefill near the estimates |
