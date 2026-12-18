@@ -1385,15 +1385,17 @@ int gemm_tm(int cfg) { return cfg == 3 || cfg == 7 ? 256 : cfg == 6 ? 64 : 128; 
 
 // Sparse MQA for prefill-sized steps on WMMA (gfx11): one block of 4 waves per query row, wave w owning output dims
 // [64 w, 64 w + 64). Per 16-key tile: each wave's partial S = Q K^T over its 64 dims (A: the 16 heads' q from LDS,
-// B: each lane's key slice dequantized from the fp8 cache, exact in bf16), summed over the waves through LDS; online
-// softmax per head (every wave the same); O += P V for its dims with P split into bf16 hi + lo (two WMMAs: P to ~2^-16)
-// and its V slice staged transposed in LDS. The next tile's row pointers and K / V slices load while the current one
-// computes. Rows' keys as nc_sparse_attn (all j <= pos below k, else idx[t]).
-// P V with P split into bf16 hi + lo (two WMMAs) or P in bf16 alone (UNHOLY_NC_ATTN_PBF16 at build: one).
-#ifndef UNHOLY_NC_ATTN_PBF16
-constexpr bool kPSplit = true;
+// B: each lane's key slice from the cache, its bf16 rows as stored or the fp8 rows decoded, exact in bf16), summed
+// over the waves through LDS; online softmax per head (every wave the same, the sums of fp32 P); O += P V for its dims
+// with P rounded to bf16 (as flash attention does; UNHOLY_NC_ATTN_PSPLIT at build: P as bf16 hi + lo, two WMMAs, P to
+// ~2^-16: code4096 KL 5.53 / 5.58e-3 at chunks 2048 / 1024 against 5.40 / 5.42e-3 in bf16, fp32-twin floor
+// 5.40e-3, and 2003 against 1955 tok/s at 16k) and its V slice staged transposed in LDS. The next tile's row
+// pointers and K / V slices load while the current one computes. Rows' keys as nc_sparse_attn (all j <= pos below k,
+// else idx[t]).
+#ifdef UNHOLY_NC_ATTN_PSPLIT
+[[maybe_unused]] constexpr bool kPSplit = true;
 #else
-constexpr bool kPSplit = false;
+[[maybe_unused]] constexpr bool kPSplit = false;
 #endif
 __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __restrict__ q, int ldq,
                                                                const int32_t* __restrict__ row_slot,
@@ -1407,7 +1409,7 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
   __shared__ alignas(16) uint16_t sq[16 * QS];
   __shared__ float ss[2][4][8][32];               // per wave: its partial S in C layout (double-buffered)
   __shared__ alignas(16) uint16_t vt[4][64 * VS];  // per wave: V^T of its 64 dims
-  __shared__ alignas(16) uint16_t ph[4][16 * PS], pl[4][16 * PS];
+  __shared__ alignas(16) uint16_t ph[4][16 * PS], pl[kPSplit ? 4 : 1][16 * PS];
   const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, c = lane & 15, half = lane >> 4;
   const int p = pos[t], slot = row_slot[t];
   for (int i = tid; i < 16 * 256 / 8; i += 128)
@@ -1535,7 +1537,7 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
       m[e] = mn;
       const uint16_t hi = f32_to_bf16(pv);
       ph[w][(2 * e + half) * PS + c] = hi;
-      pl[w][(2 * e + half) * PS + c] = f32_to_bf16(pv - bf16_to_f32(hi));
+      if constexpr (kPSplit) pl[w][(2 * e + half) * PS + c] = f32_to_bf16(pv - bf16_to_f32(hi));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -1547,17 +1549,20 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
     const bf16x8_t h0 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * PS]);
     const bf16x8_t h1 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * PS + 8]);
-    const bf16x8_t l0 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS]);
-    const bf16x8_t l1 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS + 8]);
     const bf16x16_t aph = __builtin_shufflevector(h0, h1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    const bf16x16_t apl = __builtin_shufflevector(l0, l1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    bf16x16_t apl{};
+    if constexpr (kPSplit) {
+      const bf16x8_t l0 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS]);
+      const bf16x8_t l1 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS + 8]);
+      apl = __builtin_shufflevector(l0, l1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint16_t* pv = &vt[w][(16 * j + c) * VS];
       const bf16x8_t v0 = *reinterpret_cast<const bf16x8_t*>(pv), v1 = *reinterpret_cast<const bf16x8_t*>(pv + 8);
       const bf16x16_t bv = __builtin_shufflevector(v0, v1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
       o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aph, bv, o[j]);
-      if (kPSplit) o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bv, o[j]);
+      if constexpr (kPSplit) o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bv, o[j]);
     }
     // vt / P are rewritten next tile by this wave only, after its reads above
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
