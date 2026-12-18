@@ -301,7 +301,10 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
   kwo_ = buf(T * (c_.idx_dim + c_.idx_heads) * 2);
   qf_ = buf(T * c_.idx_heads * c_.idx_dim * 4);
   wf_ = buf(T * c_.idx_heads * 4);
-  scores_ = buf(size_t(std::min(g_.max_tokens, kIdxRows)) * size_t(g_.max_seq) * 4);
+  // the indexer's scores: [rows][the step's keys], as many rows at a time as fit (at least kIdxRows at max_seq)
+  scores_elems_ = std::min(size_t(g_.max_tokens) * size_t(g_.max_seq),
+                           std::max(size_t(kIdxRows) * size_t(g_.max_seq), size_t(16) << 20));
+  scores_ = buf(scores_elems_ * 4);
   topidx_ = buf(T * c_.idx_topk * 4);
   ao_ = buf(T * c_.heads * c_.head_dim * 2);
   apart_ = buf(k::nc_attn_part_bytes());
@@ -781,11 +784,14 @@ void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, cons
     lin(ptr<bf16>(ln_), D, ptr<bf16>(b.wq_b), ptr<bf16>(qi_), QI, T, QI, D, st_);
     const int H = c_.idx_heads, K = c_.idx_topk;
     k::nc_idx_q(ptr<bf16>(qi_), ptr<bf16>(kwo_), KW, ptr<float>(qf_), ptr<float>(wf_), T, H, st_);
-    for (int r0 = 0; r0 < T; r0 += kIdxRows) {  // scores [rows][max_seq] for a block of rows at a time
-      const int n = std::min(kIdxRows, T - r0);
+    // scores [rows][ld] for as many rows at a time as the buffer holds (ld: the step's keys, rounded up)
+    const int ld = (max_pos + 1 + 63) / 64 * 64;
+    const int rows = int(std::min<size_t>(size_t(T), scores_elems_ / size_t(ld) / 32 * 32));  // >= 64
+    for (int r0 = 0; r0 < T; r0 += rows) {
+      const int n = std::min(rows, T - r0);
       k::nc_idx_scores(ptr<float>(qf_) + size_t(r0) * H * c_.idx_dim, ptr<float>(wf_) + size_t(r0) * H,
-                       rslot + r0, rpos + r0, ix, ptr<float>(scores_), g_.max_seq, max_pos + 1, n, H, K, st_);
-      k::nc_topk(ptr<float>(scores_), g_.max_seq, rpos + r0, n, K, ptr<int32_t>(topidx_) + size_t(r0) * K, st_);
+                       rslot + r0, rpos + r0, ix, ptr<float>(scores_), ld, max_pos + 1, n, H, K, st_);
+      k::nc_topk(ptr<float>(scores_), ld, rpos + r0, n, K, ptr<int32_t>(topidx_) + size_t(r0) * K, st_);
     }
   }
   k::nc_sparse_attn(ptr<bf16>(qkv_), Q, rslot, rpos, kv, ptr<int32_t>(topidx_), c_.idx_topk, ptr<bf16>(ao_), T, st_,

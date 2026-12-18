@@ -920,58 +920,85 @@ __device__ __forceinline__ uint32_t sort_key(float f) {
 }
 
 // One block per row: radix select of the k-th largest key (4 passes of 8 bits) over the row's valid scores
-// [0, pos], then the keys above it and the ties at it by lowest index.
+// [0, pos], then the keys above it and the ties at it by lowest index. The bucket search per pass on one wave
+// (8 bins a lane, suffix sums over the lanes), the keys above taken a wave at a time (one counter add per wave and
+// pass), the ties by contiguous ranges in thread order (counts, an exclusive scan): no serial loop over the row.
 __global__ __launch_bounds__(256) void topk_kernel(const float* scores, int ld, const int32_t* pos, int k,
                                                    int32_t* idx) {
+  constexpr int NT = 256, NW = NT / 32;
   __shared__ uint32_t hist[256];
+  __shared__ uint32_t wsum[NW];
   __shared__ uint32_t prefix_sel, need_sel, count_above;
-  const int t = blockIdx.x, p = pos[t];
+  const int t = blockIdx.x, p = pos[t], tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   if (p < k) return;
   const int n = p + 1;
   const float* row = scores + size_t(t) * ld;
   int32_t* out = idx + size_t(t) * k;
   uint32_t prefix = 0, need = uint32_t(k);
   for (int pass = 3; pass >= 0; --pass) {
-    for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+    hist[tid] = 0;
     __syncthreads();
     const uint32_t mask_hi = pass == 3 ? 0u : (0xffffffffu << ((pass + 1) * 8));
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    for (int i = tid; i < n; i += NT) {
       const uint32_t key = sort_key(row[i]);
       if ((key & mask_hi) != (prefix & mask_hi)) continue;
       atomicAdd(&hist[(key >> (pass * 8)) & 0xffu], 1u);
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-      uint32_t cum = 0;
-      int b = 255;
-      for (; b > 0; --b) {
-        if (cum + hist[b] >= need) break;
-        cum += hist[b];
+    if (wave == 0) {  // the bucket b where the count from the top reaches need
+      uint32_t h[8], sum = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) sum += (h[j] = hist[lane * 8 + j]);
+      uint32_t incl = sum;  // sum over lanes >= lane
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t v = __shfl_down(incl, off);
+        if (lane + off < 32) incl += v;
       }
-      prefix_sel = prefix | (uint32_t(b) << (pass * 8));
-      need_sel = need - cum;
+      uint32_t cum = incl - sum;
+#pragma unroll
+      for (int j = 7; j >= 0; --j) {
+        if (cum < need && cum + h[j] >= need) {
+          prefix_sel = prefix | (uint32_t(lane * 8 + j) << (pass * 8));
+          need_sel = need - cum;
+        }
+        cum += h[j];
+      }
     }
     __syncthreads();
     prefix = prefix_sel;
     need = need_sel;
-    __syncthreads();
   }
-  if (threadIdx.x == 0) count_above = 0;
+  if (tid == 0) count_above = 0;
   __syncthreads();
-  for (int i = threadIdx.x; i < n; i += blockDim.x)
-    if (sort_key(row[i]) > prefix) out[atomicAdd(&count_above, 1u)] = i;
+  for (int i0 = 0; i0 < n; i0 += NT) {  // the keys above the k-th
+    const int i = i0 + tid;
+    const bool above = i < n && sort_key(row[i]) > prefix;
+    const uint64_t ballot = __ballot(above);
+    const uint32_t cnt = uint32_t(__popcll(ballot)), before = uint32_t(__popcll(ballot & ((1ull << lane) - 1)));
+    uint32_t base = 0;
+    if (lane == 0 && cnt) base = atomicAdd(&count_above, cnt);
+    base = __shfl(base, 0);
+    if (above) out[base + before] = i;
+  }
+  // the ties at the k-th, lowest indices first: thread j's range [j c, (j + 1) c)
+  const int c = (n + NT - 1) / NT, lo = min(n, tid * c), hi = min(n, lo + c);
+  uint32_t ties = 0;
+  for (int i = lo; i < hi; ++i) ties += sort_key(row[i]) == prefix;
+  uint32_t incl = ties;  // inclusive scan over the wave
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const uint32_t v = __shfl_up(incl, off);
+    if (lane >= off) incl += v;
+  }
+  if (lane == 31) wsum[wave] = incl;
   __syncthreads();
-  if (threadIdx.x < 32) {
-    const uint32_t base = count_above;
-    uint32_t taken = 0;
-    for (int i0 = 0; i0 < n && taken < need; i0 += 32) {
-      const int i = i0 + int(threadIdx.x);
-      const bool tie = i < n && sort_key(row[i]) == prefix;
-      const uint64_t ballot = __ballot(tie);
-      const uint32_t before = uint32_t(__popcll(ballot & ((1ull << threadIdx.x) - 1)));
-      if (tie && taken + before < need) out[base + taken + before] = i;
-      taken += uint32_t(__popcll(ballot));
-    }
+  uint32_t base = incl - ties;
+  for (int w = 0; w < wave; ++w) base += wsum[w];
+  if (ties && base < need) {
+    const uint32_t above = count_above;
+    for (int i = lo; i < hi && base < need; ++i)
+      if (sort_key(row[i]) == prefix) out[above + base++] = i;
   }
 }
 

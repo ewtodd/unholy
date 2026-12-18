@@ -127,7 +127,8 @@ class NemoChonkModel : public StepModel {
   rt::DeviceBuffer tables_;
   rt::DeviceBuffer snaps_;  // [snapshots][per GDP layer: conv state, recurrent state]
   size_t snap_bytes_ = 0;
-  static constexpr int kIdxRows = 64;  // the indexer selects for this many rows at a time (scores [rows][max_seq])
+  static constexpr int kIdxRows = 64;  // the indexer's scores buffer holds at least this many rows of max_seq
+  size_t scores_elems_ = 0;
 
   // step buffers
   rt::DeviceBuffer ids_, pos_, row_slot_, logit_rows_;
