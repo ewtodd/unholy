@@ -71,8 +71,17 @@ Decode bytes per token: routed experts 0.94 GB (280 picks x 3.34 MB), GDP 3.95, 
 once, ~2.5x the experts; drafts through a shortlist head, as Hy4's DFly2) ~35-45 tok/s. GDP and the head in fp8
 would take ~2.8 GB off (~33 plain), only if the owner wants that trade.
 
-Prefill: ~13.4 GFLOP a token; gfx1151 bf16 / fp16 WMMA at 15-25 TFLOPS effective is ~600-1500 tok/s; first
-versions lower. gufo-deepseek (V4.1 IQ1_M, today's `dual` occupant) does ~950-1100 prefill, ~28-31 decode.
+Prefill target: **~2000 tok/s** to ~128k context (owner, 2026-12-17: Qwen3.8-Flash-Next, 6B active and also a
+gated-delta hybrid, prefills about that fast in gufo on this APU). Compute per prompt token is ~10.2 GFLOP, not the
+13.4 first written here: the embedding is a lookup and the LM head runs on the last position only. Of it, routed
+experts 3.5 GFLOP (MXFP4; unholy's APU kernel measured 18.8 TFLOPS at 28 rows per expert after the 2026-11-03 fix,
+gufo's 20-24 served) and dense 6.7 GFLOP (bf16 GDP projections; MXFP8 converted exactly to bf16, as e4m3 fits it,
+since gfx11 has no fp8 WMMA; M = the chunk's tokens, ~30 TFLOPS of the 59 peak is a fair aim): ~0.17 + ~0.22 ms. The
+GDP recurrence (3 steps a token, chunked) ~0.2 GFLOP, attention over 2048 selected keys ~0.5: ~0.05 ms. ~0.45 ms a
+token, ~2200 tok/s. What can hold it back: rows per expert (a 2048-token chunk gives ~40; 4096-8192 chunks help),
+the chunked GDP kernel's latency, and the indexer, which grows with the context (8 layers x 4 heads x 128 x 2 FLOP a
+key: 1 GFLOP a token at 128k, ~8.6 at 1M, so a 1M-token prefill averages ~1500). gufo-deepseek (V4.1 IQ1_M, today's
+`dual` occupant) does ~950-1100 prefill, ~28-31 decode.
 
 The alternative, for the record: on the two R9700s the whole model nearly fits (dense on the cards, ~50 GB of
 expert room), ~3x the decode, but the cards are radiance's. The model code stays placement-agnostic so that remains
@@ -128,7 +137,7 @@ trained). The quarter that is dense in both still moves by 0.0016: the CPU oracl
 | N1 | oracle (tools/ref/nemochonk_oracle/run.py) + tekken / chat format (mistral-common) | done 2026-12-17, below |
 | N2 | reference forward on the APU (simple kernels) | KL at the oracle's floor, code1024 + code4096 |
 | N3 | serve: one-device plan, chat, snapshots; MTP-3 | owner tries it in place of gufo-deepseek |
-| N4 | speed: GDP chunked prefill, fused decode, shortlist drafts | decode / prefill near the estimates |
+| N4 | speed: GDP chunked prefill, MoE chunking, fused decode, shortlist drafts | prefill ~2000 tok/s to 128k; decode near the estimates |
 | N5 | vision; `llm-mode dual` with unholy on the APU (e-workstation `/etc/nixos`, owner deploys) | owner |
 
 GPU windows: N2 on needs the APU, which gufo-deepseek fills in `dual` (~88 GiB). `llm-mode qwen` (radiance alone)
