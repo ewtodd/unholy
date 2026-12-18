@@ -2119,3 +2119,9 @@ A drafted step (tools/box/kernel-steps.py on a trace of --spec 64 at 32k, before
 plain: +14.5 ms in the bf16 GEMVs (~5 the three draft passes, ~9 the four rows: 198 -> ~160 GB/s), +9.2 in the routed
 experts (four rows' distinct experts), ~2 in attention and the rest.
 
+Several agents at once: a request decoding beside another's prefill deep in a long context gets one step per prefill
+step (tools/box/decode-during-prefill.py, B adding ~12k tokens on a cached 238k prefix): 1.3 tok/s with 4096-token
+steps (longest wait 2.8 s), 2.0 with --long-prefill-token-threshold 1024 (0.9 s), B's prefill 17% slower. The cap
+stays off: it cannot keep a decoder going there (even 1024 tokens at that depth take ~0.9 s); that would take
+decode-only steps between prefill steps, a share of the APU's time taken from the prefill, a policy for the owner.
+

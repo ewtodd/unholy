@@ -30,6 +30,7 @@ ssh son-of-anton /work/unholy-perf/tools/box/setup.sh     # python envs, token i
 | `sync.sh [--no-build]` | (dev machine) copy the checkout to the box and build it |
 | `setup.sh` | one-time inputs: `/work/env/py`, the Hy4 venv, the code token ids (`mkids.py`), the GSM8K request set (`mkgsm.py`) |
 | `hy4-validate.sh BASE OUT [stages]` | Hy4 flash checks of a change set against a baseline tree: logits (`logits-diff.py`), DFly2 drafts, expert GEMVs, serving |
+| `decode-during-prefill.py --url U --new-offset N` | one request decoding (streamed) while another prefills new tokens on a long cached prefix: the first's rate and longest wait between steps, the second's time to first token; compare servers with different `--long-prefill-token-threshold` |
 | `kernel-steps.py TRACE.csv --marker K` | a rocprofv3 kernel trace (`--kernel-trace --output-format csv`) per forward pass: the kernels taking the most of chosen steps |
 | `store-check.sh OUT [nemochonk\|hy4]` | the persistent prefix store: a long turn and its follow-up without a cache, with a fresh store, and with that store after a restart (`store-check.py`); the same turn resumed from disk must match it resumed from memory |
 | `hy4-formats.sh`, `hy4-cache.sh`, `hy4-tp2.sh` | Hy4 flash's expert formats side by side, the per-conversation expert cache off and on, TP2 (docs/PLAN-hy4-tp2.md) |

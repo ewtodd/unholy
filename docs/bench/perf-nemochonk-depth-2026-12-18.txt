@@ -47,3 +47,13 @@ Oracle code4096: KL 5.098e-03, p99 5.474e-02, top-1 98.07% with either.
 A drafted step before (trace, 32k): 83.0 ms against 56.5 plain: bf16 GEMVs 42.3 -> 56.8 ms (+30 launches: the draft
 passes), MXFP4 expert GEMV / GEMM 6.0 -> 15.2, attention + scores +0.8, draft argmax 0.16.
 
+== Decode while another request prefills deep (tools/box/decode-during-prefill.py; bf80251, the unit's flags at
+   nofile 1024, store on): B's 238k-token prefix cached (computed once: 146.8 s, 1625 tok/s; from the store after a
+   restart 3.3 s), then A (29-token prompt, 768 tokens, streamed) decodes while B adds ~12k new tokens ==
+--long-prefill-token-threshold  A alone   A while B prefilled   A's longest wait   B: new tokens, first token, rate
+off (4096-token steps)          30.1      1.3 tok/s (8.4 s)     2.81 s             11276, 8.4 s, 1351 tok/s
+2048                            30.6      1.4 tok/s (10.3 s)    1.62 s             12903, 10.3 s, 1253 tok/s
+1024                            28.4      2.0 tok/s (10.5 s)    0.90 s             11695, 10.5 s, 1125 tok/s
+A gets one step per prefill step: deep in the context even 1024 tokens take ~0.9 s, so the cap shortens A's waits
+but cannot keep it decoding (B 7% / 17% slower). Before the top-k fix a 4096-token step there took ~11 s.
+
