@@ -780,6 +780,140 @@ __global__ __launch_bounds__(256) void idx_scores_kernel(const float* qf, const 
   out[j] = score;
 }
 
+typedef float float8_t __attribute__((ext_vector_type(8)));
+typedef _Float16 nc_half16_t __attribute__((ext_vector_type(16)));
+typedef _Float16 nc_half8_t __attribute__((ext_vector_type(8)));
+
+// The indexer's scores on WMMA (gfx11), for prefill-sized row blocks: a block of 4 waves per (32 query rows, 512
+// keys), wave w the 16-key tiles w, w + 4, .. of the block's keys up to its rows' last position. The rows' queries
+// (e4m3 values, exact in fp16) in LDS [row group][head][row][dim]; each lane reads half its key's 128 fp8 codes,
+// moves them into fp16 fields (code x 2^-8 exactly, subnormals included, as e4m3x4_to_f32) and takes the other half
+// from the lane 16 away (permlanex16); per tile 2 row groups x H heads x 8 k steps of f16 WMMA (fp32 sums of exact
+// products, in WMMA's order), then score = sum over heads of relu(a ks) w_h in head order as idx_scores_kernel.
+// Only [0, pos] of a row is written (all nc_topk reads). A block whose rows are not all of one slot (a batch's
+// chunk boundary) takes them one at a time, as idx_scores_kernel.
+template <int H>
+__global__ __launch_bounds__(128) void idx_scores_wmma_kernel(const float* qf, const float* wf, const int32_t* row_slot,
+                                                              const int32_t* pos, NcPaged idx, float* scores, int ld,
+                                                              int T, int topk) {
+#if defined(UH_GFX11)
+  constexpr int R = 32, G = R / 16, QS = 128 + 8, TPW = 8, KB = 4 * TPW * 16;
+  __shared__ alignas(16) _Float16 sq[G][H][16][QS];
+  __shared__ float sw[R][H];
+  __shared__ int sp[R];
+  __shared__ int info[2];  // the rows' last position needing scores (-1: none); 1 when the rows' slots differ
+  const int r0 = blockIdx.y * R, kb0 = blockIdx.x * KB, tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31, bc = lane & 15, bh = lane >> 4;
+  const int nr = min(R, T - r0);
+  if (tid == 0) info[0] = -1, info[1] = 0;
+  __syncthreads();
+  if (tid < R) {
+    const int p = tid < nr ? pos[r0 + tid] : -1;
+    sp[tid] = p >= topk ? p : -1;
+    if (p >= topk) atomicMax(&info[0], p);
+    if (tid < nr && row_slot[r0 + tid] != row_slot[r0]) atomicOr(&info[1], 1);
+  }
+  __syncthreads();
+  const int pmax = info[0];
+  if (pmax < kb0) return;
+  for (int i = tid; i < R * H * 32; i += 128) {
+    const int r = i / (H * 32), h = (i / 32) % H, d4 = (i % 32) * 4;
+    const float4 v = r < nr ? *reinterpret_cast<const float4*>(qf + (size_t(r0 + r) * H + h) * 128 + d4)
+                            : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    _Float16* dst = &sq[r / 16][h][r % 16][d4];
+    dst[0] = _Float16(v.x), dst[1] = _Float16(v.y), dst[2] = _Float16(v.z), dst[3] = _Float16(v.w);
+  }
+  for (int i = tid; i < R * H; i += 128) sw[i / H][i % H] = i / H < nr ? wf[size_t(r0) * H + i] : 0.0f;
+  __syncthreads();
+  if (info[1]) {  // mixed slots: per row, as idx_scores_kernel
+    for (int r = 0; r < nr; ++r) {
+      const int p = sp[r];
+      for (int j = kb0 + tid; j < min(kb0 + KB, p + 1); j += 128) {
+        const uint8_t* row = paged_row(idx, row_slot[r0 + r], j);
+        const float ks = *reinterpret_cast<const float*>(row + 128);
+        float kv[128];
+        for (int d = 0; d < 128; d += 4) e4m3x4_to_f32(*reinterpret_cast<const uint32_t*>(row + d), kv + d);
+        float score = 0.0f;
+        for (int h = 0; h < H; ++h) {
+          float a = 0.0f;
+          for (int d = 0; d < 128; ++d) a = fmaf(float(sq[r / 16][h][r % 16][d]), kv[d], a);
+          score = fmaf(fmaxf(a * ks, 0.0f), sw[r][h], score);
+        }
+        scores[size_t(r0 + r) * ld + j] = score;
+      }
+    }
+    return;
+  }
+  const int slot = row_slot[r0];
+  for (int tt = 0; tt < TPW; ++tt) {
+    const int j0 = kb0 + (tt * 4 + wave) * 16;
+    if (j0 > pmax) break;
+    const int j = j0 + bc;
+    uint4 kb[4] = {};
+    float ks = 0.0f;
+    if (j <= pmax) {
+      const uint8_t* row = paged_row(idx, slot, j);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) kb[q] = *reinterpret_cast<const uint4*>(row + 64 * bh + 16 * q);
+      ks = *reinterpret_cast<const float*>(row + 128);
+    }
+    // the lane's half of the codes as fp16 pairs (code x 2^-8), then both halves: hv[0] dims 0-63, hv[1] 64-127
+    uint32_t mine[32], hv[2][32];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t w4[4] = {kb[q].x, kb[q].y, kb[q].z, kb[q].w};
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint32_t w = w4[c];
+        const uint32_t lo = (w & 0xffu) | ((w & 0xff00u) << 8), hi = ((w >> 16) & 0xffu) | ((w >> 8) & 0xff0000u);
+        mine[q * 8 + c * 2] = ((lo & 0x00800080u) << 8) | ((lo & 0x007f007fu) << 7);
+        mine[q * 8 + c * 2 + 1] = ((hi & 0x00800080u) << 8) | ((hi & 0x007f007fu) << 7);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const uint32_t o = __builtin_amdgcn_permlanex16(mine[i], mine[i], 0x76543210u, 0xfedcba98u, false, false);
+      hv[0][i] = bh ? o : mine[i];
+      hv[1][i] = bh ? mine[i] : o;
+    }
+    float8_t acc[G][H];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+      for (int h = 0; h < H; ++h)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[g][h][e] = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint32_t* hb = &hv[k >> 2][(k & 3) * 8];
+      const uint4 b0 = {hb[0], hb[1], hb[2], hb[3]}, b1 = {hb[4], hb[5], hb[6], hb[7]};
+      const nc_half16_t bv = __builtin_shufflevector(__builtin_bit_cast(nc_half8_t, b0), __builtin_bit_cast(nc_half8_t, b1),
+                                                     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+#pragma unroll
+      for (int g = 0; g < G; ++g)
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+          const _Float16* pa = &sq[g][h][bc][k * 16];
+          const nc_half8_t a0 = *reinterpret_cast<const nc_half8_t*>(pa), a1 = *reinterpret_cast<const nc_half8_t*>(pa + 8);
+          const nc_half16_t av = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+          acc[g][h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(av, bv, acc[g][h]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int r = g * 16 + 2 * e + bh, p = sp[r];
+        if (j > p) continue;
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < H; ++h) score = fmaf(fmaxf(acc[g][h][e] * 256.0f * ks, 0.0f), sw[r][h], score);
+        scores[size_t(r0 + r) * ld + j] = score;
+      }
+  }
+#endif
+}
+
 __device__ __forceinline__ uint32_t sort_key(float f) {
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -985,7 +1119,6 @@ __global__ void moe_combine_kernel(const bf16* y, const int32_t* pidx, const flo
 
 // ---- dense GEMM (gfx11) --------------------------------------------------------------------------------------------
 
-typedef float float8_t __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x16_t __attribute__((ext_vector_type(16)));
 
@@ -1605,6 +1738,13 @@ void nc_idx_scores(const float* qf, const float* wf, const int32_t* row_slot, co
                    float* scores, int ld, int cols, int T, int H, int topk, hipStream_t st) {
   if (H > 8) throw std::runtime_error("nc_idx_scores: H <= 8");
   if (T <= 0 || cols <= 0) return;
+  static const bool scalar = std::getenv("UNHOLY_NC_IDX_SCALAR") != nullptr;
+  if (H == 4 && T >= 32 && !scalar && current_gfx11()) {  // prefill-sized: WMMA (only [0, pos] of each row written)
+    idx_scores_wmma_kernel<4><<<dim3(cdiv(size_t(cols), 512), cdiv(size_t(T), 32)), 128, 0, st>>>(
+        qf, wf, row_slot, pos, idx, scores, ld, T, topk);
+    UH_CHECK_LAUNCH();
+    return;
+  }
   idx_scores_kernel<<<dim3(T, cdiv(size_t(cols), 256)), 256, 0, st>>>(qf, wf, row_slot, pos, idx, scores, ld, cols, H,
                                                                       topk);
   UH_CHECK_LAUNCH();
