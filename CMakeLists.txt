@@ -216,6 +216,7 @@ install(TARGETS unholy unholy-text-test unholy-sched-test unholy-expert-cache-te
 install(FILES data/expert_profile_dsv4engine_code32k.txt data/expert_profile_unholy_mixed.txt
               data/expert_profile_unholy_code32k.txt data/expert_profile_glm53_mixed.txt
               data/expert_profile_glm53_broad.txt data/expert_profile_hy4_code4k.txt data/expert_profile_hy4_mixed.txt
+              data/nemochonk_draft_shortlist.txt
               DESTINATION share/unholy)
 
 # Requests through the engine on one thread (no HTTP): token-for-token comparisons of builds under concurrency.

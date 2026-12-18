@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
@@ -43,18 +44,24 @@ float round_bf16_host(float f) {
 }
 float sigmoid_host(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-// A block's tensor under any of its sublayers.
-const TensorInfo* find_in(const Checkpoint& ck, const std::vector<int>& subs, const std::string& rest) {
-  for (int i : subs)
-    if (const TensorInfo* t = ck.find("layers." + std::to_string(i) + "." + rest)) return t;
-  return nullptr;
-}
-const TensorInfo& at_in(const Checkpoint& ck, const std::vector<int>& subs, const std::string& rest) {
-  const TensorInfo* t = find_in(ck, subs, rest);
-  if (!t) throw std::runtime_error("NemoChonk checkpoint: no " + rest + " in block of sublayer " +
-                                   std::to_string(subs.front()));
-  return *t;
-}
+// A block's tensors: under any of its name prefixes ("layers.<sublayer>." for each sublayer, or "mtp_layers.0.").
+struct Names {
+  const Checkpoint& ck;
+  std::vector<std::string> pre;
+  const TensorInfo* find(const std::string& rest) const {
+    for (const auto& p : pre)
+      if (const TensorInfo* t = ck.find(p + rest)) return t;
+    return nullptr;
+  }
+  const TensorInfo& at(const std::string& rest) const {
+    const TensorInfo* t = find(rest);
+    if (!t) throw std::runtime_error("NemoChonk checkpoint: no " + pre.front() + rest);
+    return *t;
+  }
+  std::pair<const TensorInfo*, const TensorInfo*> mx(const std::string& prefix) const {
+    return {&at(prefix + ".weight"), &at(prefix + ".qscale_weight")};
+  }
+};
 
 void logits3(const Checkpoint& ck, const TensorInfo& t, float out[3]) {
   if (t.dtype != DType::BF16 || t.numel() != 3) throw std::runtime_error(t.name + ": expected bf16 [3]");
@@ -159,17 +166,11 @@ struct Loader {
   }
 };
 
-std::pair<const TensorInfo*, const TensorInfo*> wq(const Checkpoint& ck, const std::vector<int>& subs,
-                                                   const std::string& prefix) {
-  return {&at_in(ck, subs, prefix + ".weight"), &at_in(ck, subs, prefix + ".qscale_weight")};
-}
-
-void conn(const Checkpoint& ck, const std::vector<int>& subs, const std::string& name, float max_forget, float* read,
-          float* write, float* ret) {
+void conn(const Names& nm, const std::string& name, float max_forget, float* read, float* write, float* ret) {
   float r[3], w[3], d[3];
-  logits3(ck, at_in(ck, subs, name + ".reader.read_logit"), r);
-  logits3(ck, at_in(ck, subs, name + ".writer.write_logit"), w);
-  logits3(ck, at_in(ck, subs, name + ".writer.discount.retention_logit"), d);
+  logits3(nm.ck, nm.at(name + ".reader.read_logit"), r);
+  logits3(nm.ck, nm.at(name + ".writer.write_logit"), w);
+  logits3(nm.ck, nm.at(name + ".writer.discount.retention_logit"), d);
   for (int i = 0; i < 3; ++i) {
     read[i] = round_bf16_host(sigmoid_host(r[i]));
     write[i] = sigmoid_host(w[i]) * 2.0f;
@@ -234,6 +235,47 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
     idx_pool_.push_back(buf(rows * k::kNcIdxRowBytes));
   }
   tables_ = buf(S * max_pages_per_seq() * 4);
+  const int MD = g_.mtp_drafts;
+  if (MD > 0) {
+    mtp_kv_ = buf(rows * k::kNcKvRowBytesBf16);
+    mtp_idx_ = buf(rows * k::kNcIdxRowBytes);
+    for (int i = 0; i < c_.n_gdp; ++i) {
+      conv_bak_.push_back(buf(S * MD * 3 * C * 2));
+      gdp_bak_.push_back(buf(S * MD * c_.gdp_heads * c_.gdp_v * c_.gdp_k * 4));
+    }
+    hbuf_ = buf(S * kHold * D * 2);
+    hbase_.assign(S, 0);
+    hcnt_.assign(S, 0);
+    vs0_.assign(S, -1);
+    vn_.assign(S, 0);
+    mids_ = buf(T * 4);
+    mpos_ = buf(T * 4);
+    mslot_ = buf(T * 4);
+    mh_ = buf(T * D * 2);
+    mx_ = buf(T * D * 2);
+    mcat_ = buf(T * 2 * D * 2);
+    mout_ = buf(T * D * 2);
+    dlog_ = buf(S * size_t(c_.vocab) * 4);
+    dtok_ = buf(size_t(MD) * S * 8);
+    didx_ = buf(S * 4);
+    if (!g_.draft_shortlist.empty()) {  // the drafts' head: the listed rows of the LM head
+      std::ifstream f(g_.draft_shortlist);
+      if (!f) throw std::runtime_error("NemoChonk: cannot open the draft shortlist " + g_.draft_shortlist);
+      std::vector<int32_t> ids;
+      for (std::string line; std::getline(f, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        const int v = std::stoi(line);
+        if (v < 0 || v >= c_.vocab) throw std::runtime_error("NemoChonk: draft shortlist id out of range");
+        ids.push_back(v);
+      }
+      n_sl_ = int(ids.size());
+      map_sl_ = buf(ids.size() * 4);
+      head_sl_ = buf(ids.size() * D * 2);
+      UH_CHECK(hipMemcpy(map_sl_.data(), ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+      k::nc_gather_rows(ptr<bf16>(out_w_), int(D), ptr<int32_t>(map_sl_), ptr<bf16>(head_sl_), n_sl_, int(D), st_);
+      UH_CHECK(hipStreamSynchronize(st_));
+    }
+  }
   snap_bytes_ = size_t(c_.n_gdp) * (3 * C * 2 + size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4);
   if (g_.snapshots > 0) snaps_ = buf(size_t(g_.snapshots) * snap_bytes_);
   // step buffers
@@ -287,6 +329,7 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
   sh_ = buf(T * c_.moe_inter * 2);
   dh_ = buf(T * c_.inter * 2);
   xl_ = buf(L * 3 * D * 2);
+  hall_ = buf(T * D * 2);
   hl_ = buf(L * D * 2);
   logits_ = buf(L * size_t(c_.vocab) * 4);
   {
@@ -322,54 +365,53 @@ void NemoChonkModel::load(const Checkpoint& ck) {
   ld.run(up, st_);
 
   const int E = c_.n_experts;
-  blocks_.resize(c_.blocks.size());
-  for (size_t bi = 0; bi < c_.blocks.size(); ++bi) {
-    const auto& cb = c_.blocks[bi];
-    const auto& s = cb.subs;
-    Block& b = blocks_[bi];
-    conn(ck, s, "attention_connection", c_.max_forget, b.attn.read, b.attn.write, b.attn.ret);
-    b.attn_norm = ld.one(at_in(ck, s, "attention_norm.weight"));
-    if (!cb.attention) {
+  // One block's weights; wide: the trunk's wide-residual connections (the MTP layer has a plain residual).
+  const auto load_block = [&](const Names& nm, Block& b, bool attention, int ffn, bool wide) {
+    if (wide) conn(nm, "attention_connection", c_.max_forget, b.attn.read, b.attn.write, b.attn.ret);
+    b.attn_norm = ld.one(nm.at("attention_norm.weight"));
+    if (!attention) {
       std::vector<const TensorInfo*> qkvg;
-      for (const char* n : {"wq", "wk", "wv", "wo_gate"}) qkvg.push_back(&at_in(ck, s, std::string("attention.") + n + ".weight"));
+      for (const char* n : {"wq", "wk", "wv", "wo_gate"}) qkvg.push_back(&nm.at(std::string("attention.") + n + ".weight"));
       b.qkvg = ld.stack(qkvg);
-      b.db = ld.stack({&at_in(ck, s, "attention.w_decay.weight"), &at_in(ck, s, "attention.w_beta.weight")});
+      b.db = ld.stack({&nm.at("attention.w_decay.weight"), &nm.at("attention.w_beta.weight")});
       std::vector<const TensorInfo*> conv;
-      for (const char* n : {"q", "k", "v"}) conv.push_back(&at_in(ck, s, std::string("attention.") + n + "_conv1d.weight"));
+      for (const char* n : {"q", "k", "v"}) conv.push_back(&nm.at(std::string("attention.") + n + "_conv1d.weight"));
       b.conv_w = ld.stack(conv);
-      b.a_log = ld.f32_of_bf16(at_in(ck, s, "attention.decay.A_log"), st_);
-      b.dt_bias = ld.f32_of_bf16(at_in(ck, s, "attention.decay.dt_bias"), st_);
-      b.o_norm = ld.one(at_in(ck, s, "attention.o_norm.weight"));
-      b.wo = ld.one(at_in(ck, s, "attention.wo.weight"));
+      b.a_log = ld.f32_of_bf16(nm.at("attention.decay.A_log"), st_);
+      b.dt_bias = ld.f32_of_bf16(nm.at("attention.decay.dt_bias"), st_);
+      b.o_norm = ld.one(nm.at("attention.o_norm.weight"));
+      b.wo = ld.one(nm.at("attention.wo.weight"));
     } else {
-      b.qkv = ld.mxfp8({wq(ck, s, "attention.wq"), wq(ck, s, "attention.wk"), wq(ck, s, "attention.wv")});
-      b.attn_o = ld.mxfp8({wq(ck, s, "attention.wo")});
-      b.q_in_w = ld.one(at_in(ck, s, "attention.indexer.q_input_norm.weight"));
-      b.q_in_b = ld.one(at_in(ck, s, "attention.indexer.q_input_norm.bias"));
-      b.wq_b = ld.mxfp8({wq(ck, s, "attention.indexer.wq_b")});
-      b.kw = ld.stack({&at_in(ck, s, "attention.indexer.wk.weight"), &at_in(ck, s, "attention.indexer.weights_proj.weight")});
-      b.k_norm_w = ld.one(at_in(ck, s, "attention.indexer.k_norm.weight"));
-      b.k_norm_b = ld.one(at_in(ck, s, "attention.indexer.k_norm.bias"));
+      b.qkv = ld.mxfp8({nm.mx("attention.wq"), nm.mx("attention.wk"), nm.mx("attention.wv")});
+      b.attn_o = ld.mxfp8({nm.mx("attention.wo")});
+      b.q_in_w = ld.one(nm.at("attention.indexer.q_input_norm.weight"));
+      b.q_in_b = ld.one(nm.at("attention.indexer.q_input_norm.bias"));
+      b.wq_b = ld.mxfp8({nm.mx("attention.indexer.wq_b")});
+      b.kw = ld.stack({&nm.at("attention.indexer.wk.weight"), &nm.at("attention.indexer.weights_proj.weight")});
+      b.k_norm_w = ld.one(nm.at("attention.indexer.k_norm.weight"));
+      b.k_norm_b = ld.one(nm.at("attention.indexer.k_norm.bias"));
     }
-    if (cb.ffn) {
-      conn(ck, s, "ffn_connection", c_.max_forget, b.ffn.read, b.ffn.write, b.ffn.ret);
-      b.ffn_norm = ld.one(at_in(ck, s, "ffn_norm.weight"));
+    if (ffn) {
+      if (wide) conn(nm, "ffn_connection", c_.max_forget, b.ffn.read, b.ffn.write, b.ffn.ret);
+      b.ffn_norm = ld.one(nm.at("ffn_norm.weight"));
     }
-    if (cb.ffn == 1) {
-      b.w1 = ld.mxfp8({wq(ck, s, "ffn.ffn.w1")});
-      b.w2 = ld.mxfp8({wq(ck, s, "ffn.ffn.w2")});
-    } else if (cb.ffn == 2) {
-      float r[3];
-      logits3(ck, at_in(ck, s, "shortcut_moe_reader.read_logit"), r);
-      for (int i = 0; i < 3; ++i) b.shortcut_read[i] = round_bf16_host(sigmoid_host(r[i]));
-      b.shortcut_norm = ld.one(at_in(ck, s, "shortcut_moe_pre_norm.weight"));
-      b.gate = ld.one(at_in(ck, s, "gate.weight"));
-      b.router_bias = ld.one(at_in(ck, s, "router_biases"));
-      b.down = ld.one(at_in(ck, s, "routed_expert_down_proj.weight"));
-      b.routed_norm = ld.one(at_in(ck, s, "routed_expert_norm.weight"));
-      b.up = ld.one(at_in(ck, s, "routed_expert_up_proj.weight"));
-      b.w1 = ld.mxfp8({wq(ck, s, "shared_experts.w1")});
-      b.w2 = ld.mxfp8({wq(ck, s, "shared_experts.w2")});
+    if (ffn == 1) {
+      b.w1 = ld.mxfp8({nm.mx("ffn.ffn.w1")});
+      b.w2 = ld.mxfp8({nm.mx("ffn.ffn.w2")});
+    } else if (ffn == 2) {
+      if (wide) {
+        float r[3];
+        logits3(ck, nm.at("shortcut_moe_reader.read_logit"), r);
+        for (int i = 0; i < 3; ++i) b.shortcut_read[i] = round_bf16_host(sigmoid_host(r[i]));
+      }
+      b.shortcut_norm = ld.one(nm.at("shortcut_moe_pre_norm.weight"));
+      b.gate = ld.one(nm.at("gate.weight"));
+      b.router_bias = ld.one(nm.at("router_biases"));
+      b.down = ld.one(nm.at("routed_expert_down_proj.weight"));
+      b.routed_norm = ld.one(nm.at("routed_expert_norm.weight"));
+      b.up = ld.one(nm.at("routed_expert_up_proj.weight"));
+      b.w1 = ld.mxfp8({nm.mx("shared_experts.w1")});
+      b.w2 = ld.mxfp8({nm.mx("shared_experts.w2")});
       // routed experts: [w1 codes E][w1 scales E][w2 codes E][w2 scales E]
       const size_t I = size_t(c_.moe_inter), Lt = size_t(c_.latent);
       const size_t w1c = I * Lt / 2, w1s = I * Lt / 32, w2c = Lt * I / 2, w2s = Lt * I / 32;
@@ -377,11 +419,10 @@ void NemoChonkModel::load(const Checkpoint& ck) {
       uint8_t* base = b.experts.as<uint8_t>();
       uint8_t *p1c = base, *p1s = p1c + E * w1c, *p2c = p1s + E * w1s, *p2s = p2c + E * w2c;
       std::vector<const uint8_t*> tab(size_t(4) * E);
-      const std::string pre = std::string("experts.");
       for (int e = 0; e < E; ++e) {
-        const std::string n = pre + std::to_string(e);
-        const TensorInfo* ts[4] = {&at_in(ck, s, n + ".w1.weight"), &at_in(ck, s, n + ".w1.weight_scale"),
-                                   &at_in(ck, s, n + ".w2.weight"), &at_in(ck, s, n + ".w2.weight_scale")};
+        const std::string n = "experts." + std::to_string(e);
+        const TensorInfo* ts[4] = {&nm.at(n + ".w1.weight"), &nm.at(n + ".w1.weight_scale"), &nm.at(n + ".w2.weight"),
+                                   &nm.at(n + ".w2.weight_scale")};
         uint8_t* dst[4] = {p1c + e * w1c, p1s + e * w1s, p2c + e * w2c, p2s + e * w2s};
         const size_t want[4] = {w1c, w1s, w2c, w2s};
         for (int i = 0; i < 4; ++i) {
@@ -396,10 +437,26 @@ void NemoChonkModel::load(const Checkpoint& ck) {
       UH_CHECK(hipMemcpy(b.tabs.data(), tab.data(), tab.size() * sizeof(void*), hipMemcpyHostToDevice));
     }
     ld.run(up, st_);
+  };
+  blocks_.resize(c_.blocks.size());
+  for (size_t bi = 0; bi < c_.blocks.size(); ++bi) {
+    const auto& cb = c_.blocks[bi];
+    Names nm{ck, {}};
+    for (int i : cb.subs) nm.pre.push_back("layers." + std::to_string(i) + ".");
+    load_block(nm, blocks_[bi], cb.attention, cb.ffn, true);
     if (bi % 8 == 7 || bi + 1 == c_.blocks.size())
       std::printf("nemochonk: %zu of %zu blocks loaded, %.1f GB, %.0f s\n", bi + 1, c_.blocks.size(),
                   double(weight_bytes_) / 1e9,
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
+  if (g_.mtp_drafts > 0) {
+    load_block(Names{ck, {"mtp_layers.0."}}, mtp_, true, 2, false);
+    mtp_linear_ = ld.mxfp8({{&ck.at("mtp_linear.weight"), &ck.at("mtp_linear.qscale_weight")}});
+    mtp_norm_ = ld.one(ck.at("mtp_norm.weight"));
+    mtp_norm_e_ = ld.one(ck.at("mtp_norm_e.weight"));
+    mtp_norm_h_ = ld.one(ck.at("mtp_norm_h.weight"));
+    ld.run(up, st_);
+    std::printf("nemochonk: MTP layer loaded, %.1f GB in all\n", double(weight_bytes_) / 1e9);
   }
 }
 
@@ -453,12 +510,23 @@ void NemoChonkModel::forward(const StepInput& in) {
   if (in.chunks.size() > size_t(k::NcBatch::kMax)) throw std::runtime_error("NemoChonk: too many chunks");
   k::NcBatch batch;
   for (const Chunk& ch : in.chunks) batch.c[batch.n++] = k::NcChunk{ch.t0, ch.n, ch.slot, ch.s0 == 0 ? 1 : 0};
+  if (!in.backup.empty() && g_.mtp_drafts <= 0) throw std::runtime_error("NemoChonk: verify chunks without a drafter");
+  for (const RingBackup& bk : in.backup) {  // a verify chunk: its state after each row but the last is kept
+    if (bk.n > g_.mtp_drafts + 1) throw std::runtime_error("NemoChonk: verify chunk longer than the drafts");
+    for (int i = 0; i < batch.n; ++i)
+      if (batch.c[i].slot == bk.slot && in.chunks[size_t(i)].s0 == bk.s0) batch.c[i].save = bk.n - 1;
+    vs0_[size_t(bk.slot)] = bk.s0;
+    vn_[size_t(bk.slot)] = bk.n;
+  }
   UH_CHECK(hipMemcpyAsync(ids_.data(), in.ids.data(), size_t(T) * 4, hipMemcpyHostToDevice, st_));
   UH_CHECK(hipMemcpyAsync(pos_.data(), in.pos.data(), size_t(T) * 4, hipMemcpyHostToDevice, st_));
   UH_CHECK(hipMemcpyAsync(row_slot_.data(), slot.data(), size_t(T) * 4, hipMemcpyHostToDevice, st_));
   if (L) UH_CHECK(hipMemcpyAsync(logit_rows_.data(), in.logit_rows.data(), size_t(L) * 4, hipMemcpyHostToDevice, st_));
 
-  for (const StateOp& op : in.restore) copy_state(op.slot, op.snapshot, false);
+  for (const StateOp& op : in.restore) {
+    copy_state(op.slot, op.snapshot, false);
+    if (!hcnt_.empty()) hcnt_[size_t(op.slot)] = 0;  // the slot's held hidden rows belong to another sequence
+  }
   bf16* X = ptr<bf16>(X_);
   k::embed_hc(ptr<int32_t>(ids_), ptr<bf16>(embed_), X, T, D, 3, st_);
   for (size_t bi = 0; bi < blocks_.size(); ++bi) {
@@ -469,7 +537,13 @@ void NemoChonkModel::forward(const StepInput& in) {
     if (cb.ffn == 2)
       k::nc_wide_read(X, T, D, k::NcRead{{b.shortcut_read[0], b.shortcut_read[1], b.shortcut_read[2]}},
                       ptr<bf16>(b.shortcut_norm), c_.eps, ptr<bf16>(sc_), D, nullptr, st_);
-    if (cb.attention) attn_mixer(b, cb.attn, T, max_pos);  // the mixer's output -> y_
+    if (cb.attention)  // the mixer's output -> y_
+      attn_mixer(b,
+                 k::NcPaged{ptr<uint8_t>(kv_pool_[size_t(cb.attn)]), ptr<int32_t>(tables_), max_pages_per_seq(),
+                            g_.page_tokens, k::kNcKvRowBytes},
+                 k::NcPaged{ptr<uint8_t>(idx_pool_[size_t(cb.attn)]), ptr<int32_t>(tables_), max_pages_per_seq(),
+                            g_.page_tokens, k::kNcIdxRowBytes},
+                 false, T, max_pos, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_));
     else gdp_mixer(b, cb.gdp, T, batch);
     k::nc_wide_write(X, T, D, ptr<bf16>(y_), D, nullptr, 0,
                      k::NcWrite{{b.attn.write[0], b.attn.write[1], b.attn.write[2]},
@@ -489,12 +563,176 @@ void NemoChonkModel::forward(const StepInput& in) {
   }
   for (const StateOp& op : in.save) copy_state(op.slot, op.snapshot, true);
   last_rows_ = L;
+  const k::NcRead ro{{readout_[0], readout_[1], readout_[2]}};
+  if (g_.mtp_drafts > 0) {
+    // Every row's final-normed hidden state: the MTP layer reads them (and the logit rows come from them).
+    k::nc_wide_read(X, T, D, ro, ptr<bf16>(final_norm_), c_.eps, ptr<bf16>(hall_), D, nullptr, st_);
+    // The MTP layer's cache rows of the step: position p from the hidden state at p and the token at p + 1, for p in
+    // [s0 - 1, s0 + n - 2] (s0 - 1 from the slot's held rows, when it has them).
+    std::vector<int32_t> mid, mpos, msl;
+    int M = 0, mmax = 0;
+    const size_t row = size_t(D) * 2;
+    for (const Chunk& ch : in.chunks) {
+      const size_t sl = size_t(ch.slot);
+      if (ch.s0 > 0 && hcnt_[sl] > 0 && ch.s0 - 1 >= hbase_[sl] && ch.s0 - 1 < hbase_[sl] + hcnt_[sl]) {
+        UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(mh_) + size_t(M) * row,
+                                ptr<uint8_t>(hbuf_) + (sl * kHold + size_t(ch.s0 - 1 - hbase_[sl])) * row, row,
+                                hipMemcpyDeviceToDevice, st_));
+        mid.push_back(in.ids[size_t(ch.t0)]);
+        mpos.push_back(ch.s0 - 1);
+        msl.push_back(ch.slot);
+        ++M;
+      }
+      if (ch.n > 1) {
+        UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(mh_) + size_t(M) * row, ptr<uint8_t>(hall_) + size_t(ch.t0) * row,
+                                size_t(ch.n - 1) * row, hipMemcpyDeviceToDevice, st_));
+        for (int i = 0; i + 1 < ch.n; ++i) {
+          mid.push_back(in.ids[size_t(ch.t0 + i + 1)]);
+          mpos.push_back(ch.s0 + i);
+          msl.push_back(ch.slot);
+        }
+        M += ch.n - 1;
+      }
+      mmax = std::max(mmax, ch.s0 + ch.n - 2);
+    }
+    if (M > 0) {
+      UH_CHECK(hipMemcpyAsync(mids_.data(), mid.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
+      UH_CHECK(hipMemcpyAsync(mpos_.data(), mpos.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
+      UH_CHECK(hipMemcpyAsync(mslot_.data(), msl.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
+      mtp_rows(M, mmax, ptr<int32_t>(mids_), ptr<int32_t>(mpos_), ptr<int32_t>(mslot_), ptr<uint16_t>(mh_));
+    }
+    for (const Chunk& ch : in.chunks) {  // hold each chunk's last rows for the next step and draft()
+      const size_t sl = size_t(ch.slot);
+      const int cnt = std::min(ch.n, kHold);
+      UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(hbuf_) + sl * kHold * row,
+                              ptr<uint8_t>(hall_) + size_t(ch.t0 + ch.n - cnt) * row, size_t(cnt) * row,
+                              hipMemcpyDeviceToDevice, st_));
+      hbase_[sl] = ch.s0 + ch.n - cnt;
+      hcnt_[sl] = cnt;
+    }
+    if (L) {
+      k::nc_gather_rows(ptr<bf16>(hall_), D, ptr<int32_t>(logit_rows_), ptr<bf16>(hl_), L, D, st_);
+      lin_f32(ptr<bf16>(hl_), D, ptr<bf16>(out_w_), ptr<float>(logits_), c_.vocab, L, c_.vocab, D, st_);
+    }
+    return;
+  }
   if (L) {
     k::nc_gather_rows(X, 3 * D, ptr<int32_t>(logit_rows_), ptr<bf16>(xl_), L, 3 * D, st_);
-    k::nc_wide_read(ptr<bf16>(xl_), L, D, k::NcRead{{readout_[0], readout_[1], readout_[2]}}, ptr<bf16>(final_norm_),
-                    c_.eps, ptr<bf16>(hl_), D, nullptr, st_);
-    lin_f32(ptr<bf16>(hl_), D, ptr<bf16>(out_w_), ptr<float>(logits_), c_.vocab, L, c_.vocab, D,
-                             st_);
+    k::nc_wide_read(ptr<bf16>(xl_), L, D, ro, ptr<bf16>(final_norm_), c_.eps, ptr<bf16>(hl_), D, nullptr, st_);
+    lin_f32(ptr<bf16>(hl_), D, ptr<bf16>(out_w_), ptr<float>(logits_), c_.vocab, L, c_.vocab, D, st_);
+  }
+}
+
+void NemoChonkModel::mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot,
+                              const uint16_t* h) {
+  const int D = c_.dim;
+  const float eps = c_.eps;
+  bf16 *x = ptr<bf16>(mx_), *cat = ptr<bf16>(mcat_);
+  // the input: [rms(embedding) * norm_e, rms(h) * norm_h] through mtp_linear (MXFP8)
+  k::embed_hc(ids, ptr<bf16>(embed_), x, M, D, 1, st_);
+  k::rmsnorm(x, D, ptr<bf16>(mtp_norm_e_), cat, 2 * D, M, D, eps, st_);
+  k::rmsnorm(h, D, ptr<bf16>(mtp_norm_h_), cat + D, 2 * D, M, D, eps, st_);
+  k::nc_fq32(cat, 2 * D, cat, 2 * D, M, 2 * D, st_);
+  lin(cat, 2 * D, ptr<bf16>(mtp_linear_), x, D, M, D, 2 * D, st_);
+  // the block: pre-norm sparse MQA, then the latent MoE (routed on the block input, shared on the post-attention norm)
+  k::rmsnorm(x, D, ptr<bf16>(mtp_.attn_norm), ptr<bf16>(xn_), D, M, D, eps, st_);
+  k::nc_fq32(ptr<bf16>(xn_), D, ptr<bf16>(xq_), D, M, D, st_);
+  k::rmsnorm(x, D, ptr<bf16>(mtp_.shortcut_norm), ptr<bf16>(sc_), D, M, D, eps, st_);
+  attn_mixer(mtp_,
+             k::NcPaged{ptr<uint8_t>(mtp_kv_), ptr<int32_t>(tables_), max_pages_per_seq(), g_.page_tokens,
+                        k::kNcKvRowBytesBf16},
+             k::NcPaged{ptr<uint8_t>(mtp_idx_), ptr<int32_t>(tables_), max_pages_per_seq(), g_.page_tokens,
+                        k::kNcIdxRowBytes},
+             true, M, max_pos, slot, pos);
+  k::glm_add_bf16(x, ptr<bf16>(y_), size_t(M) * D, st_);  // residual = x + attention
+  k::rmsnorm(x, D, ptr<bf16>(mtp_.ffn_norm), ptr<bf16>(fn_), D, M, D, eps, st_);
+  k::nc_fq32(ptr<bf16>(fn_), D, ptr<bf16>(fq_), D, M, D, st_);
+  moe(mtp_, M);
+  k::glm_add_bf16(ptr<bf16>(routed_), ptr<bf16>(shared_), size_t(M) * D, st_);  // the feed-forward's output
+  k::glm_add_bf16(ptr<bf16>(routed_), x, size_t(M) * D, st_);                    // + residual
+  k::rmsnorm(ptr<bf16>(routed_), D, ptr<bf16>(mtp_norm_), ptr<bf16>(mout_), D, M, D, eps, st_);
+}
+
+void NemoChonkModel::draft(const std::vector<RingRestore>& restore, const std::vector<DraftReq>& reqs,
+                           std::vector<int32_t>& tokens, std::vector<float>& conf) {
+  rt::DeviceGuard guard(dev_);
+  tokens.clear();
+  conf.clear();
+  const int MD = g_.mtp_drafts, D = c_.dim, V = c_.vocab;
+  if (MD <= 0) throw std::runtime_error("draft: NemoChonk without its MTP layer");
+  const size_t C = size_t(c_.gdp_conv_dim()), conv = 3 * C * 2,
+               rec = size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4;
+  for (const RingRestore& r : restore) {  // the state after the last accepted row of the slot's verify chunk
+    const size_t sl = size_t(r.slot);
+    const int j = r.from - 1 - r.s0;
+    if (r.slot < 0 || r.slot >= g_.max_slots || vs0_[sl] != r.s0 || j < 0 || j >= vn_[sl] - 1)
+      throw std::runtime_error("draft: restore without its verify chunk");
+    for (int gi = 0; gi < c_.n_gdp; ++gi) {
+      UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(conv_state_[size_t(gi)]) + sl * conv,
+                              ptr<uint8_t>(conv_bak_[size_t(gi)]) + (sl * MD + size_t(j)) * conv, conv,
+                              hipMemcpyDeviceToDevice, st_));
+      UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(gdp_state_[size_t(gi)]) + sl * rec,
+                              ptr<uint8_t>(gdp_bak_[size_t(gi)]) + (sl * MD + size_t(j)) * rec, rec,
+                              hipMemcpyDeviceToDevice, st_));
+    }
+  }
+  const int R = int(reqs.size());
+  if (R == 0) {
+    UH_CHECK(hipStreamSynchronize(st_));
+    return;
+  }
+  if (R > g_.max_slots) throw std::runtime_error("draft: more requests than slots");
+  const size_t row = size_t(D) * 2;
+  std::vector<int32_t> ids(static_cast<size_t>(R)), pos(static_cast<size_t>(R)), sl(static_cast<size_t>(R));
+  for (int r = 0; r < R; ++r) {
+    const DraftReq& q = reqs[size_t(r)];
+    const size_t s = size_t(q.slot);
+    if (q.token < 0 || q.token >= V) throw std::runtime_error("draft: token id outside the vocabulary");
+    if (hcnt_[s] <= 0 || q.start < hbase_[s] || q.start >= hbase_[s] + hcnt_[s])
+      throw std::runtime_error("draft: no hidden state held for the request's position");
+    ids[size_t(r)] = q.token;
+    sl[size_t(r)] = q.slot;
+    UH_CHECK(hipMemcpyAsync(ptr<uint8_t>(mh_) + size_t(r) * row,
+                            ptr<uint8_t>(hbuf_) + (s * kHold + size_t(q.start - hbase_[s])) * row, row,
+                            hipMemcpyDeviceToDevice, st_));
+  }
+  UH_CHECK(hipMemcpyAsync(mslot_.data(), sl.data(), size_t(R) * 4, hipMemcpyHostToDevice, st_));
+  UH_CHECK(hipMemcpyAsync(mids_.data(), ids.data(), size_t(R) * 4, hipMemcpyHostToDevice, st_));
+  int32_t* dt = ptr<int32_t>(dtok_);  // per pass: R tokens, then R confidences
+  for (int p = 0; p < MD; ++p) {
+    int mmax = 0;
+    for (int r = 0; r < R; ++r) {
+      pos[size_t(r)] = std::min(reqs[size_t(r)].start + p, g_.max_seq - 1);
+      mmax = std::max(mmax, pos[size_t(r)]);
+    }
+    UH_CHECK(hipMemcpyAsync(mpos_.data(), pos.data(), size_t(R) * 4, hipMemcpyHostToDevice, st_));
+    const int32_t* pid = p == 0 ? ptr<int32_t>(mids_) : dt + size_t(p - 1) * 2 * R;
+    mtp_rows(R, mmax, pid, ptr<int32_t>(mpos_), ptr<int32_t>(mslot_), p == 0 ? ptr<uint16_t>(mh_) : ptr<uint16_t>(mout_));
+    if (n_sl_ > 0) {  // the shortlist's logits; its argmax mapped back to a token id
+      lin_f32(ptr<bf16>(mout_), D, ptr<bf16>(head_sl_), ptr<float>(dlog_), n_sl_, R, n_sl_, D, st_);
+      k::glm_argmax_conf(ptr<float>(dlog_), R, n_sl_, ptr<int32_t>(didx_),
+                         reinterpret_cast<float*>(dt + size_t(p) * 2 * R + R), st_);
+      k::nc_map_ids(ptr<int32_t>(didx_), ptr<int32_t>(map_sl_), dt + size_t(p) * 2 * R, R, st_);
+    } else {
+      lin_f32(ptr<bf16>(mout_), D, ptr<bf16>(out_w_), ptr<float>(dlog_), V, R, V, D, st_);
+      k::glm_argmax_conf(ptr<float>(dlog_), R, V, dt + size_t(p) * 2 * R,
+                         reinterpret_cast<float*>(dt + size_t(p) * 2 * R + R), st_);
+    }
+  }
+  std::vector<int32_t> host(size_t(MD) * 2 * R);
+  UH_CHECK(hipMemcpyAsync(host.data(), dt, host.size() * 4, hipMemcpyDeviceToHost, st_));
+  UH_CHECK(hipStreamSynchronize(st_));
+  tokens.resize(size_t(R) * MD);
+  conf.resize(tokens.size());
+  for (int r = 0; r < R; ++r) {
+    float run = 1.0f;
+    for (int p = 0; p < MD; ++p) {
+      tokens[size_t(r) * MD + p] = host[size_t(p) * 2 * R + r];
+      float c;
+      std::memcpy(&c, &host[size_t(p) * 2 * R + R + r], 4);
+      run *= c;
+      conf[size_t(r) * MD + p] = run;
+    }
   }
 }
 
@@ -502,30 +740,31 @@ void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcB
   const int D = c_.dim, C = c_.gdp_conv_dim(), H = c_.gdp_heads, N = c_.gdp_n, QG = c_.gdp_qkvg();
   lin(ptr<bf16>(xn_), D, ptr<bf16>(b.qkvg), ptr<bf16>(qkvg_), QG, T, QG, D, st_);
   lin(ptr<bf16>(xn_), D, ptr<bf16>(b.db), ptr<bf16>(dbo_), c_.gdp_db(), T, c_.gdp_db(), D, st_);
+  k::NcBackup bak;
+  if (g_.mtp_drafts > 0)
+    bak = k::NcBackup{ptr<bf16>(conv_bak_[size_t(gi)]), ptr<float>(gdp_bak_[size_t(gi)]), g_.mtp_drafts};
   k::nc_gdp_conv(ptr<bf16>(qkvg_), QG, ptr<bf16>(conv_state_[size_t(gi)]), ptr<bf16>(b.conv_w), ptr<bf16>(ycv_), batch,
-                 C, st_);
+                 C, st_, bak);
   k::nc_gdp_prep(ptr<bf16>(ycv_), C, ptr<bf16>(dbo_), ptr<float>(b.a_log), ptr<float>(b.dt_bias), ptr<float>(qn_),
                  ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), T, H, N, c_.gdp_k, st_);
   k::nc_gdp_recurrent(ptr<float>(qn_), ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), ptr<bf16>(ycv_), C,
-                      c_.gdp_qd() + c_.gdp_kd(), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N, st_);
+                      c_.gdp_qd() + c_.gdp_kd(), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N, st_,
+                      bak);
   k::nc_gated_norm(ptr<bf16>(go_), ptr<bf16>(qkvg_) + C, QG, ptr<bf16>(b.o_norm), c_.eps, ptr<bf16>(gn_), T, H,
                    c_.gdp_v, st_);
   lin(ptr<bf16>(gn_), c_.gdp_od(), ptr<bf16>(b.wo), ptr<bf16>(y_), D, T, D, c_.gdp_od(), st_);
 }
 
-void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
+void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, const kernels::NcPaged& ix, bool bf16_kv,
+                                int T, int max_pos, const int32_t* rslot, const int32_t* rpos) {
   const int D = c_.dim, Q = c_.attn_qkv(), KW = c_.idx_dim + c_.idx_heads;
-  const k::NcPaged kv{ptr<uint8_t>(kv_pool_[size_t(ai)]), ptr<int32_t>(tables_), max_pages_per_seq(), g_.page_tokens,
-                      k::kNcKvRowBytes};
-  const k::NcPaged ix{ptr<uint8_t>(idx_pool_[size_t(ai)]), ptr<int32_t>(tables_), max_pages_per_seq(),
-                      g_.page_tokens, k::kNcIdxRowBytes};
   lin(ptr<bf16>(xq_), D, ptr<bf16>(b.qkv), ptr<bf16>(qkv_), Q, T, Q, D, st_);
   const int koff = c_.heads * c_.head_dim, voff = koff + c_.head_dim;
-  k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), kv, T, st_);
+  k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, rslot, rpos, kv, T, st_, bf16_kv);
   // indexer keys (every row), queries and selection (rows past the top-k only)
   lin(ptr<bf16>(xn_), D, ptr<bf16>(b.kw), ptr<bf16>(kwo_), KW, T, KW, D, st_);
-  k::nc_idx_k_write(ptr<bf16>(kwo_), KW, ptr<bf16>(b.k_norm_w), ptr<bf16>(b.k_norm_b), c_.idx_eps,
-                    ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), ix, T, st_);
+  k::nc_idx_k_write(ptr<bf16>(kwo_), KW, ptr<bf16>(b.k_norm_w), ptr<bf16>(b.k_norm_b), c_.idx_eps, rslot, rpos, ix, T,
+                    st_);
   if (max_pos >= c_.idx_topk) {
     k::nc_layernorm(ptr<bf16>(xn_), D, ptr<bf16>(b.q_in_w), ptr<bf16>(b.q_in_b), c_.idx_eps, ptr<bf16>(ln_), D, T, D,
                     st_);
@@ -537,14 +776,12 @@ void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
     for (int r0 = 0; r0 < T; r0 += kIdxRows) {  // scores [rows][max_seq] for a block of rows at a time
       const int n = std::min(kIdxRows, T - r0);
       k::nc_idx_scores(ptr<float>(qf_) + size_t(r0) * H * c_.idx_dim, ptr<float>(wf_) + size_t(r0) * H,
-                       ptr<int32_t>(row_slot_) + r0, ptr<int32_t>(pos_) + r0, ix, ptr<float>(scores_), g_.max_seq,
-                       max_pos + 1, n, H, K, st_);
-      k::nc_topk(ptr<float>(scores_), g_.max_seq, ptr<int32_t>(pos_) + r0, n, K, ptr<int32_t>(topidx_) + size_t(r0) * K,
-                 st_);
+                       rslot + r0, rpos + r0, ix, ptr<float>(scores_), g_.max_seq, max_pos + 1, n, H, K, st_);
+      k::nc_topk(ptr<float>(scores_), g_.max_seq, rpos + r0, n, K, ptr<int32_t>(topidx_) + size_t(r0) * K, st_);
     }
   }
-  k::nc_sparse_attn(ptr<bf16>(qkv_), Q, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), kv, ptr<int32_t>(topidx_),
-                    c_.idx_topk, ptr<bf16>(ao_), T, st_, ptr<float>(apart_));
+  k::nc_sparse_attn(ptr<bf16>(qkv_), Q, rslot, rpos, kv, ptr<int32_t>(topidx_), c_.idx_topk, ptr<bf16>(ao_), T, st_,
+                    ptr<float>(apart_), bf16_kv);
   const int AO = c_.heads * c_.head_dim;
   k::nc_fq32(ptr<bf16>(ao_), AO, ptr<bf16>(ao_), AO, T, AO, st_);
   lin(ptr<bf16>(ao_), AO, ptr<bf16>(b.attn_o), ptr<bf16>(y_), D, T, D, AO, st_);

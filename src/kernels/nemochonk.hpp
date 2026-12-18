@@ -48,6 +48,13 @@ void nc_layernorm(const bf16* x, int ldx, const bf16* w, const bf16* b, float ep
 struct NcChunk {
   int t0, n, slot;
   int fresh;
+  int save = 0;  // a verify chunk: the state after each of its rows [0, save) goes to the slot's backups
+};
+// Per-row state backups of verify chunks: conv [slot][rows][3][C] bf16, recurrent [slot][rows][H][V][K] f32.
+struct NcBackup {
+  bf16* conv = nullptr;
+  float* rec = nullptr;
+  int rows = 0;
 };
 struct NcBatch {
   static constexpr int kMax = 64;
@@ -56,7 +63,8 @@ struct NcBatch {
 };
 // Causal conv (kernel 4) + silu over C channels: y[t][c] = bf16(silu(w[c][0..2] . history + w[c][3] x[t][c])), fp32
 // inside; state [slot][3][C] bf16 holds each slot's last three inputs.
-void nc_gdp_conv(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, const NcBatch& b, int C, hipStream_t st);
+void nc_gdp_conv(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, const NcBatch& b, int C, hipStream_t st,
+                 const NcBackup& bak = {});
 // From the conv output y [T][C] (q | k | v; k as [H][N][K], v as [H][N][V]) and the decay / beta projection db [T][H
 // + H N]: qn [T][H][K] = q / sqrt(|q|^2 + 1e-6) * K^-0.5, kn [T][H][N][K] the keys normalized the same way (no
 // scale), eg [T][H] = exp(-exp(A_log) softplus(decay + dt_bias)), beta [T][H][N] = sigmoid (all fp32).
@@ -65,7 +73,8 @@ void nc_gdp_prep(const bf16* y, int C, const bf16* db, const float* a_log, const
 // The recurrence per head, state [slot][H][V][K] fp32: per token S *= eg; for each of the N steps j,
 // S += beta_j (v_j - S k_j) k_j^T; o = S qn (bf16 [T][H][V]). v from y's value columns (offset voff, stride C).
 void nc_gdp_recurrent(const float* qn, const float* kn, const float* eg, const float* beta, const bf16* y, int C,
-                      int voff, float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st);
+                      int voff, float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st,
+                      const NcBackup& bak = {});
 // Gated RMSNorm per head of V values: out[t][h] = bf16(rms(o * silu(gate)) * w) (eps), gate [T][H V] at stride ldg.
 void nc_gated_norm(const bf16* o, const bf16* gate, int ldg, const bf16* w, float eps, bf16* out, int T, int H,
                    int V, hipStream_t st);
@@ -79,11 +88,12 @@ struct NcPaged {
   int width = 0, page = 0, row_bytes = 0;
 };
 constexpr int kNcKvRowBytes = 528;   // [K e4m3 256][V e4m3 256][4 f32 scales: K0 K1 V0 V1]
+constexpr int kNcKvRowBytesBf16 = 1024;  // the MTP layer's (no fp8 KV): [K bf16 256][V bf16 256]
 constexpr int kNcIdxRowBytes = 132;  // [k e4m3 128][f32 scale]
 // The rows' K and V (bf16, columns koff / voff of x, stride ldx) into the cache: per 128 values, scale = amax / 448
 // rounded up to a power of two, e4m3 of x / scale.
 void nc_kv_write(const bf16* x, int ldx, int koff, int voff, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                 int T, hipStream_t st);
+                 int T, hipStream_t st, bool bf16_rows = false);
 // The indexer's keys: LayerNorm(kw[t][0..127]; w, b, eps) rounded to bf16, then e4m3 with one power-of-two scale
 // (rounded up from max(amax, 1e-10) / 448) per row, into the index cache.
 void nc_idx_k_write(const bf16* kw, int ldk, const bf16* w, const bf16* b, float eps, const int32_t* row_slot,
@@ -103,7 +113,8 @@ void nc_topk(const float* scores, int ld, const int32_t* pos, int T, int k, int3
 constexpr int kNcAttnSplits = 32, kNcAttnSplitRows = 16;
 inline size_t nc_attn_part_bytes() { return size_t(kNcAttnSplitRows) * kNcAttnSplits * 16 * 258 * 4; }
 void nc_sparse_attn(const bf16* q, int ldq, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st, float* part = nullptr);
+                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st, float* part = nullptr,
+                    bool bf16_rows = false);
 
 // ---- latent MoE -----------------------------------------------------------------------------------------------------
 // xa[p] = nc_fq32(x[eidx[p]]) for the P pair rows (K values each).
@@ -123,6 +134,8 @@ void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ld
 // ---- misc ---------------------------------------------------------------------------------------------------------
 // bf16 -> f32 (small parameter vectors at load).
 void nc_bf16_to_f32(const bf16* x, float* y, int n, hipStream_t st);
+// out[i] = map[idx[i]] (a shortlist's positions to token ids).
+void nc_map_ids(const int32_t* idx, const int32_t* map, int32_t* out, int n, hipStream_t st);
 // rows[i] = x[sel[i]] (dim values).
 void nc_gather_rows(const bf16* x, int ld, const int32_t* sel, bf16* rows, int n, int dim, hipStream_t st);
 

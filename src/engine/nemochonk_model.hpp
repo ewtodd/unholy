@@ -9,6 +9,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "engine/step.hpp"
@@ -29,6 +30,8 @@ struct NemoChonkGeometry {
   int page_tokens = 256;
   int num_pages = 16;
   int snapshots = 0;         // prefix snapshots (a slot's GDP and conv state at a page boundary, ~28 MB each)
+  int mtp_drafts = 0;        // MTP drafting: tokens one draft() proposes (the checkpoint's depth, 3), 0: off
+  std::string draft_shortlist;  // the drafts' head scores only these token ids (one per line; empty: all)
 };
 
 // The first gfx1151 device (the Strix Halo's GPU) among the visible ones.
@@ -48,6 +51,13 @@ class NemoChonkModel : public StepModel {
   int num_pages() const override { return g_.num_pages; }
   int page_tokens() const override { return g_.page_tokens; }
   int num_snapshots() const override { return g_.snapshots; }
+  int draft_block() const override { return g_.mtp_drafts; }
+  int max_verify() const override { return g_.mtp_drafts > 0 ? g_.mtp_drafts + 1 : 0; }
+  // Applies the restores (the GDP and conv state after the last accepted row of a verify chunk), then runs the MTP
+  // layer draft_block() times per request: tokens [reqs][draft_block()], confidences the running product of the
+  // drafts' probabilities.
+  void draft(const std::vector<RingRestore>& restore, const std::vector<DraftReq>& reqs, std::vector<int32_t>& tokens,
+             std::vector<float>& conf) override;
   size_t snapshot_bytes() const { return snap_bytes_; }
   void set_block_tables(const std::vector<int32_t>& tables) override;
   uint64_t submit(const StepInput& in) override;
@@ -80,7 +90,11 @@ class NemoChonkModel : public StepModel {
   void copy_state(int slot, int snap, bool to_snapshot);
   void forward(const StepInput& in);
   void gdp_mixer(const Block& b, int gi, int T, const kernels::NcBatch& batch);
-  void attn_mixer(const Block& b, int ai, int T, int max_pos);
+  void attn_mixer(const Block& b, const kernels::NcPaged& kv, const kernels::NcPaged& ix, bool bf16_kv, int T,
+                  int max_pos, const int32_t* rslot, const int32_t* rpos);
+  // The MTP layer over M rows (token ids, positions, slots on the device; h [M][dim] the hidden states it reads):
+  // writes its cache rows, leaves its final-normed output in mout_.
+  void mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot, const uint16_t* h);
   void moe(const Block& b, int T);
   void dense_mlp(const Block& b, int T);
 
@@ -91,6 +105,18 @@ class NemoChonkModel : public StepModel {
   size_t weight_bytes_ = 0;
 
   std::vector<Block> blocks_;
+  Block mtp_;  // the MTP layer: sparse MQA + latent MoE on a plain residual
+  rt::DeviceBuffer mtp_linear_, mtp_norm_, mtp_norm_e_, mtp_norm_h_;
+  rt::DeviceBuffer mtp_kv_, mtp_idx_;  // its caches (bf16 K / V rows, fp8 indexer keys)
+  std::vector<rt::DeviceBuffer> conv_bak_, gdp_bak_;  // verify chunks' per-row states, per GDP layer
+  rt::DeviceBuffer hall_;  // final-normed hidden states of the step's rows
+  rt::DeviceBuffer hbuf_;  // per slot: the last kHold rows' hidden states of its last chunk
+  static constexpr int kHold = 4;
+  std::vector<int> hbase_, hcnt_;  // per slot: position of hbuf_'s first row, rows held (0: none)
+  rt::DeviceBuffer mids_, mpos_, mslot_, mh_, mx_, mcat_, mout_, dlog_, dtok_, didx_;
+  rt::DeviceBuffer head_sl_, map_sl_;  // the drafts' head: the shortlist's rows of the LM head, their token ids
+  int n_sl_ = 0;                       // shortlist size (0: the full head)
+  std::vector<int32_t> vs0_, vn_;  // per slot: the last verify chunk's s0 and rows
   rt::DeviceBuffer embed_, out_w_, final_norm_;
   float readout_[3] = {};
   rt::DeviceBuffer resident_;  // uint8 [E], all 1

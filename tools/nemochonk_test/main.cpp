@@ -8,6 +8,10 @@
 // --slots N runs the sequence in slot N - 1 (its pages after the earlier slots'). --device: a HIP device id; default
 // the first gfx1151 (the Strix Halo's GPU). Run with HIP_VISIBLE_DEVICES limited to it when the cards are serving.
 //
+// --spec G: MTP drafting: the oracle's prompt, then G tokens of greedy decoding twice, one token per step and with
+// the 3 drafts verified in one chunk (the rejected ones rolled back); the two continuations should agree (up to
+// near-ties flipped by the different step shapes). Reports the accepted drafts per step and both speeds.
+//
 // --bench N: a timing run instead, as serving steps it: the first N of the oracle's ids file as prefill chunks of
 // --chunk tokens with logits for each chunk's last row only (prefill tok/s per chunk), then --decode greedy
 // one-token steps (ms per token). No comparison.
@@ -69,8 +73,9 @@ struct Row {  // log-softmax helpers over one row
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = "/scratch/models/nemochonk-nano-95b-a7b-preview", oracle, out_path;
-  int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0;
+  std::string model_dir = "/scratch/models/nemochonk-nano-95b-a7b-preview", oracle, out_path,
+              shortlist = "data/nemochonk_draft_shortlist.txt";
+  int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0, spec = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -85,6 +90,8 @@ int main(int argc, char** argv) {
     else if (a == "--device") device = std::stoi(next());
     else if (a == "--out") out_path = next();
     else if (a == "--bench") bench = std::stoi(next());
+    else if (a == "--spec") spec = std::stoi(next());
+    else if (a == "--shortlist") shortlist = next();  // "": the full head
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -110,10 +117,12 @@ int main(int argc, char** argv) {
     if (device < 0) device = find_apu();
     engine::NemoChonkGeometry geo;
     geo.max_tokens = chunk;
-    geo.max_logit_rows = bench > 0 ? 8 : chunk;
+    geo.max_logit_rows = bench > 0 || spec > 0 ? 8 : chunk;
+    geo.mtp_drafts = spec > 0 ? 3 : 0;
+    if (spec > 0) geo.draft_shortlist = shortlist;
     geo.max_slots = slots;
     geo.page_tokens = 64;
-    geo.max_seq = (S + (bench > 0 ? decode : 0) + 63) / 64 * 64;
+    geo.max_seq = (S + (bench > 0 ? decode : 0) + (spec > 0 ? spec + 8 : 0) + 63) / 64 * 64;
     const int pps = geo.max_seq / geo.page_tokens;
     geo.num_pages = pps * slots;
     const auto tl = std::chrono::steady_clock::now();
@@ -126,6 +135,75 @@ int main(int argc, char** argv) {
     m.set_block_tables(tables);
 
     const int V = c.vocab;
+    const auto argmax = [&](const float* l) { return int32_t(std::max_element(l, l + V) - l); };
+    if (spec > 0) {
+      std::vector<float> lg;
+      const auto prefill = [&]() {
+        for (int s0 = 0; s0 < S; s0 += chunk) {
+          const int n = std::min(chunk, S - s0);
+          engine::StepInput in;
+          in.chunks.push_back({slot, s0, n, 0});
+          for (int i = 0; i < n; ++i) in.ids.push_back(ids[size_t(s0 + i)]), in.pos.push_back(s0 + i);
+          in.logit_rows.push_back(n - 1);
+          m.step(in, lg);
+        }
+        return argmax(lg.data());
+      };
+      std::vector<int32_t> plain{prefill()};
+      auto ts = std::chrono::steady_clock::now();
+      while (int(plain.size()) < spec) {
+        engine::StepInput in;
+        const int p = S + int(plain.size()) - 1;
+        in.chunks.push_back({slot, p, 1, 0});
+        in.ids.push_back(plain.back());
+        in.pos.push_back(p);
+        in.logit_rows.push_back(0);
+        m.step(in, lg);
+        plain.push_back(argmax(lg.data()));
+      }
+      const double t_plain = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+      // drafted: the last token at position S + g - 1 (g generated so far), drafts after it, verified in one chunk
+      std::vector<int32_t> gen{prefill()};
+      std::vector<int> hist(4, 0);
+      std::vector<engine::RingRestore> restore;
+      std::vector<int32_t> dt;
+      std::vector<float> dc;
+      int steps = 0;
+      ts = std::chrono::steady_clock::now();
+      double t_draft = 0;
+      while (int(gen.size()) < spec) {
+        const int p = S + int(gen.size()) - 1;  // the last token's position
+        const auto td = std::chrono::steady_clock::now();
+        m.draft(restore, {engine::DraftReq{slot, p - 1, gen.back(), nullptr}}, dt, dc);
+        t_draft += std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
+        restore.clear();
+        engine::StepInput in;
+        const int n = 1 + int(dt.size());
+        in.chunks.push_back({slot, p, n, 0});
+        in.backup.push_back({slot, p, n});
+        in.ids.push_back(gen.back());
+        in.pos.push_back(p);
+        for (int i = 0; i < int(dt.size()); ++i) in.ids.push_back(dt[size_t(i)]), in.pos.push_back(p + 1 + i);
+        for (int i = 0; i < n; ++i) in.logit_rows.push_back(i);
+        m.step(in, lg);
+        int acc = 0;
+        while (acc < n - 1 && dt[size_t(acc)] == argmax(lg.data() + size_t(acc) * V)) ++acc;
+        for (int i = 0; i < acc; ++i) gen.push_back(dt[size_t(i)]);
+        gen.push_back(argmax(lg.data() + size_t(acc) * V));
+        if (acc < n - 1) restore.push_back({slot, p, p + 1 + acc, p + n});
+        ++hist[size_t(acc)];
+        ++steps;
+      }
+      const double t_spec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+      int same = 0;
+      while (same < spec && same < int(gen.size()) && plain[size_t(same)] == gen[size_t(same)]) ++same;
+      std::printf("plain: %d tokens in %.2f s (%.1f tok/s)\n", spec, t_plain, (spec - 1) / t_plain);
+      std::printf("drafted: %d steps, accepted drafts per step 0/1/2/3: %d/%d/%d/%d (%.2f tokens a step), "
+                  "%.2f s (%.1f tok/s; drafting %.2f s)\n", steps, hist[0], hist[1], hist[2], hist[3],
+                  double(gen.size() - 1) / steps, t_spec, double(gen.size() - 1) / t_spec, t_draft);
+      std::printf("the continuations agree on the first %d of %d tokens\n", same, spec);
+      return 0;
+    }
     if (bench > 0) {
       std::vector<float> lg;
       double total = 0;

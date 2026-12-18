@@ -184,7 +184,8 @@ __global__ __launch_bounds__(256) void layernorm_kernel(const bf16* x, int ldx, 
 
 // ---- GDP ----------------------------------------------------------------------------------------------------------
 
-__global__ void gdp_conv_kernel(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, NcBatch b, int C) {
+__global__ void gdp_conv_kernel(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, NcBatch b, int C,
+                                NcBackup bak) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   const NcChunk ch = b.c[blockIdx.y];
@@ -202,6 +203,9 @@ __global__ void gdp_conv_kernel(const bf16* x, int ldx, bf16* state, const bf16*
     h[0] = h[1];
     h[1] = h[2];
     h[2] = xt;
+    if (t < ch.save)
+      for (int i = 0; i < 3; ++i)
+        bak.conv[((size_t(ch.slot) * bak.rows + t) * 3 + i) * C + c] = f32_to_bf16(h[i]);
   }
   for (int i = 0; i < 3; ++i) sc[size_t(i) * C + c] = f32_to_bf16(h[i]);
 }
@@ -237,7 +241,7 @@ __global__ __launch_bounds__(128) void gdp_prep_kernel(const bf16* y, int C, con
 template <int N>
 __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, const float* kn, const float* eg,
                                                            const float* beta, const bf16* y, int C, int voff,
-                                                           float* state, bf16* o, NcBatch b, int H) {
+                                                           float* state, bf16* o, NcBatch b, int H, NcBackup bak) {
   constexpr int K = 128, V = 64, ROWS = 16, KQ = 32, TT = 8;
   constexpr int QF4 = TT * K / 4 / 64, KF4 = TT * N * K / 4 / 64;  // float4 loads per thread and tile
   constexpr int NV = (TT * N * ROWS + 63) / 64;                   // value elements per thread and tile
@@ -339,6 +343,11 @@ __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, cons
       out += xor_lane<1>(out);
       out += xor_lane<2>(out);
       if (q == 0) o[(t * H + h) * V + v] = f32_to_bf16(out);
+      if (t0 + i < ch.save) {  // a verify chunk's state after this row
+        float* bk = bak.rec + (((size_t(ch.slot) * bak.rows + t0 + i) * H + h) * V + v) * K + q * KQ;
+#pragma unroll
+        for (int d = 0; d < KQ; ++d) bk[d] = s[d];
+      }
     }
   }
 #pragma unroll
@@ -359,10 +368,16 @@ __global__ void gated_norm_kernel(const bf16* o, const bf16* gate, int ldg, cons
 
 // One block of 128 threads per row: wave w -> part w / 2 (K, V), group w % 2 (128 values), 4 values a lane.
 __global__ __launch_bounds__(128) void kv_write_kernel(const bf16* x, int ldx, int koff, int voff,
-                                                       const int32_t* row_slot, const int32_t* pos, NcPaged kv) {
+                                                       const int32_t* row_slot, const int32_t* pos, NcPaged kv,
+                                                       bool bf16_rows) {
   const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int part = w >> 1, group = w & 1;
   const bf16* src = x + size_t(t) * ldx + (part ? voff : koff) + group * 128 + lane * 4;
+  if (bf16_rows) {  // [K bf16 256][V bf16 256], as computed
+    bf16* dst = reinterpret_cast<bf16*>(paged_row(kv, row_slot[t], pos[t])) + part * 256 + group * 128 + lane * 4;
+    for (int i = 0; i < 4; ++i) dst[i] = src[i];
+    return;
+  }
   float v[4], amax = 0.0f;
   for (int i = 0; i < 4; ++i) {
     v[i] = bf16_to_f32(src[i]);
@@ -413,7 +428,7 @@ __global__ __launch_bounds__(256) void idx_scores_kernel(const float* qf, const 
   const int t = blockIdx.x, p = pos[t];
   if (p < topk) return;
   for (int i = threadIdx.x; i < H * 128; i += blockDim.x) sq[i / 128][i % 128] = qf[size_t(t) * H * 128 + i];
-  if (threadIdx.x < H) sw[threadIdx.x] = wf[size_t(t) * H + threadIdx.x];
+  if (int(threadIdx.x) < H) sw[threadIdx.x] = wf[size_t(t) * H + threadIdx.x];
   __syncthreads();
   const int j = blockIdx.y * blockDim.x + threadIdx.x;
   if (j >= cols) return;
@@ -502,7 +517,7 @@ __global__ __launch_bounds__(256) void topk_kernel(const float* scores, int ld, 
 // softmax state (max, sum, unnormalized output) to part; sparse_attn_combine_kernel merges the slices.
 __global__ __launch_bounds__(256) void sparse_attn_kernel(const bf16* q, int ldq, const int32_t* row_slot,
                                                           const int32_t* pos, NcPaged kv, const int32_t* idx, int k,
-                                                          bf16* out, float* part) {
+                                                          bf16* out, float* part, bool bf16_rows) {
   __shared__ float sq[16][256];
   __shared__ float sp[16][16];
   __shared__ const uint8_t* rows[16];
@@ -522,7 +537,15 @@ __global__ __launch_bounds__(256) void sparse_attn_kernel(const bf16* q, int ldq
     }
     __syncthreads();
     float s = -INFINITY;
-    if (rows[l]) {
+    if (rows[l] && bf16_rows) {
+      const bf16* r = reinterpret_cast<const bf16*>(rows[l]);
+      float a0 = 0.0f, a1 = 0.0f;
+      for (int d = 0; d < 256; d += 2) {
+        a0 = fmaf(sq[h][d], bf16_to_f32(r[d]), a0);
+        a1 = fmaf(sq[h][d + 1], bf16_to_f32(r[d + 1]), a1);
+      }
+      s = (a0 + a1) * 0.0625f;
+    } else if (rows[l]) {
       const uint8_t* r = rows[l];
       const float* sc = reinterpret_cast<const float*>(r + 512);
       float a0 = 0.0f, a1 = 0.0f;
@@ -548,6 +571,11 @@ __global__ __launch_bounds__(256) void sparse_attn_kernel(const bf16* q, int ldq
       const uint8_t* r = rows[kk];
       if (!r) break;
       const float pk = sp[h][kk];
+      if (bf16_rows) {
+        const bf16* vr = reinterpret_cast<const bf16*>(r) + 256 + l * 16;
+        for (int i = 0; i < 16; ++i) acc[i] = fmaf(pk, bf16_to_f32(vr[i]), acc[i]);
+        continue;
+      }
       const float vs = reinterpret_cast<const float*>(r + 512)[2 + (l >= 8 ? 1 : 0)];
       for (int i = 0; i < 16; i += 4) {
         float v4[4];
@@ -723,6 +751,11 @@ __global__ void bf16_to_f32_kernel(const bf16* x, float* y, int n) {
   if (i < n) y[i] = bf16_to_f32(x[i]);
 }
 
+__global__ void map_ids_kernel(const int32_t* idx, const int32_t* map, int32_t* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = map[idx[i]];
+}
+
 __global__ void gather_rows_kernel(const bf16* x, int ld, const int32_t* sel, bf16* rows, int dim) {
   const int i = blockIdx.x;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) rows[size_t(i) * dim + d] = x[size_t(sel[i]) * ld + d];
@@ -774,9 +807,10 @@ void nc_layernorm(const bf16* x, int ldx, const bf16* w, const bf16* b, float ep
   UH_CHECK_LAUNCH();
 }
 
-void nc_gdp_conv(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, const NcBatch& b, int C, hipStream_t st) {
+void nc_gdp_conv(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, const NcBatch& b, int C, hipStream_t st,
+                 const NcBackup& bak) {
   if (b.n <= 0) return;
-  gdp_conv_kernel<<<dim3(cdiv(size_t(C), 256), b.n), 256, 0, st>>>(x, ldx, state, w, y, b, C);
+  gdp_conv_kernel<<<dim3(cdiv(size_t(C), 256), b.n), 256, 0, st>>>(x, ldx, state, w, y, b, C, bak);
   UH_CHECK_LAUNCH();
 }
 
@@ -789,15 +823,16 @@ void nc_gdp_prep(const bf16* y, int C, const bf16* db, const float* a_log, const
 }
 
 void nc_gdp_recurrent(const float* qn, const float* kn, const float* eg, const float* beta, const bf16* y, int C,
-                      int voff, float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st) {
+                      int voff, float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st,
+                      const NcBackup& bak) {
   if (N > 4) throw std::runtime_error("nc_gdp_recurrent: N <= 4");
   if (b.n <= 0) return;
   const dim3 grid(H * 4, b.n);
   switch (N) {
-    case 1: gdp_recurrent_kernel<1><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H); break;
-    case 2: gdp_recurrent_kernel<2><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H); break;
-    case 3: gdp_recurrent_kernel<3><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H); break;
-    default: gdp_recurrent_kernel<4><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H); break;
+    case 1: gdp_recurrent_kernel<1><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
+    case 2: gdp_recurrent_kernel<2><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
+    case 3: gdp_recurrent_kernel<3><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
+    default: gdp_recurrent_kernel<4><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
   }
   UH_CHECK_LAUNCH();
 }
@@ -811,9 +846,9 @@ void nc_gated_norm(const bf16* o, const bf16* gate, int ldg, const bf16* w, floa
 }
 
 void nc_kv_write(const bf16* x, int ldx, int koff, int voff, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                 int T, hipStream_t st) {
+                 int T, hipStream_t st, bool bf16_rows) {
   if (T <= 0) return;
-  kv_write_kernel<<<T, 128, 0, st>>>(x, ldx, koff, voff, row_slot, pos, kv);
+  kv_write_kernel<<<T, 128, 0, st>>>(x, ldx, koff, voff, row_slot, pos, kv, bf16_rows);
   UH_CHECK_LAUNCH();
 }
 
@@ -847,10 +882,10 @@ void nc_topk(const float* scores, int ld, const int32_t* pos, int T, int k, int3
 }
 
 void nc_sparse_attn(const bf16* q, int ldq, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st, float* part) {
+                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st, float* part, bool bf16_rows) {
   if (T <= 0) return;
   const int S = part && T <= kNcAttnSplitRows ? kNcAttnSplits : 1;
-  sparse_attn_kernel<<<dim3(T, S), 256, 0, st>>>(q, ldq, row_slot, pos, kv, idx, k, out, part);
+  sparse_attn_kernel<<<dim3(T, S), 256, 0, st>>>(q, ldq, row_slot, pos, kv, idx, k, out, part, bf16_rows);
   UH_CHECK_LAUNCH();
   if (S > 1) {
     sparse_attn_combine_kernel<<<T * 16, 256, 0, st>>>(part, S, out);
@@ -894,6 +929,12 @@ void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ld
 void nc_bf16_to_f32(const bf16* x, float* y, int n, hipStream_t st) {
   if (n <= 0) return;
   bf16_to_f32_kernel<<<cdiv(size_t(n), 256), 256, 0, st>>>(x, y, n);
+  UH_CHECK_LAUNCH();
+}
+
+void nc_map_ids(const int32_t* idx, const int32_t* map, int32_t* out, int n, hipStream_t st) {
+  if (n <= 0) return;
+  map_ids_kernel<<<cdiv(size_t(n), 256), 256, 0, st>>>(idx, map, out, n);
   UH_CHECK_LAUNCH();
 }
 

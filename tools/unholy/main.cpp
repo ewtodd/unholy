@@ -477,10 +477,10 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   const auto c = model::NemoChonkConfig::from_params(ck->config());
   if (!o.model_name_set) o.scfg.model_name = "nemochonk-nano";
   if (o.prefix_snapshots < 0) o.prefix_snapshots = 32;
-  if (o.spec_drafts > 0) {
-    std::printf("NemoChonk: speculative decoding is not wired up yet; --spec-drafts ignored\n");
-    o.spec_drafts = 0;
-  }
+  // MTP drafts: the checkpoint's one layer applied up to 3 deep (--spec-drafts N verifies up to N of them).
+  const bool mtp = o.spec_drafts > 0 && ck->find("mtp_linear.weight") != nullptr;
+  o.spec_drafts = mtp ? std::min(o.spec_drafts, 3) : 0;
+  if (!o.spec_min_conf_set) o.spec_min_conf = 0.3f;
   if (o.disk_snapshots > 0) {
     std::printf("NemoChonk: no disk tier for its snapshots yet; --disk-snapshots ignored\n");
     o.disk_snapshots = 0;
@@ -490,8 +490,11 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   geo.max_seq = (o.max_seq + geo.page_tokens - 1) / geo.page_tokens * geo.page_tokens;
   geo.max_slots = o.max_slots;
   geo.max_tokens = o.max_batch;
-  geo.max_logit_rows = std::max(o.max_slots, 8);
+  geo.max_logit_rows = std::max(o.max_slots * (mtp ? 4 : 1), 8);
   geo.snapshots = o.prefix_snapshots;
+  geo.mtp_drafts = mtp ? 3 : 0;
+  if (mtp) geo.draft_shortlist = std::string(UNHOLY_DATA_DIR) + "/nemochonk_draft_shortlist.txt";
+  if (const char* e = std::getenv("UNHOLY_NEMOCHONK_SHORTLIST")) geo.draft_shortlist = e;  // "": the full head
   long long kv_tokens = o.kv_tokens;
   if (kv_tokens <= 0) kv_tokens = o.num_pages > 0 ? (long long)(o.num_pages) * geo.page_tokens : 2LL * geo.max_seq;
   geo.num_pages = int((kv_tokens + geo.page_tokens - 1) / geo.page_tokens);
@@ -506,6 +509,8 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   engine::NemoChonkModel model(c, *ck, geo, engine::nemochonk_find_apu());
   std::printf("loaded %.1f GB of weights in %.1f s\n", double(model.weight_bytes()) / 1e9,
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  if (mtp) std::printf("MTP drafts: up to %d per step verified (cumulative confidence >= %.2f)\n", o.spec_drafts,
+                       o.spec_min_conf);
   std::fflush(stdout);
   return run_server(model, tok, text::nemochonk_chat_format(), o, geo.max_seq, sigs, [](server::ServerConfig&) {},
                     {c.eos});
