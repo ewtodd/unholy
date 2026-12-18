@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -745,11 +746,17 @@ void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcB
     bak = k::NcBackup{ptr<bf16>(conv_bak_[size_t(gi)]), ptr<float>(gdp_bak_[size_t(gi)]), g_.mtp_drafts};
   k::nc_gdp_conv(ptr<bf16>(qkvg_), QG, ptr<bf16>(conv_state_[size_t(gi)]), ptr<bf16>(b.conv_w), ptr<bf16>(ycv_), batch,
                  C, st_, bak);
-  k::nc_gdp_prep(ptr<bf16>(ycv_), C, ptr<bf16>(dbo_), ptr<float>(b.a_log), ptr<float>(b.dt_bias), ptr<float>(qn_),
-                 ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), T, H, N, c_.gdp_k, st_);
-  k::nc_gdp_recurrent(ptr<float>(qn_), ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), ptr<bf16>(ycv_), C,
-                      c_.gdp_qd() + c_.gdp_kd(), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N, st_,
-                      bak);
+  static const bool unfused = std::getenv("UNHOLY_NC_GDP_UNFUSED") != nullptr;
+  if (unfused) {
+    k::nc_gdp_prep(ptr<bf16>(ycv_), C, ptr<bf16>(dbo_), ptr<float>(b.a_log), ptr<float>(b.dt_bias), ptr<float>(qn_),
+                   ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), T, H, N, c_.gdp_k, st_);
+    k::nc_gdp_recurrent(ptr<float>(qn_), ptr<float>(kn_), ptr<float>(eg_), ptr<float>(beta_), ptr<bf16>(ycv_), C,
+                        c_.gdp_qd() + c_.gdp_kd(), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N,
+                        st_, bak);
+  } else {
+    k::nc_gdp_fused(ptr<bf16>(ycv_), C, c_.gdp_qd() + c_.gdp_kd(), ptr<bf16>(dbo_), ptr<float>(b.a_log),
+                    ptr<float>(b.dt_bias), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N, st_, bak);
+  }
   k::nc_gated_norm(ptr<bf16>(go_), ptr<bf16>(qkvg_) + C, QG, ptr<bf16>(b.o_norm), c_.eps, ptr<bf16>(gn_), T, H,
                    c_.gdp_v, st_);
   lin(ptr<bf16>(gn_), c_.gdp_od(), ptr<bf16>(b.wo), ptr<bf16>(y_), D, T, D, c_.gdp_od(), st_);

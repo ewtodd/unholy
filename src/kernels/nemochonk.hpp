@@ -75,6 +75,10 @@ void nc_gdp_prep(const bf16* y, int C, const bf16* db, const float* a_log, const
 void nc_gdp_recurrent(const float* qn, const float* kn, const float* eg, const float* beta, const bf16* y, int C,
                       int voff, float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st,
                       const NcBackup& bak = {});
+// nc_gdp_prep + nc_gdp_recurrent in one kernel (the norms and gates taken per tile from y and db; no fp32 q / k
+// arrays): one block per (head, 32 value rows). The same arithmetic per token; K = 128, V = 64.
+void nc_gdp_fused(const bf16* y, int C, int voff, const bf16* db, const float* a_log, const float* dt_bias,
+                  float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st, const NcBackup& bak = {});
 // Gated RMSNorm per head of V values: out[t][h] = bf16(rms(o * silu(gate)) * w) (eps), gate [T][H V] at stride ldg.
 void nc_gated_norm(const bf16* o, const bf16* gate, int ldg, const bf16* w, float eps, bf16* out, int T, int H,
                    int V, hipStream_t st);

@@ -344,16 +344,18 @@ __global__ __launch_bounds__(128) void gdp_prep_kernel(const bf16* y, int C, con
 // of the row in registers (the delta rule updates each value row on its own); dot products are the 4 lanes'
 // partial sums added over the quad. Tokens TT at a time through LDS, the next tile's q / k / v / gates loaded into
 // registers while the current one is computed (the load latency would otherwise sit in every tile).
-template <int N>
+// LPR lanes per value row (4 or 8), each holding K / LPR of the row's state entries; a 64-thread block takes
+// 64 / LPR value rows of one head.
+template <int N, int LPR>
 __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, const float* kn, const float* eg,
                                                            const float* beta, const bf16* y, int C, int voff,
                                                            float* state, bf16* o, NcBatch b, int H, NcBackup bak) {
-  constexpr int K = 128, V = 64, ROWS = 16, KQ = 32, TT = 8;
+  constexpr int K = 128, V = 64, ROWS = 64 / LPR, KQ = K / LPR, TT = 8;
   constexpr int QF4 = TT * K / 4 / 64, KF4 = TT * N * K / 4 / 64;  // float4 loads per thread and tile
   constexpr int NV = (TT * N * ROWS + 63) / 64;                   // value elements per thread and tile
   __shared__ float sq[TT][K], sk[TT][N][K], sb[TT][N], se[TT], sv[TT][N][ROWS];
   const int h = blockIdx.x / (V / ROWS), vg = blockIdx.x % (V / ROWS), tid = threadIdx.x;
-  const int v = vg * ROWS + (tid >> 2), q = tid & 3;
+  const int v = vg * ROWS + tid / LPR, q = tid % LPR;
   const NcChunk ch = b.c[blockIdx.y];
   float* sh = state + ((size_t(ch.slot) * H + h) * V + v) * K + q * KQ;
   float s[KQ];
@@ -434,7 +436,8 @@ __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, cons
         float mem = a0 + a1;
         mem += xor_lane<1>(mem);
         mem += xor_lane<2>(mem);
-        const float delta = (sv[i][n][tid >> 2] - mem) * sb[i][n];
+        if constexpr (LPR == 8) mem += xor_lane<4>(mem);
+        const float delta = (sv[i][n][tid / LPR] - mem) * sb[i][n];
 #pragma unroll
         for (int d = 0; d < KQ; ++d) s[d] = fmaf(kk[d], delta, s[d]);
       }
@@ -448,8 +451,144 @@ __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, cons
       float out = a0 + a1;
       out += xor_lane<1>(out);
       out += xor_lane<2>(out);
+      if constexpr (LPR == 8) out += xor_lane<4>(out);
       if (q == 0) o[(t * H + h) * V + v] = f32_to_bf16(out);
       if (t0 + i < ch.save) {  // a verify chunk's state after this row
+        float* bk = bak.rec + (((size_t(ch.slot) * bak.rows + t0 + i) * H + h) * V + v) * K + q * KQ;
+#pragma unroll
+        for (int d = 0; d < KQ; ++d) bk[d] = s[d];
+      }
+    }
+  }
+#pragma unroll
+  for (int d = 0; d < KQ; ++d) sh[d] = s[d];
+}
+
+// The recurrence straight from the conv output and the decay / beta projection (no prep pass): one block of 128
+// threads per (head, half of the 64 value rows), 4 lanes a row. Per tile of TT tokens the block loads the head's q and
+// N keys (bf16), its rows' values and the gate logits, L2-normalizes q (times K^-0.5) and the keys in LDS (fp32, eps
+// 1e-6 inside the root, as nc_gdp_prep) and takes the gates (exp(-exp(A_log) softplus(d + dt_bias)), sigmoid(b));
+// the next tile loads into registers meanwhile. The per-token arithmetic is gdp_recurrent_kernel's.
+template <int N>
+__global__ __launch_bounds__(128) void gdp_fused_kernel(const bf16* __restrict__ y, int C, int voff,
+                                                        const bf16* __restrict__ db, const float* __restrict__ a_log,
+                                                        const float* __restrict__ dt_bias, float* state, bf16* o,
+                                                        NcBatch b, int H, NcBackup bak) {
+  constexpr int K = 128, V = 64, ROWS = 32, KQ = 32, TT = 8, NVEC = 1 + N;
+  constexpr int QK8 = TT * NVEC * K / 8 / 128;  // uint4 (8 bf16) loads of q / keys per thread and tile
+  constexpr int NVL = (TT * N * ROWS + 127) / 128;
+  // [token][q, k_0 .. k_N-1][dim], normalized; dim e at (e % 32) * 4 + e / 32, so the 4 lanes of a row (each
+  // reading its own 32 dims) hit 4 different banks.
+  __shared__ float sv4[TT][NVEC][K];
+  __shared__ float sb[TT][N], se[TT], sv[TT][N][ROWS];
+  const int h = blockIdx.x >> 1, vg = blockIdx.x & 1, tid = threadIdx.x;
+  const int v = vg * ROWS + (tid >> 2), q = tid & 3;
+  const NcChunk ch = b.c[blockIdx.y];
+  float* sh = state + ((size_t(ch.slot) * H + h) * V + v) * K + q * KQ;
+  float s[KQ];
+#pragma unroll
+  for (int d = 0; d < KQ; ++d) s[d] = ch.fresh ? 0.0f : sh[d];
+  const float al = -expf(a_log[h]), dtb = dt_bias[h];
+  const int ldb = H + H * N;
+  uint4 rq[QK8];
+  float rv[NVL], rd = 0.0f, rb[N];
+  const auto load = [&](int t0) {
+    const int m = min(TT, ch.n - t0);
+#pragma unroll
+    for (int j = 0; j < QK8; ++j) {  // chunk f: token f / (NVEC K / 8), vector, 8 dims
+      const int f = tid + 128 * j, i = f / (NVEC * K / 8), r = f % (NVEC * K / 8), vec = r / (K / 8), d8 = r % (K / 8);
+      const size_t row = size_t(ch.t0 + t0 + i) * C;
+      const size_t col = vec == 0 ? size_t(h) * K : size_t(H) * K + (size_t(h) * N + vec - 1) * K;
+      rq[j] = i < m ? *reinterpret_cast<const uint4*>(y + row + col + d8 * 8) : uint4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int j = 0; j < NVL; ++j) {
+      const int f = tid + 128 * j, i = f / (N * ROWS), n = (f / ROWS) % N, r = f % ROWS;
+      rv[j] = f < TT * N * ROWS && i < m
+                  ? bf16_to_f32(y[size_t(ch.t0 + t0 + i) * C + voff + size_t(h * N + n) * V + vg * ROWS + r])
+                  : 0.0f;
+    }
+    if (tid < m) {
+      const size_t t = size_t(ch.t0 + t0 + tid);
+      rd = bf16_to_f32(db[t * ldb + h]);
+#pragma unroll
+      for (int n = 0; n < N; ++n) rb[n] = bf16_to_f32(db[t * ldb + H + h * N + n]);
+    }
+  };
+  if (ch.n > 0) load(0);
+  for (int t0 = 0; t0 < ch.n; t0 += TT) {
+    const int m = min(TT, ch.n - t0);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < QK8; ++j) {
+      const int f = tid + 128 * j;
+      float* dst = &sv4[0][0][0] + (f * 8 / K) * K;
+      const int e0 = f * 8 % K;
+      const uint32_t w[4] = {rq[j].x, rq[j].y, rq[j].z, rq[j].w};
+#pragma unroll
+      for (int x = 0; x < 8; ++x) {
+        const int e = e0 + x;
+        dst[(e % 32) * 4 + e / 32] = bf16_to_f32(uint16_t(w[x >> 1] >> ((x & 1) * 16)));
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < NVL; ++j) {
+      const int f = tid + 128 * j;
+      if (f < TT * N * ROWS) (&sv[0][0][0])[f] = rv[j];
+    }
+    if (tid < TT) {
+      se[tid] = expf(al * softplus(rd + dtb));
+#pragma unroll
+      for (int n = 0; n < N; ++n) sb[tid][n] = sigm(rb[n]);
+    }
+    __syncthreads();
+    if (t0 + TT < ch.n) load(t0 + TT);
+    // L2 norms: vector (token, which) of TT x NVEC; 4 lanes a vector, 32 dims each
+    for (int vec = tid >> 2; vec < TT * NVEC; vec += 32) {
+      float* x = &sv4[0][0][0] + size_t(vec) * K + q;
+      float ss = 0.0f;
+#pragma unroll
+      for (int d = 0; d < KQ; ++d) ss = fmaf(x[4 * d], x[4 * d], ss);
+      ss += xor_lane<1>(ss);
+      ss += xor_lane<2>(ss);
+      const float r = rsqrtf(ss + 1e-6f) * (vec % NVEC == 0 ? 0.08838834764831845f : 1.0f);
+#pragma unroll
+      for (int d = 0; d < KQ; ++d) x[4 * d] *= r;
+    }
+    __syncthreads();
+    for (int i = 0; i < m; ++i) {
+      const size_t t = size_t(ch.t0 + t0 + i);
+      const float e = se[i];
+#pragma unroll
+      for (int d = 0; d < KQ; ++d) s[d] *= e;
+#pragma unroll
+      for (int n = 0; n < N; ++n) {
+        const float* kk = &sv4[i][1 + n][q];
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int d = 0; d < KQ; d += 2) {
+          a0 = fmaf(s[d], kk[4 * d], a0);
+          a1 = fmaf(s[d + 1], kk[4 * d + 4], a1);
+        }
+        float mem = a0 + a1;
+        mem += xor_lane<1>(mem);
+        mem += xor_lane<2>(mem);
+        const float delta = (sv[i][n][tid >> 2] - mem) * sb[i][n];
+#pragma unroll
+        for (int d = 0; d < KQ; ++d) s[d] = fmaf(kk[4 * d], delta, s[d]);
+      }
+      const float* qq = &sv4[i][0][q];
+      float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+      for (int d = 0; d < KQ; d += 2) {
+        a0 = fmaf(s[d], qq[4 * d], a0);
+        a1 = fmaf(s[d + 1], qq[4 * d + 4], a1);
+      }
+      float out = a0 + a1;
+      out += xor_lane<1>(out);
+      out += xor_lane<2>(out);
+      if (q == 0) o[(t * H + h) * V + v] = f32_to_bf16(out);
+      if (t0 + i < ch.save) {
         float* bk = bak.rec + (((size_t(ch.slot) * bak.rows + t0 + i) * H + h) * V + v) * K + q * KQ;
 #pragma unroll
         for (int d = 0; d < KQ; ++d) bk[d] = s[d];
@@ -892,21 +1031,29 @@ int gemm_tm(int cfg) { return cfg == 3 || cfg == 7 ? 256 : cfg == 6 ? 64 : 128; 
 // softmax per head (every wave the same); O += P V for its dims with P split into bf16 hi + lo (two WMMAs: P to ~2^-16)
 // and its V slice staged transposed in LDS. The next tile's row pointers and K / V slices load while the current one
 // computes. Rows' keys as nc_sparse_attn (all j <= pos below k, else idx[t]).
+// P V with P split into bf16 hi + lo (two WMMAs) or P in bf16 alone (UNHOLY_NC_ATTN_PBF16 at build: one).
+#ifndef UNHOLY_NC_ATTN_PBF16
+constexpr bool kPSplit = true;
+#else
+constexpr bool kPSplit = false;
+#endif
 __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __restrict__ q, int ldq,
                                                                const int32_t* __restrict__ row_slot,
                                                                const int32_t* __restrict__ pos, NcPaged kv,
                                                                const int32_t* __restrict__ idx, int k, bf16* out,
                                                                bool bf16_rows) {
 #if defined(UH_GFX11)
-  constexpr int VS = 16 + 8;  // vt row stride (halves)
-  __shared__ alignas(16) uint16_t sq[16 * 256];
-  __shared__ float ss[4][8][32];                  // per wave: its partial S in C layout
+  constexpr int VS = 16 + 8;     // vt row stride (halves)
+  constexpr int QS = 256 + 8;    // sq row stride: the 16 lanes' rows in different banks
+  constexpr int PS = 16 + 8;     // P row stride
+  __shared__ alignas(16) uint16_t sq[16 * QS];
+  __shared__ float ss[2][4][8][32];               // per wave: its partial S in C layout (double-buffered)
   __shared__ alignas(16) uint16_t vt[4][64 * VS];  // per wave: V^T of its 64 dims
-  __shared__ alignas(16) uint16_t ph[4][16 * 16], pl[4][16 * 16];
+  __shared__ alignas(16) uint16_t ph[4][16 * PS], pl[4][16 * PS];
   const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, c = lane & 15, half = lane >> 4;
   const int p = pos[t], slot = row_slot[t];
   for (int i = tid; i < 16 * 256 / 8; i += 128)
-    reinterpret_cast<uint4*>(sq)[i] = reinterpret_cast<const uint4*>(q + size_t(t) * ldq)[i];
+    *reinterpret_cast<uint4*>(&sq[(i / 32) * QS + (i % 32) * 8]) = reinterpret_cast<const uint4*>(q + size_t(t) * ldq)[i];
   const int nkeys = p < k ? p + 1 : k;
   const int32_t* kidx = idx + size_t(t) * k;
   const int dk = 64 * w;  // this wave's dims
@@ -949,7 +1096,8 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
   const uint8_t* cur = row_of(0);
   load(cur);
   __syncthreads();  // sq
-  for (int k0 = 0; k0 < nkeys; k0 += 16) {
+  int sb = 0;  // the ss buffer of this tile
+  for (int k0 = 0; k0 < nkeys; k0 += 16, sb ^= 1) {
     // the current tile's slices, as bf16
     bf16x16_t bk[4];
     uint16_t vh[32];
@@ -1005,20 +1153,22 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
     for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-      const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(&sq[c * 256 + dk + 16 * s]);
-      const bf16x8_t a1 = *reinterpret_cast<const bf16x8_t*>(&sq[c * 256 + dk + 16 * s + 8]);
+      const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(&sq[c * QS + dk + 16 * s]);
+      const bf16x8_t a1 = *reinterpret_cast<const bf16x8_t*>(&sq[c * QS + dk + 16 * s + 8]);
       const bf16x16_t aq = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
       sacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aq, bk[s], sacc);
     }
 #pragma unroll
-    for (int e = 0; e < 8; ++e) ss[w][e][lane] = sacc[e];
+    for (int e = 0; e < 8; ++e) ss[sb][w][e][lane] = sacc[e];
 #pragma unroll
     for (int i = 0; i < 32; ++i) vt[w][(32 * half + i) * VS + c] = vh[i];
+    // The only block barrier of the tile: the waves' partial S. A wave writes the other buffer next tile, and this
+    // one again only after every wave has passed the next barrier, i.e. finished reading this one.
     __syncthreads();
     float corr[8];
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const float sum = (ss[0][e][lane] + ss[1][e][lane]) + (ss[2][e][lane] + ss[3][e][lane]);
+      const float sum = (ss[sb][0][e][lane] + ss[sb][1][e][lane]) + (ss[sb][2][e][lane] + ss[sb][3][e][lane]);
       const float sv = cur ? sum * 0.0625f : -INFINITY;
       const float mn = fmaxf(m[e], half_max(sv));
       corr[e] = m[e] == -INFINITY ? 0.0f : expf(m[e] - mn);
@@ -1026,18 +1176,21 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
       l[e] = l[e] * corr[e] + half_sum(pv);
       m[e] = mn;
       const uint16_t hi = f32_to_bf16(pv);
-      ph[w][(2 * e + half) * 16 + c] = hi;
-      pl[w][(2 * e + half) * 16 + c] = f32_to_bf16(pv - bf16_to_f32(hi));
+      ph[w][(2 * e + half) * PS + c] = hi;
+      pl[w][(2 * e + half) * PS + c] = f32_to_bf16(pv - bf16_to_f32(hi));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
       for (int e = 0; e < 8; ++e) o[j][e] *= corr[e];
-    __syncthreads();
-    const bf16x8_t h0 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * 16]);
-    const bf16x8_t h1 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * 16 + 8]);
-    const bf16x8_t l0 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * 16]);
-    const bf16x8_t l1 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * 16 + 8]);
+    // P and V^T are this wave's own: its LDS writes are in order before its reads
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    const bf16x8_t h0 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * PS]);
+    const bf16x8_t h1 = *reinterpret_cast<const bf16x8_t*>(&ph[w][c * PS + 8]);
+    const bf16x8_t l0 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS]);
+    const bf16x8_t l1 = *reinterpret_cast<const bf16x8_t*>(&pl[w][c * PS + 8]);
     const bf16x16_t aph = __builtin_shufflevector(h0, h1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     const bf16x16_t apl = __builtin_shufflevector(l0, l1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 #pragma unroll
@@ -1046,9 +1199,12 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
       const bf16x8_t v0 = *reinterpret_cast<const bf16x8_t*>(pv), v1 = *reinterpret_cast<const bf16x8_t*>(pv + 8);
       const bf16x16_t bv = __builtin_shufflevector(v0, v1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
       o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aph, bv, o[j]);
-      o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bv, o[j]);
+      if (kPSplit) o[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bv, o[j]);
     }
-    __syncthreads();  // ss / vt / P of this tile read before the next one writes them
+    // vt / P are rewritten next tile by this wave only, after its reads above
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
     cur = nxt;
   }
 #pragma unroll
@@ -1172,12 +1328,42 @@ void nc_gdp_recurrent(const float* qn, const float* kn, const float* eg, const f
                       const NcBackup& bak) {
   if (N > 4) throw std::runtime_error("nc_gdp_recurrent: N <= 4");
   if (b.n <= 0) return;
-  const dim3 grid(H * 4, b.n);
+  // 8 lanes a value row (UNHOLY_NC_GDP_LPR=4: 4): 192 blocks per chunk, half the per-token chain.
+  static const int lpr = [] {
+    const char* e = std::getenv("UNHOLY_NC_GDP_LPR");
+    return e && std::atoi(e) == 4 ? 4 : 8;
+  }();
+  const dim3 grid(H * (lpr == 8 ? 8 : 4), b.n);
+  const auto go = [&](auto kern) { kern<<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); };
+  if (lpr == 8) {
+    switch (N) {
+      case 1: go(gdp_recurrent_kernel<1, 8>); break;
+      case 2: go(gdp_recurrent_kernel<2, 8>); break;
+      case 3: go(gdp_recurrent_kernel<3, 8>); break;
+      default: go(gdp_recurrent_kernel<4, 8>); break;
+    }
+  } else {
+    switch (N) {
+      case 1: go(gdp_recurrent_kernel<1, 4>); break;
+      case 2: go(gdp_recurrent_kernel<2, 4>); break;
+      case 3: go(gdp_recurrent_kernel<3, 4>); break;
+      default: go(gdp_recurrent_kernel<4, 4>); break;
+    }
+  }
+  UH_CHECK_LAUNCH();
+}
+
+void nc_gdp_fused(const bf16* y, int C, int voff, const bf16* db, const float* a_log, const float* dt_bias,
+                  float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st, const NcBackup& bak) {
+  if (N < 1 || N > 4) throw std::runtime_error("nc_gdp_fused: N 1..4");
+  if (b.n <= 0) return;
+  const dim3 grid(H * 2, b.n);
+  const auto go = [&](auto kern) { kern<<<grid, 128, 0, st>>>(y, C, voff, db, a_log, dt_bias, state, o, b, H, bak); };
   switch (N) {
-    case 1: gdp_recurrent_kernel<1><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
-    case 2: gdp_recurrent_kernel<2><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
-    case 3: gdp_recurrent_kernel<3><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
-    default: gdp_recurrent_kernel<4><<<grid, 64, 0, st>>>(qn, kn, eg, beta, y, C, voff, state, o, b, H, bak); break;
+    case 1: go(gdp_fused_kernel<1>); break;
+    case 2: go(gdp_fused_kernel<2>); break;
+    case 3: go(gdp_fused_kernel<3>); break;
+    default: go(gdp_fused_kernel<4>); break;
   }
   UH_CHECK_LAUNCH();
 }
