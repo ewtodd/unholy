@@ -17,12 +17,13 @@
 // does, and decoding saves at every page it completes (each superseding the last). A new request takes the deepest
 // boundary its tokens match, restores the snapshot into its slot and computes the rest.
 //
-// Snapshots can spill to disk (cfg.snapshot_dir, disk_snapshots): when fewer than a couple are free in
-// RAM, the least recently used cached one is written to a slot of a preallocated file and its RAM slot
-// freed (rolling decode snapshots that a later one superseded are dropped instead). A request whose
-// deepest match is on disk reads it back into a free RAM slot and waits (loading) until that completes;
-// one I/O thread does the reads and writes, the engine loop only polls for completions. Disk entries do
-// not outlive the engine (their pages live in VRAM).
+// The persistent prefix store (cfg.snapshot_dir; engine/prefix_store.hpp) keeps prefixes beyond the pool and the RAM
+// snapshots, and beyond the engine: as a request finishes, its pages up to its deepest saved boundary and that snapshot
+// are written there (pages the store has are only touched), and at shutdown whatever is still queued is written. A
+// request whose deepest match needs pages or a snapshot only the store has gets pool pages and a RAM slot for them and
+// waits (loading) until they are read back and copied in; then they are cached like any other. One I/O thread does the
+// copies, reads, writes and sweeps; the engine loop only polls for completions. A cached RAM snapshot the store has is
+// dropped first when a RAM slot is needed.
 //
 // Token-level stops (EOS, stop token ids, max_tokens, the context limit) are decided here; text-level
 // stop strings belong to the frontend, which aborts the request when it sees one.
@@ -43,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/prefix_store.hpp"
 #include "engine/sampler.hpp"
 #include "engine/step.hpp"
 
@@ -124,12 +126,18 @@ struct EngineConfig {
   // changes which rows share a step, and a row's values depend on its step's size (GEMVs up to 8 rows, WMMA
   // GEMMs above), so the tokens differ from the original engine's for the same requests.
   bool decode_split = false;
-  // Prefix snapshots on disk: a file of disk_snapshots slots in snapshot_dir (a filesystem where O_DIRECT
-  // works, not the NVMe); off when either is unset. Any I/O error logs once and turns the tier off.
+  // The persistent prefix store in snapshot_dir, its entries under store_key (what computed them: another key is
+  // another store). Off when snapshot_dir is empty, or the model cannot copy its pages and snapshots to host memory;
+  // an I/O error logs and turns it off.
   std::string snapshot_dir;
-  int disk_snapshots = 0;
+  std::string store_key = "default";
+  uint64_t store_budget_bytes = 150ull << 30;  // the whole directory (all keys); least recently used entries go
+  int store_max_age_days = 30;                 // entries unused this long go
+  int store_flush_ms = 60000;                  // at shutdown, how long the writes still queued may take
+  int store_sweep_s = 3600;                    // between sweeps of the directory (and one at start)
+  int store_keep_s = 600;                      // entries used this recently are never swept for the budget
   int save_wait_ms = 1000;  // a save at a prompt's last boundary waits this long for a RAM slot that loses nothing, then is skipped
-  std::function<void(bool write)> io_hook;  // tests: runs on the I/O thread before each operation
+  std::function<void(bool write)> io_hook;  // tests: runs on the I/O thread before each job (write: a persist)
 };
 
 struct EngineStats {
@@ -137,8 +145,12 @@ struct EngineStats {
   uint64_t prompt_tokens = 0, cached_tokens = 0;  // admitted prompt tokens, those served from the cache
   int running = 0, waiting = 0, free_pages = 0, total_pages = 0;  // free: unused or cached-unreferenced
   int cached_pages = 0, snapshots = 0;
-  int free_snapshots = 0, disk_snapshots = 0, disk_slots = 0, snapshot_io = 0;  // RAM unused or cached-unreferenced; on disk; capacity; I/Os in flight
-  uint64_t spills = 0, disk_hits = 0, disk_read_bytes = 0, disk_write_bytes = 0;
+  int free_snapshots = 0, snapshot_io = 0;  // RAM snapshots unused or cached-unreferenced; store jobs in flight
+  bool store_on = false;
+  int store_pages = 0, store_snaps = 0;     // the store's entries under this key
+  uint64_t store_bytes = 0;                 // its directory, all keys
+  uint64_t store_hits = 0;                  // requests that read a prefix back from it
+  uint64_t store_read_bytes = 0, store_write_bytes = 0, store_pages_written = 0, store_snaps_written = 0;
   uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;  // verify chunks, drafts in them, accepted
   std::array<uint64_t, 8> spec_pos_drafted{}, spec_pos_accepted{};  // by draft position
   double busy_seconds = 0;
@@ -194,28 +206,42 @@ class Engine {
   void set_cut(Seq& s);
   void drop_prefix(Seq& s);
   void unref_pages(Seq& s);
-  // Disk tier.
-  struct IoOp {
-    bool write = false;
-    int snap = 0, dslot = 0;
-    uint64_t id = 0, sum = 0;  // sum: of a read's expected bytes
-    std::vector<std::pair<uint8_t*, size_t>> segs;
+  void unref_page(int32_t p);
+  bool snapshot_available() const;  // take_snapshot() would succeed
+  // The persistent prefix store.
+  struct StorePage {
+    int32_t page = 0;  // physical page
+    uint64_t hash = 0, parent = 0;
+    int index = 0;
+    std::vector<uint64_t> keys;  // its positions' token keys
+  };
+  struct IoJob {
+    enum Kind { Persist, Load, Sweep } kind = Persist;
+    uint64_t id = 0;               // Load: the sequence's load_id
+    std::vector<StorePage> pages;  // Persist: write (or touch) these; Load: read them into their pages
+    int snap = -1;                 // the RAM snapshot to write / read into (-1: none)
+    uint64_t snap_hash = 0, snap_check = 0;
+    int snap_pages = 0;            // the boundary: pages before it
+    bool snap_ref = false;         // Persist: holds a reference on snap (released when done)
   };
   struct IoDone {
-    IoOp op;
-    bool ok = false;
-    uint64_t sum = 0;  // of a write's bytes
+    IoJob job;
+    bool ok = true;
+    bool fatal = false;  // the store failed (a write, a copy): it turns off; a bad record only costs its prefix
     std::string err;
+    uint64_t read_bytes = 0, write_bytes = 0;
+    int pages_written = 0, snaps_written = 0;
   };
-  void init_disk();
-  void disk_fail(const std::string& why);
-  int take_disk_slot();
-  void put_disk(int d);
-  void queue_io(bool write, int snap, int dslot, uint64_t id, uint64_t sum);
+  void init_store();
+  void store_fail(const std::string& why);
+  uint64_t boundary_check(const Seq& s, int npages) const;
+  std::vector<uint64_t> page_keys(const Seq& s, int index) const;
+  void persist(Seq& s);
   void start_load(Seq& s);
-  bool poll_io();  // true if any operation finished
-  void spill();
+  void queue_job(IoJob job);
+  bool poll_io();  // true if any job finished
   void io_loop();
+  void run_job(IoDone& d);
   void commit_snapshot(Seq& s, int id, int end);
   void clear_cache();
   bool save_at(const Seq& s, int end, bool decode) const;
@@ -269,14 +295,8 @@ class Engine {
     uint64_t hash = 0;
     int refs = 0;
     bool cached = false;
-    bool io = false;     // being written to or read from disk: not evictable, not takeable
-    bool stale = false;  // a rolling decode snapshot a later one superseded: dropped, not spilled
-    std::list<int>::iterator lru;
-  };
-  struct DiskInfo {  // a slot of the snapshot file
-    uint64_t hash = 0, sum = 0;  // sum: checksum of the bytes written, checked on read
-    int refs = 0;                // reads in progress
-    bool valid = false;
+    bool io = false;     // being read from the store: not evictable, not takeable
+    bool stale = false;  // a rolling decode snapshot a later one superseded: dropped first
     std::list<int>::iterator lru;
   };
   bool cache_on_ = false;
@@ -289,21 +309,18 @@ class Engine {
   std::vector<int> free_snaps_;
   std::list<int> snap_lru_;
   std::unordered_map<uint64_t, int> snap_by_hash_;
-  bool disk_on_ = false;
-  int fd_ = -1, spill_reserve_ = 0, io_pending_ = 0, spills_out_ = 0;
-  bool direct_ = false;  // O_DIRECT (else buffered, pages dropped after each I/O)
-  size_t slot_bytes_ = 0;
-  std::string path_;
-  std::vector<DiskInfo> disk_;
-  std::vector<int> free_disk_;
-  std::list<int> disk_lru_;
-  std::unordered_map<uint64_t, int> disk_by_hash_;
+  bool store_on_ = false;
+  std::unique_ptr<PrefixStore> store_;
+  int io_pending_ = 0;
+  uint8_t* stage_ = nullptr;  // the I/O thread's page buffer
+  std::chrono::steady_clock::time_point next_sweep_;
   uint64_t io_ids_ = 0;
   std::mutex io_mu_;  // the queue and the completions; never held while taking mu_
   std::condition_variable io_cv_;
-  std::deque<IoOp> io_q_;
+  std::deque<IoJob> io_q_;
   std::vector<IoDone> io_done_;
   bool io_stop_ = false;
+  std::atomic<bool> io_abandon_{false};  // shutdown past store_flush_ms: the job in progress stops at its next page
   std::atomic<bool> io_ready_{false};  // a completion is waiting (set under mu_, so the loop cannot miss it)
   std::thread io_thread_;
   std::vector<int32_t> tables_;

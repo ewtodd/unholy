@@ -5,7 +5,7 @@
 //   unholy serve --model DIR [--profile FILE] [--host H] [--port P]
 //                [--served-model-name NAME] [--max-num-seqs N] [--max-model-len N] [--kv-tokens N]
 //                [--max-batch-tokens N] [--api-key KEY] [--http-threads N] [--max-tokens-default N]
-//                [--snapshot-dir DIR --disk-snapshots N]
+//                [--snapshot-dir DIR [--cache-gb G] [--cache-days D]]
 //
 // The KV cache is one pool of --kv-tokens positions (pages of 256) shared by all requests, as in vLLM:
 // a request takes pages as it grows, up to --max-model-len; --max-num-seqs caps the requests running at
@@ -17,12 +17,15 @@
 // of ~28 MB; 0 turns prefix caching off), so a request that repeats an earlier one's prefix (the next turn of a chat,
 // a shared system prompt) starts from the deepest matching boundary instead of position 0.
 //
-// --snapshot-dir DIR --disk-snapshots N (both or neither; off by default; Hy4 flash) add a disk tier for those
-// snapshots: a preallocated file DIR/snapshots.bin of N snapshot slots (O_DIRECT; use the SATA array, not the NVMe;
-// created and truncated at start, removed at exit). When fewer than two RAM snapshots are free the least recently
-// used ones are written there and their RAM slots freed, so --prefix-snapshots can be small (the pinned RAM) and N
-// large; a request whose deepest match is on disk reads it back while the others keep running. An I/O error logs once
-// and turns the tier off.
+// --snapshot-dir DIR (off by default) adds the persistent prefix store (engine/prefix_store.hpp) in DIR: as a request
+// finishes, its pages up to its deepest saved boundary and that snapshot are written there (one file each, O_DIRECT;
+// use the SATA array, not the NVMe), and whatever is still queued at shutdown, so a prefix outlives the pool, the RAM
+// snapshots and the process (restarts, llm-mode switches, redeploys); a request whose deepest match is only in the
+// store reads it back while the others keep running. Its entries are keyed by the checkpoint, the cache layout and
+// the flags that change cached values (Hy4: the expert formats), not by the build or the expert placement (whose
+// differences are at the noise level). --cache-gb G (default 150) bounds the directory: the least recently used
+// entries go; entries unused for --cache-days D (default 30) go too. An I/O error logs and turns the store off.
+// (--disk-snapshots N, the in-run disk tier it replaces, is accepted and ignored.)
 //
 // --spec-drafts N (default 0: off) turns on speculative decoding with the checkpoint's drafter: each decode step
 // verifies up to N drafted tokens and keeps the ones the model would have produced. Hy4 flash: its DFly2 drafter (5
@@ -64,6 +67,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -96,7 +100,7 @@ int usage() {
                "                    [--served-model-name NAME] [--max-num-seqs N] [--max-model-len N] [--kv-tokens N]\n"
                "                    [--max-batch-tokens N] [--api-key KEY] [--http-threads N]\n"
                "                    [--max-tokens-default N] [--card-margin-gb G] [--prefix-snapshots N]\n"
-               "                    [--snapshot-dir DIR --disk-snapshots N]\n"
+               "                    [--snapshot-dir DIR [--cache-gb G] [--cache-days D]]\n"
                "                    [--spec-drafts N] [--spec-min-conf C] [--log-interval S]\n"
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
@@ -158,11 +162,10 @@ std::string engine_line(const engine::EngineStats& a, const engine::EngineStats&
              b.cached_pages);
   if (b.prompt_tokens > a.prompt_tokens)
     out += fmt(" | prefix hit %.1f%%", 100.0 * d(a.cached_tokens, b.cached_tokens) / d(a.prompt_tokens, b.prompt_tokens));
-  if (b.disk_slots > 0)
-    out += fmt(" | snapshots %d unreferenced in RAM, %d/%d on disk, spilled %llu, disk hits %llu, read %.0f MB, written %.0f MB",
-               b.free_snapshots, b.disk_snapshots, b.disk_slots, (unsigned long long)(b.spills - a.spills),
-               (unsigned long long)(b.disk_hits - a.disk_hits), d(a.disk_read_bytes, b.disk_read_bytes) / 1e6,
-               d(a.disk_write_bytes, b.disk_write_bytes) / 1e6);
+  if (b.store_on)
+    out += fmt(" | store %d pages, %d snapshots, %.1f GB; read back %llu, read %.0f MB, written %.0f MB", b.store_pages,
+               b.store_snaps, double(b.store_bytes) / 1e9, (unsigned long long)(b.store_hits - a.store_hits),
+               d(a.store_read_bytes, b.store_read_bytes) / 1e6, d(a.store_write_bytes, b.store_write_bytes) / 1e6);
   if (b.preemptions > a.preemptions) out += fmt(" | preempted %llu", (unsigned long long)(b.preemptions - a.preemptions));
   if (spec && b.spec_steps > a.spec_steps) {
     const double drafted = d(a.spec_drafted, b.spec_drafted), accepted = d(a.spec_accepted, b.spec_accepted);
@@ -191,7 +194,8 @@ struct Options {
   int expert_cache = 0;       // Hy4: --expert-cache N spare fp8 slots per card for the per-conversation expert cache
   bool tp2 = false;           // Hy4: --tp2 1, both cards on every layer (docs/PLAN-hy4-tp2.md)
   std::string snapshot_dir;
-  int disk_snapshots = 0;
+  double cache_gb = 150;
+  int cache_days = 30;
   int spec_drafts = 0;
   bool vision = true;
   float spec_min_conf = 0.5f;
@@ -207,9 +211,38 @@ struct Options {
 // The serving loop every model family shares: the engine over `model`, the periodic stats line, the OpenAI
 // server (`extras` adds the family's server settings once the engine exists) and the signal thread.
 // eos: the end-of-sequence tokens (empty: the tokenizer's EOS).
+// The prefix store's key (--snapshot-dir): what computed its entries, so entries computed differently are never read
+// (they are swept by age and budget). Bump kStoreVersion when a change alters cached values beyond the noise level (a
+// new cache layout, different numerics); a new build or expert placement alone keeps the key.
+constexpr const char* kStoreVersion = "prefix-store-1";
+
+std::string file_text(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// The checkpoint, as far as the cached values go: its configuration and its tensor index.
+std::string checkpoint_ident(const std::string& dir) {
+  std::string s;
+  for (const char* f : {"config.json", "params.json", "model.safetensors.index.json", "consolidated.safetensors.index.json"})
+    s += std::string(f) + ":" + file_text(dir + "/" + f) + "\n";
+  return s;
+}
+
+std::string store_key(const engine::StepModel& model, const std::string& family, const std::string& ident) {
+  std::vector<std::pair<uint8_t*, size_t>> segs;
+  model.snapshot_host(0, segs);
+  std::string id = std::string(kStoreVersion) + "|" + family + "|" + ident + "|" + std::to_string(model.page_tokens()) +
+                   "|" + std::to_string(model.page_bytes());
+  for (const auto& sg : segs) id += "|" + std::to_string(sg.second);
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const unsigned char c : id) h = (h ^ c) * 1099511628211ull;
+  return fmt("%s-%016llx", family.c_str(), (unsigned long long)h);
+}
+
 int run_server(engine::StepModel& model, const text::Tokenizer& tok, const text::ChatFormat& chat, Options& o,
                int max_seq, sigset_t sigs, const std::function<void(server::ServerConfig&)>& extras,
-               const std::vector<int32_t>& eos = {}) {
+               const std::vector<int32_t>& eos, const std::string& family, const std::string& store_ident) {
   engine::EngineConfig ecfg;
   ecfg.max_batch_tokens = o.max_batch;
   ecfg.eos_id = eos.empty() ? tok.eos_id() : eos[0];
@@ -224,7 +257,11 @@ int run_server(engine::StepModel& model, const text::Tokenizer& tok, const text:
   ecfg.long_prefill_adaptive = o.long_prefill_adaptive;
   ecfg.decode_split = o.decode_split;
   ecfg.snapshot_dir = o.snapshot_dir;
-  ecfg.disk_snapshots = o.disk_snapshots;
+  if (!o.snapshot_dir.empty()) {
+    ecfg.store_key = store_key(model, family, store_ident);
+    ecfg.store_budget_bytes = uint64_t(o.cache_gb * 1e9);
+    ecfg.store_max_age_days = o.cache_days;
+  }
   engine::Engine eng(model, ecfg);
   // Logs while there is traffic, plus the interval after it ends (throughput back to zero). A jthread
   // declared after the engine: stopped and joined before the engine goes away.
@@ -295,10 +332,6 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   const bool mtp = o.spec_drafts > 0 && ck->find("mtp_linear.weight") != nullptr;
   o.spec_drafts = mtp ? std::min(o.spec_drafts, 3) : 0;
   if (!o.spec_min_conf_set) o.spec_min_conf = 0.3f;
-  if (o.disk_snapshots > 0) {
-    std::printf("NemoChonk: no disk tier for its snapshots yet; --disk-snapshots ignored\n");
-    o.disk_snapshots = 0;
-  }
   engine::NemoChonkGeometry geo;
   geo.page_tokens = model::kPageTokens;
   geo.max_seq = (o.max_seq + geo.page_tokens - 1) / geo.page_tokens * geo.page_tokens;
@@ -342,7 +375,19 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
         scfg.image_end = c.image_end;
         scfg.nemochonk_vision = vision::NemoChonkVisionConfig{c.vit_patch, c.vit_merge, c.vit_image_size};
       },
-      {c.eos});
+      {c.eos}, "nemochonk", checkpoint_ident(o.model_dir));
+}
+
+// Hy4's routed experts change the cached values beyond the noise level: which formats run where, and which GGUF.
+std::string hy4_expert_ident(const Options& o) {
+  const auto gguf = [](const std::string& f) {
+    std::error_code ec;
+    const auto n = std::filesystem::file_size(f, ec);
+    return std::filesystem::path(f).filename().string() + ":" + std::to_string(ec ? 0 : n);
+  };
+  if (!o.apu_experts_gguf.empty()) return "experts fp8 on the cards, nvfp4 on the iGPU " + gguf(o.apu_experts_gguf);
+  if (!o.experts_gguf.empty()) return "experts nvfp4 " + gguf(o.experts_gguf);
+  return "experts fp8";
 }
 
 int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
@@ -490,7 +535,7 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
           if (scfg.image_token < 0) throw std::runtime_error("Hy4 config: no image_token_id");
         }
       },
-      eos);
+      eos, "hy4-flash", checkpoint_ident(o.model_dir) + hy4_expert_ident(o));
   if (logger.joinable()) {
     logger.request_stop();
     logger.join();
@@ -524,7 +569,9 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--kv-tokens") o.kv_tokens = std::stoll(v);
     else if (a == "--prefix-snapshots") o.prefix_snapshots = std::stoi(v);
     else if (a == "--snapshot-dir") o.snapshot_dir = v;
-    else if (a == "--disk-snapshots") o.disk_snapshots = std::stoi(v);
+    else if (a == "--disk-snapshots") std::printf("--disk-snapshots is ignored (the prefix store replaced it)\n");
+    else if (a == "--cache-gb") o.cache_gb = std::stod(v);
+    else if (a == "--cache-days") o.cache_days = std::stoi(v);
     else if (a == "--spec-drafts") o.spec_drafts = std::stoi(v);
     else if (a == "--vision") o.vision = v != "0" && v != "off" && v != "false";
     else if (a == "--spec-min-conf") o.spec_min_conf = std::stof(v), o.spec_min_conf_set = true;
@@ -541,7 +588,7 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--decode-split") o.decode_split = v != "0" && v != "off" && v != "false";
     else return usage();
   }
-  if (o.model_dir.empty() || o.snapshot_dir.empty() != (o.disk_snapshots <= 0)) return usage();
+  if (o.model_dir.empty()) return usage();
   // The routed experts' GEMVs for steps of up to 64 tokens (an explicit environment setting wins). Before anything
   // reads it (it is read once).
   setenv("UNHOLY_MX_GEMV_TOKENS", "64", 0);

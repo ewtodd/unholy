@@ -280,7 +280,9 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
     }
   }
   snap_bytes_ = size_t(c_.n_gdp) * (3 * C * 2 + size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4);
-  if (g_.snapshots > 0) snaps_ = buf(size_t(g_.snapshots) * snap_bytes_);
+  snap_stride_ = (snap_bytes_ + 4095) / 4096 * 4096;
+  if (g_.snapshots > 0)
+    UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&snaps_), size_t(g_.snapshots) * snap_stride_, hipHostMallocDefault));
   // step buffers
   ids_ = buf(T * 4);
   pos_ = buf(T * 4);
@@ -354,6 +356,8 @@ NemoChonkModel::~NemoChonkModel() {
     (void)hipStreamSynchronize(st_);
     (void)hipStreamDestroy(st_);
   }
+  if (io_st_) (void)hipStreamDestroy(io_st_);
+  if (snaps_) (void)hipHostFree(snaps_);
   if (vst_) {
     (void)hipStreamSynchronize(vst_);
     (void)hipStreamDestroy(vst_);
@@ -607,15 +611,51 @@ void NemoChonkModel::copy_state(int slot, int snap, bool to_snapshot) {
   if (snap < 0 || snap >= g_.snapshots) throw std::runtime_error("NemoChonk: snapshot id");
   const size_t C = size_t(c_.gdp_conv_dim()), conv = 3 * C * 2,
                rec = size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4;
-  uint8_t* base = ptr<uint8_t>(snaps_) + size_t(snap) * snap_bytes_;
+  uint8_t* base = snaps_ + size_t(snap) * snap_stride_;
   for (int gi = 0; gi < c_.n_gdp; ++gi) {
     uint8_t* sc = base + size_t(gi) * (conv + rec);
     uint8_t* sr = sc + conv;
     uint8_t* cs = ptr<uint8_t>(conv_state_[size_t(gi)]) + size_t(slot) * conv;
     uint8_t* rs = ptr<uint8_t>(gdp_state_[size_t(gi)]) + size_t(slot) * rec;
-    UH_CHECK(hipMemcpyAsync(to_snapshot ? sc : cs, to_snapshot ? cs : sc, conv, hipMemcpyDeviceToDevice, st_));
-    UH_CHECK(hipMemcpyAsync(to_snapshot ? sr : rs, to_snapshot ? rs : sr, rec, hipMemcpyDeviceToDevice, st_));
+    UH_CHECK(hipMemcpyAsync(to_snapshot ? sc : cs, to_snapshot ? cs : sc, conv, hipMemcpyDefault, st_));
+    UH_CHECK(hipMemcpyAsync(to_snapshot ? sr : rs, to_snapshot ? rs : sr, rec, hipMemcpyDefault, st_));
   }
+}
+
+void NemoChonkModel::snapshot_host(int id, std::vector<std::pair<uint8_t*, size_t>>& segs) const {
+  if (snaps_ && id >= 0 && id < g_.snapshots) segs.emplace_back(snaps_ + size_t(id) * snap_stride_, snap_stride_);
+}
+
+size_t NemoChonkModel::page_bytes() const {
+  const size_t layers = size_t(c_.n_attn) + (g_.mtp_drafts > 0 ? 1 : 0);
+  return layers * size_t(g_.page_tokens) * (k::kNcKvRowBytesBf16 + k::kNcIdxRowBytes);
+}
+
+// Per page: each attention layer's K / V rows then its indexer keys, then the MTP layer's (the pools are [rows][row
+// bytes], a page's rows contiguous). Full cache pages no step writes, or pages no step reads yet (step.hpp).
+void NemoChonkModel::copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) {
+  rt::DeviceGuard guard(dev_);
+  if (!io_st_) UH_CHECK(hipStreamCreateWithFlags(&io_st_, hipStreamNonBlocking));
+  const size_t pt = size_t(g_.page_tokens), kvb = pt * k::kNcKvRowBytesBf16, ixb = pt * k::kNcIdxRowBytes;
+  for (size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i] < 0 || pages[i] >= g_.num_pages) throw std::runtime_error("NemoChonk: copy of a bad page");
+    const size_t p = size_t(pages[i]);
+    uint8_t* h = host[i];
+    const auto one = [&](const rt::DeviceBuffer& pool, size_t bytes) {
+      uint8_t* d = ptr<uint8_t>(pool) + p * bytes;
+      UH_CHECK(hipMemcpyAsync(to_host ? h : d, to_host ? d : h, bytes, hipMemcpyDefault, io_st_));
+      h += bytes;
+    };
+    for (int a = 0; a < c_.n_attn; ++a) {
+      one(kv_pool_[size_t(a)], kvb);
+      one(idx_pool_[size_t(a)], ixb);
+    }
+    if (g_.mtp_drafts > 0) {
+      one(mtp_kv_, kvb);
+      one(mtp_idx_, ixb);
+    }
+  }
+  UH_CHECK(hipStreamSynchronize(io_st_));
 }
 
 void NemoChonkModel::set_block_tables(const std::vector<int32_t>& tables) {

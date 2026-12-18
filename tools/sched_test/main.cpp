@@ -9,18 +9,22 @@
 // and reply), and the fake keeps per-slot state (a running hash of the slot's tokens) that snapshots
 // save and restore: a restore that does not match the pages it continues over, or a chunk that does
 // not continue the restored state, fails. The snapshots are bytes in aligned host buffers (StepModel::
-// snapshot_host) that encode the state, so the disk tier's cases can check that what comes back from the
-// file is what was saved.
+// snapshot_host) that encode the state, and pages copy out as their tokens with check words (copy_pages), so the
+// prefix store's cases check that what comes back from disk is what was saved, also into a fresh engine and model
+// (where only the store has the pages: a resume over wrong pages fails the restore check).
 //
-//   unholy-sched-test [--requests N] [--seed S] [--disk-dir DIR]
+//   unholy-sched-test [--requests N] [--seed S] [--disk-dir DIR] [--only-store]
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <filesystem>
+#include <sys/stat.h>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -70,6 +74,33 @@ class FakeModel final : public StepModel {
     segs.emplace_back(host_ + size_t(id) * kSnapBytes, 4096);
     segs.emplace_back(host_ + size_t(id) * kSnapBytes + 4096, 4096);
   }
+  // A page for the prefix store: a magic, a hash of its tokens, the tokens, then words derived from the hash.
+  size_t page_bytes() const override { return 4096; }
+  void copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) override {
+    for (size_t i = 0; i < pages.size(); ++i) {
+      const int32_t p = pages[i];
+      if (p < 0 || p >= pages_) throw std::runtime_error("fake: copy of a bad page");
+      int32_t* tok = &store_[size_t(p) * page_];
+      uint64_t* w = reinterpret_cast<uint64_t*>(host[i]);
+      const size_t first = 2 + (size_t(page_) * 4 + 7) / 8;
+      if (to_host) {
+        w[0] = kPageMagic;
+        w[1] = fnv(tok, size_t(page_));
+        std::memcpy(w + 2, tok, size_t(page_) * 4);
+        for (size_t k = first; k < 4096 / 8; ++k) w[k] = word(w[1], k);
+        ++pages_out;
+      } else {
+        std::vector<int32_t> t(static_cast<size_t>(page_));
+        std::memcpy(t.data(), w + 2, size_t(page_) * 4);
+        bool ok = w[0] == kPageMagic && w[1] == fnv(t.data(), t.size());
+        for (size_t k = first; ok && k < 4096 / 8; ++k) ok = w[k] == word(w[1], k);
+        if (!ok) throw std::runtime_error("fake: a page copied in is not one that was copied out");
+        std::memcpy(tok, t.data(), t.size() * 4);
+        ++pages_in;
+      }
+    }
+  }
+  std::atomic<int> pages_out{0}, pages_in{0};
   int draft_block() const override { return draft_block_; }
   int max_verify() const override { return draft_block_ ? draft_block_ + 1 : 0; }
   // Restores truncate the slot back to the accepted prefix (they must match the last backup); drafts
@@ -226,6 +257,7 @@ class FakeModel final : public StepModel {
   // slot that was overwritten, torn, or read from the wrong place fails the check in load_snap.
   static constexpr size_t kSnapBytes = 8192;
   static constexpr uint64_t kMagic = 0x534e415046414b45ull;
+  static constexpr uint64_t kPageMagic = 0x504147454641414bull;
   struct Snap {
     uint64_t state = 0;
     int len = 0;
@@ -316,7 +348,7 @@ std::pair<int, int> race(PrefillOrder order, int threshold, bool adaptive) {
   return {done_long, done_short};
 }
 
-// ---- The disk tier ------------------------------------------------------------------------------------------
+// ---- The persistent prefix store ------------------------------------------------------------------------------
 
 struct Workload {
   std::vector<std::vector<int32_t>> prompts;
@@ -349,14 +381,14 @@ struct Run {
   std::vector<Result> res;
   std::vector<int> cached;
   EngineStats st;
-  int steps = 0, restores = 0, saves = 0;
+  int steps = 0, restores = 0, saves = 0, pages_in = 0, pages_out = 0;
   bool ok = true;
   std::string err;
 };
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// Drives `eng` until `done()` (sleeping while it waits for the disk); false on a timeout.
+// Drives `eng` until `done()` (sleeping while it waits for the store); false on a timeout.
 template <class F>
 bool drive(Engine& eng, F done, double timeout_s = 60) {
   const double t0 = now_s();
@@ -366,19 +398,36 @@ bool drive(Engine& eng, F done, double timeout_s = 60) {
   }
   return true;
 }
-// The workload through an engine with `ram` snapshots and (dir, slots) of disk; `abort_every`: a recent request is
-// aborted every n-th pass of the loop; `read_delay_us`: the I/O thread sleeps before each read.
-// pass of the loop a recent request; `read_delay_us`: the I/O thread sleeps before each read.
-Run run_workload(const Workload& w, int ram, const std::string& dir, int slots, int nspec = 0, int abort_every = 0,
-                 int read_delay_us = 0) {
+
+// Bytes and files under a directory.
+std::pair<uint64_t, int> dir_usage(const std::string& dir) {
+  uint64_t bytes = 0;
+  int files = 0;
+  std::error_code ec;
+  for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator();
+       it.increment(ec))
+    if (it->is_regular_file(ec)) bytes += it->file_size(ec), ++files;
+  return {bytes, files};
+}
+
+EngineConfig store_config(const std::string& dir, const std::string& key = "test") {
+  EngineConfig ec;
+  ec.snapshot_dir = dir;
+  ec.store_key = key;
+  ec.store_sweep_s = 3600;
+  return ec;
+}
+
+// The workload through an engine with `ram` snapshots and the store in `dir` ("": none); `abort_every`: a recent
+// request is aborted every n-th pass of the loop; `read_delay_us`: the I/O thread sleeps before each read.
+Run run_workload(const Workload& w, int ram, const std::string& dir, int nspec = 0, int abort_every = 0,
+                 int read_delay_us = 0, const std::string& key = "test") {
   Run r;
   const int page = 16;
   FakeModel model(8, 64, 2048, page, 256, 2, ram, nspec ? 5 : 0);
-  EngineConfig ec;
+  EngineConfig ec = store_config(dir, key);
   ec.max_batch_tokens = 256;
   ec.spec_drafts = nspec;
-  ec.snapshot_dir = dir;
-  ec.disk_snapshots = slots;
   if (read_delay_us > 0)
     ec.io_hook = [read_delay_us](bool write) {
       if (!write) std::this_thread::sleep_for(std::chrono::microseconds(read_delay_us));
@@ -415,13 +464,12 @@ Run run_workload(const Workload& w, int ram, const std::string& dir, int slots, 
       }
       if (abort_every > 0 && !ids.empty() && rng() % size_t(abort_every) == 0)  // one of the last few: often a loading one
         eng.abort(ids[ids.size() - 1 - rng() % std::min<size_t>(ids.size(), 6)]);
-      // The fake model's steps take no time, so the disk would never keep up: give an operation in flight a moment
-      // (a real step takes tens of milliseconds, a spill about a hundred).
+      // The fake model's steps take no time, so the disk would never keep up: give a job in flight a moment (a real
+      // step takes tens of milliseconds).
       if (!eng.iterate() || eng.stats().snapshot_io > 0) std::this_thread::sleep_for(std::chrono::microseconds(300));
       if (now_s() - t0 > 120) throw std::runtime_error("timeout:\n" + eng.debug_state());
     }
-    eng.iterate();  // drain: the last spills
-    if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("I/O never finished");
+    if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("store jobs never finished");
     r.st = eng.stats();
   } catch (const std::exception& e) {
     r.ok = false;
@@ -430,11 +478,13 @@ Run run_workload(const Workload& w, int ram, const std::string& dir, int slots, 
   r.steps = model.steps;
   r.restores = model.restores;
   r.saves = model.saves;
+  r.pages_in = model.pages_in;
+  r.pages_out = model.pages_out;
   return r;
 }
 
 // A run against the reference outputs (and `base`, a run with unlimited RAM, when given); returns the failures.
-int check_run(const char* name, const Workload& w, const Run& r, const Run* base, int ram, bool expect_disk, int disk_slots) {
+int check_run(const char* name, const Workload& w, const Run& r, const Run* base, int ram, bool expect_reads) {
   int bad = 0;
   if (!r.ok) {
     std::printf("  %s: exception: %s\n", name, r.err.c_str());
@@ -459,22 +509,16 @@ int check_run(const char* name, const Workload& w, const Run& r, const Run* base
   }
   if (r.st.free_pages != r.st.total_pages) std::printf("  %s: page leak\n", name), ++bad;
   if (r.st.free_snapshots != ram) std::printf("  %s: %d of %d RAM snapshots unreferenced at the end\n", name, r.st.free_snapshots, ram), ++bad;
-  if (r.st.disk_snapshots > disk_slots) std::printf("  %s: more disk entries than slots\n", name), ++bad;
-  if (expect_disk) {
-    if (r.st.spills == 0 || r.st.disk_hits == 0 || r.st.disk_read_bytes == 0 || r.st.disk_write_bytes == 0) {
-      std::printf("  %s: no spills or no disk hits (%llu, %llu)\n", name, (unsigned long long)r.st.spills,
-                  (unsigned long long)r.st.disk_hits);
-      ++bad;
-    }
-  } else if (r.st.spills != 0 || r.st.disk_hits != 0) {
-    std::printf("  %s: disk activity with the tier off\n", name), ++bad;
+  if (expect_reads && (r.st.store_hits == 0 || r.st.store_read_bytes == 0)) {
+    std::printf("  %s: nothing read back from the store (hits %llu, pages in %d)\n", name, (unsigned long long)r.st.store_hits, r.pages_in);
+    ++bad;
   }
-  std::printf("%-26s ram %4d disk %3d: %d requests (%d aborted), %d steps, %d restores, %d saves, cached %llu of %llu "
-              "tokens, spills %llu, disk hits %llu, on disk %d, read %.1f MB, written %.1f MB: %s\n",
-              name, ram, disk_slots, int(w.prompts.size()), aborted, r.steps, r.restores, r.saves,
-              (unsigned long long)r.st.cached_tokens, (unsigned long long)r.st.prompt_tokens,
-              (unsigned long long)r.st.spills, (unsigned long long)r.st.disk_hits, r.st.disk_snapshots,
-              double(r.st.disk_read_bytes) / 1e6, double(r.st.disk_write_bytes) / 1e6, bad ? "BAD" : "ok");
+  std::printf("%-30s ram %4d: %d requests (%d aborted), %d steps, %d restores, %d saves, cached %llu of %llu tokens, "
+              "store: %d pages %d snapshots, read back %llu (%d pages in), written %d pages %llu snapshots: %s\n",
+              name, ram, int(w.prompts.size()), aborted, r.steps, r.restores, r.saves,
+              (unsigned long long)r.st.cached_tokens, (unsigned long long)r.st.prompt_tokens, r.st.store_pages,
+              r.st.store_snaps, (unsigned long long)r.st.store_hits, r.pages_in, r.pages_out,
+              (unsigned long long)r.st.store_snaps_written, bad ? "BAD" : "ok");
   return bad;
 }
 
@@ -485,27 +529,247 @@ std::vector<int32_t> distinct_prompt(int k, int len) {
   return p;
 }
 
-// A prefix on disk is read back while other requests keep running; a corrupt file is noticed and the request
-// recomputed (the tier turns itself off).
-int blocking_tests(const std::string& dir, bool corrupt) {
+// One engine's requests, submitted and driven: results, cached tokens.
+struct Session {
+  explicit Session(Engine& e) : eng(e) {}
+  Engine& eng;
+  std::vector<std::unique_ptr<Result>> res;
+  std::vector<std::unique_ptr<int>> cached;
+  std::vector<std::vector<int32_t>> prompts;
+  std::vector<int> max_tokens;
+  std::vector<uint64_t> ids;
+  size_t submit(std::vector<int32_t> p, int mt) {
+    GenRequest q;
+    q.prompt = p;
+    q.max_tokens = mt;
+    q.sampling.temperature = 0.0f;
+    prompts.push_back(std::move(p));
+    max_tokens.push_back(mt);
+    res.push_back(std::make_unique<Result>());
+    cached.push_back(std::make_unique<int>(0));
+    Result* out = res.back().get();
+    int* c = cached.back().get();
+    ids.push_back(eng.submit(std::move(q), [out, c](GenOutput&& o) {
+      out->tokens.insert(out->tokens.end(), o.tokens.begin(), o.tokens.end());
+      if (o.finished) {
+        out->finished = true;
+        out->reason = o.reason;
+        *c = o.cached_tokens;
+      }
+    }));
+    return res.size() - 1;
+  }
+  bool run(size_t i) { return drive(eng, [&] { return res[i]->finished; }) && drive(eng, [&] { return eng.stats().snapshot_io == 0; }); }
+  bool right(size_t i, int max_context) const {
+    FinishReason why;
+    return res[i]->tokens == reference(prompts[i], max_tokens[i], max_context, why) && res[i]->reason == why;
+  }
+};
+
+// The store outlives the engine: prompts served by one engine, then extended in a fresh engine and model (whose pool
+// holds nothing) resume from the store; another key on the same directory resumes nothing; a damaged record is noticed
+// (that prefix is recomputed and the record removed); requests still running at shutdown are stored.
+int restart_tests(const std::string& dir) {
   int bad = 0;
-  std::atomic<bool> gate{false};  // reads wait for it
-  const std::string file = dir + "/snapshots.bin";
-  FakeModel model(4, 64, 1024, 16, 128, 2, 3, 0);
-  EngineConfig ec;
-  ec.max_batch_tokens = 128;
-  ec.snapshot_dir = dir;
-  ec.save_wait_ms = 5;
-  ec.disk_snapshots = 16;
-  ec.io_hook = [&](bool write) {
-    if (write) return;
-    for (int i = 0; i < 5000 && !gate; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (corrupt) {
-      const int fd = ::open(file.c_str(), O_RDWR);
-      const uint64_t junk = ~0ull;
-      for (int d = 0; fd >= 0 && d < 16; ++d) (void)!::pwrite(fd, &junk, 8, off_t(d) * 8192 + 16);
-      if (fd >= 0) ::close(fd);
+  const int page = 16, ctx = 64 * 16;
+  std::vector<std::vector<int32_t>> base;
+  for (int k = 1; k <= 4; ++k) base.push_back(distinct_prompt(k, 12 * page + 3));
+  try {
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir);
+      ec.max_batch_tokens = 128;
+      auto engp = std::make_unique<Engine>(model, ec, false);  // goes before the session (its sinks write into it)
+      Engine& eng = *engp;
+      Session ss(eng);
+      for (const auto& b : base) {
+        const size_t i = ss.submit(b, 20);  // decoding saves at the boundaries it completes
+        if (!ss.run(i) || !ss.right(i, ctx)) throw std::runtime_error("first engine: a request failed");
+      }
+      // Still running when the engine goes away: stored at shutdown.
+      ss.submit(distinct_prompt(7, 20 * page + 5), 0);
+      for (int k = 0; k < 6; ++k) eng.iterate();
+      engp.reset();
     }
+    const auto [bytes1, files1] = dir_usage(dir);
+    // A fresh engine and model: each prompt plus its reply plus a new turn resumes deep in the stored prefix.
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir);
+      ec.max_batch_tokens = 128;
+      Engine eng(model, ec, false);
+      Session ss(eng);
+      int resumed = 0;
+      for (size_t k = 0; k < base.size(); ++k) {
+        std::vector<int32_t> next = base[k];
+        FinishReason why;
+        const auto reply = reference(base[k], 20, ctx, why);
+        next.insert(next.end(), reply.begin(), reply.end());
+        for (int j = 0; j < 9; ++j) next.push_back(int32_t(2 + 13 * j + int(k)));
+        const size_t i = ss.submit(next, 5);
+        if (!ss.run(i) || !ss.right(i, ctx)) {
+          std::printf("  restart: resumed request %zu differs from the reference\n", k);
+          ++bad;
+        }
+        resumed += *ss.cached[i] >= 12 * page;  // (past it when the reply completed a page)
+      }
+      const size_t i = ss.submit(distinct_prompt(7, 20 * page + 5), 2);  // the one stored at shutdown
+      if (!ss.run(i) || !ss.right(i, ctx) || *ss.cached[i] < page) {
+        std::printf("  restart: the request running at shutdown resumed at %d\n", *ss.cached[i]);
+        ++bad;
+      }
+      const auto st = eng.stats();
+      if (resumed != int(base.size()) || model.pages_in == 0 || st.store_hits == 0) {
+        std::printf("  restart: %d of %zu resumed at least at the old prompt, %d pages read back\n", resumed, base.size(), int(model.pages_in));
+        ++bad;
+      }
+      std::printf("%-30s %d files, %.1f KB stored; a fresh engine resumed %d of %zu turns from the store, %d pages read back, "
+                  "the request running at shutdown at %d: %s\n",
+                  "store survives a restart", files1, double(bytes1) / 1e3, resumed, base.size(), int(model.pages_in),
+                  *ss.cached[i], bad ? "BAD" : "ok");
+    }
+    // Another key: nothing read.
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir, "other");
+      ec.max_batch_tokens = 128;
+      Engine eng(model, ec, false);
+      Session ss(eng);
+      const size_t i = ss.submit(base[0], 3);
+      if (!ss.run(i) || !ss.right(i, ctx) || *ss.cached[i] != 0 || model.pages_in != 0) {
+        std::printf("  another key: %d tokens cached, %d pages read\n", *ss.cached[i], int(model.pages_in));
+        ++bad;
+      }
+      std::printf("%-30s %s\n", "another key reads nothing", *ss.cached[i] == 0 && model.pages_in == 0 ? "ok" : "BAD");
+    }
+    // A damaged page record: that prefix is recomputed (right outputs), the record removed, the store stays on.
+    {
+      std::vector<std::string> pagefiles;
+      for (auto& e : std::filesystem::recursive_directory_iterator(dir + "/test/p"))
+        if (e.is_regular_file()) pagefiles.push_back(e.path().string());
+      for (const auto& f : pagefiles) {  // flip a payload byte in every page record
+        const int fd = ::open(f.c_str(), O_RDWR);
+        uint8_t b = 0;
+        if (fd >= 0 && ::pread(fd, &b, 1, 4096 + 40) == 1) {
+          b ^= 0x5a;
+          (void)!::pwrite(fd, &b, 1, 4096 + 40);
+        }
+        if (fd >= 0) ::close(fd);
+      }
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir);
+      ec.max_batch_tokens = 128;
+      Engine eng(model, ec, false);
+      Session ss(eng);
+      std::vector<int32_t> again = base[1];
+      again.push_back(5);
+      const size_t i = ss.submit(again, 3);
+      const bool ok = ss.run(i) && ss.right(i, ctx);
+      const auto st = eng.stats();
+      const auto [b2, f2] = dir_usage(dir + "/test/p");
+      // (the damaged record is removed, then written again when the recomputed request finishes)
+      if (!ok || *ss.cached[i] != 0 || !st.store_on || model.pages_in != 0 || st.store_hits == 0) {
+        std::printf("  damaged: right %d, cached %d, store on %d, pages in %d, page files %d -> %d\n", int(ok), *ss.cached[i],
+                    int(st.store_on), int(model.pages_in), int(pagefiles.size()), f2);
+        ++bad;
+      }
+      std::printf("%-30s %s\n", "damaged record recomputed", ok && *ss.cached[i] == 0 && st.store_on ? "ok" : "BAD");
+    }
+  } catch (const std::exception& e) {
+    std::printf("  restart: exception: %s\n", e.what());
+    ++bad;
+  }
+  return bad;
+}
+
+// Sweeps: entries unused for longer than the age limit go; past the budget the least recently used go (entries used
+// within the keep window stay).
+int sweep_tests(const std::string& dir) {
+  int bad = 0;
+  const int page = 16;
+  try {
+    // Fill the store.
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir, "sweep");
+      ec.max_batch_tokens = 128;
+      Engine eng(model, ec, false);
+      Session ss(eng);
+      for (int k = 20; k < 32; ++k)
+        if (!ss.run(ss.submit(distinct_prompt(k, 8 * page + 1), 4))) throw std::runtime_error("fill timed out");
+    }
+    const auto [b0, f0] = dir_usage(dir);
+    // Age half of the files past 30 days; a new engine's first sweep removes exactly those.
+    int aged = 0;
+    std::vector<std::string> all;
+    for (auto& e : std::filesystem::recursive_directory_iterator(dir))
+      if (e.is_regular_file()) all.push_back(e.path().string());
+    const timespec old[2] = {{std::time(nullptr) - 40 * 86400, 0}, {std::time(nullptr) - 40 * 86400, 0}};
+    for (size_t i = 0; i < all.size(); i += 2) aged += ::utimensat(AT_FDCWD, all[i].c_str(), old, 0) == 0;
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir, "sweep");
+      Engine eng(model, ec, false);
+      eng.iterate();
+      drive(eng, [&] { return eng.stats().snapshot_io == 0; });
+    }
+    const auto [b1, f1] = dir_usage(dir);
+    if (f1 != f0 - aged) {
+      std::printf("  age: %d files, %d aged, %d left\n", f0, aged, f1);
+      ++bad;
+    }
+    // A budget of a third of what is there, no keep window: the sweep brings it under 90% of the budget.
+    const uint64_t budget = b1 / 3;
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir, "sweep");
+      ec.store_budget_bytes = budget;
+      ec.store_keep_s = -3600;  // nothing kept (the files are seconds old: mtimes have one-second resolution)
+      Engine eng(model, ec, false);
+      eng.iterate();
+      drive(eng, [&] { return eng.stats().snapshot_io == 0; });
+    }
+    const auto [b2, f2] = dir_usage(dir);
+    if (b2 > budget / 10 * 9 || f2 == 0) {
+      std::printf("  budget: %llu bytes left of a %llu budget\n", (unsigned long long)b2, (unsigned long long)budget);
+      ++bad;
+    }
+    // With the default keep window nothing recent goes, whatever the budget.
+    {
+      FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+      EngineConfig ec = store_config(dir, "sweep");
+      ec.store_budget_bytes = 1;
+      Engine eng(model, ec, false);
+      eng.iterate();
+      drive(eng, [&] { return eng.stats().snapshot_io == 0; });
+    }
+    const auto [b3, f3] = dir_usage(dir);
+    if (f3 != f2) {
+      std::printf("  keep window: %d files became %d\n", f2, f3);
+      ++bad;
+    }
+    std::printf("%-30s %d files (%.0f KB); %d aged out, %d left; budget %.0f KB left %.0f KB; recent kept: %s\n", "sweeps", f0,
+                double(b0) / 1e3, f0 - f1, f1, double(budget) / 1e3, double(b2) / 1e3, bad ? "BAD" : "ok");
+  } catch (const std::exception& e) {
+    std::printf("  sweeps: exception: %s\n", e.what());
+    ++bad;
+  }
+  return bad;
+}
+
+// A prefix read back from the store while other requests keep running: a fresh request finishes while the read waits at
+// a gate, the loading one is not scheduled meanwhile. Aborted while loading: the read completes into its pages, which
+// are then cached (not freed under the read, not leaked) and serve the next request.
+int loading_tests(const std::string& dir, bool abort_it) {
+  int bad = 0;
+  std::atomic<bool> gate{true};
+  const int page = 16, ctx = 64 * 16;
+  FakeModel model(4, 64, 1024, page, 128, 2, 3, 0);
+  EngineConfig ec = store_config(dir, abort_it ? "abort" : "block");
+  ec.max_batch_tokens = 128;
+  ec.save_wait_ms = 5;
+  ec.io_hook = [&](bool write) {
+    for (int i = 0; i < 5000 && !write && !gate; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   };
   struct Open {  // never leave the I/O thread waiting
     std::atomic<bool>& g;
@@ -513,202 +777,79 @@ int blocking_tests(const std::string& dir, bool corrupt) {
   } opener{gate};
   try {
     Engine eng(model, ec, false);
-    std::vector<std::unique_ptr<Result>> res;
-    std::vector<int> cached;
-    cached.reserve(64);
-    std::vector<std::vector<int32_t>> prompts;
-    const auto submit = [&](std::vector<int32_t> p, int max_tokens) {
-      GenRequest q;
-      q.prompt = p;
-      q.max_tokens = max_tokens;
-      q.sampling.temperature = 0.0f;
-      prompts.push_back(p);
-      res.push_back(std::make_unique<Result>());
-      cached.push_back(0);
-      Result* out = res.back().get();
-      int* c = &cached.back();
-      eng.submit(std::move(q), [out, c](GenOutput&& o) {
-        out->tokens.insert(out->tokens.end(), o.tokens.begin(), o.tokens.end());
-        if (o.finished) {
-          out->finished = true;
-          out->reason = o.reason;
-          *c = o.cached_tokens;
-        }
-      });
-      return res.size() - 1;
-    };
-    // Six distinct prompts of 12 pages + 3 tokens, one at a time: three RAM snapshots keep one beyond the free pair.
-    for (int k = 1; k <= 6; ++k) {
-      const size_t i = submit(distinct_prompt(k, 195), 1);
-      if (!drive(eng, [&] { return res[i]->finished; })) throw std::runtime_error("phase 1 timed out");
-      if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("spills never finished");
-    }
-    if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("spills never finished");
-    const auto s1 = eng.stats();
-    if (s1.spills < 3) {
-      std::printf("  blocking: only %llu spills\n", (unsigned long long)s1.spills);
-      ++bad;
-    }
-    // The first prompt again, extended: its snapshot is on disk only, the read waits at the gate. Meanwhile a fresh
-    // prompt must run to its end.
-    std::vector<int32_t> again = distinct_prompt(1, 195);
+    Session ss(eng);
+    // Six distinct prompts of 12 pages + 3 tokens, one at a time: three RAM snapshots and a pool of 1024 pages, so the
+    // first one's snapshot is only in the store (its pages may still be in the pool).
+    for (int k = 1; k <= 6; ++k)
+      if (!ss.run(ss.submit(distinct_prompt(k, 12 * page + 3), 1))) throw std::runtime_error("setup timed out");
+    gate = false;
+    std::vector<int32_t> again = distinct_prompt(1, 12 * page + 3);
     for (int k = 0; k < 5; ++k) again.push_back(int32_t(2 + 31 * k));
-    const size_t a = submit(again, 3);
-    const size_t q = submit(distinct_prompt(9, 300), 20);
-    int iters = 0;
-    while (!res[q]->finished && iters < 4000) {
-      eng.iterate();
-      ++iters;
-      std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
-    const auto s2 = eng.stats();
-    if (!res[q]->finished || res[a]->finished || s2.disk_hits != s1.disk_hits + 1 || s2.running != 1) {
-      std::printf("  blocking: fresh request finished %d after %d iterations, loading one finished %d, disk hits %llu, "
-                  "running %d\n", int(res[q]->finished), iters, int(res[a]->finished), (unsigned long long)s2.disk_hits, s2.running);
-      ++bad;
-    }
-    // Not even a step is spent on the loading sequence while its read is out.
-    const int steps_before = model.steps;
-    for (int i = 0; i < 50; ++i) eng.iterate();
-    if (model.steps != steps_before || res[a]->finished) {
-      std::printf("  blocking: the loading sequence was scheduled\n");
-      ++bad;
-    }
-    gate = true;
-    if (!drive(eng, [&] { return res[a]->finished; })) throw std::runtime_error("the loading request never finished");
-    const auto s3 = eng.stats();
-    for (const size_t i : {a, q}) {
-      FinishReason why;
-      const auto want = reference(prompts[i], i == a ? 3 : 20, 64 * 16, why);
-      if (res[i]->tokens != want || res[i]->reason != why) {
-        std::printf("  blocking: request %zu differs from the reference\n", i);
+    const auto s1 = eng.stats();
+    const size_t a = ss.submit(again, 3);
+    if (!abort_it) {
+      const size_t q = ss.submit(distinct_prompt(9, 300), 20);
+      int iters = 0;
+      while (!ss.res[q]->finished && iters < 4000) {
+        eng.iterate();
+        ++iters;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+      const int steps_before = model.steps;
+      for (int i = 0; i < 50; ++i) eng.iterate();
+      if (!ss.res[q]->finished || ss.res[a]->finished || eng.stats().store_hits != s1.store_hits + 1 || model.steps != steps_before) {
+        std::printf("  loading: fresh request finished %d after %d iterations, loading one finished %d, hits %llu, scheduled %d\n",
+                    int(ss.res[q]->finished), iters, int(ss.res[a]->finished), (unsigned long long)eng.stats().store_hits,
+                    model.steps - steps_before);
         ++bad;
       }
+      gate = true;
+      if (!ss.run(a)) throw std::runtime_error("the loading request never finished");
+      if (!ss.right(a, ctx) || !ss.right(q, ctx) || *ss.cached[a] != 12 * page) {
+        std::printf("  loading: outputs right %d %d, cached %d\n", int(ss.right(a, ctx)), int(ss.right(q, ctx)), *ss.cached[a]);
+        ++bad;
+      }
+      std::printf("%-30s fresh request done in %d iterations while a read was out: %s\n", "loading does not block", iters,
+                  bad ? "BAD" : "ok");
+    } else {
+      for (int i = 0; i < 20; ++i) eng.iterate();
+      eng.abort(ss.ids[a]);
+      for (int i = 0; i < 5; ++i) eng.iterate();
+      if (!ss.res[a]->finished || ss.res[a]->reason != FinishReason::Abort || eng.stats().snapshot_io < 1 ||
+          eng.stats().store_hits != s1.store_hits + 1) {
+        std::printf("  abort while loading: finished %d, I/Os %d, hits %llu\n", int(ss.res[a]->finished),
+                    eng.stats().snapshot_io, (unsigned long long)eng.stats().store_hits);
+        ++bad;
+      }
+      gate = true;
+      if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("the read never finished");
+      const size_t b = ss.submit(again, 3);
+      if (!ss.run(b)) throw std::runtime_error("the second request never finished");
+      const auto s2 = eng.stats();
+      if (!ss.right(b, ctx) || *ss.cached[b] != 12 * page || s2.store_hits != s1.store_hits + 1 || s2.free_snapshots != 3 ||
+          s2.free_pages != s2.total_pages) {
+        std::printf("  abort while loading: second request cached %d, hits %llu, %d RAM snapshots unreferenced, pages %d/%d\n",
+                    *ss.cached[b], (unsigned long long)s2.store_hits, s2.free_snapshots, s2.free_pages, s2.total_pages);
+        ++bad;
+      }
+      std::printf("%-30s the abandoned read's pages and snapshot were cached and served the next request: %s\n",
+                  "abort while loading", bad ? "BAD" : "ok");
     }
-    if (!corrupt && (cached[a] != 192 || s3.disk_read_bytes == 0)) {
-      std::printf("  blocking: %d cached tokens, %llu bytes read\n", cached[a], (unsigned long long)s3.disk_read_bytes);
-      ++bad;
-    }
-    if (corrupt && (cached[a] != 0 || s3.disk_read_bytes != 0)) {
-      std::printf("  corrupt: %d cached tokens counted, %llu bytes read\n", cached[a], (unsigned long long)s3.disk_read_bytes);
-      ++bad;
-    }
-    // Afterwards: with the tier off (corrupt) nothing more is spilled; with it on, the engine still works.
-    const auto sp = eng.stats().spills;
-    for (int k = 10; k < 16; ++k) {
-      const size_t i = submit(distinct_prompt(k, 195), 2);
-      if (!drive(eng, [&] { return res[i]->finished; })) throw std::runtime_error("phase 3 timed out");
-      FinishReason why;
-      if (res[i]->tokens != reference(prompts[i], 2, 64 * 16, why)) ++bad;
-    }
-    drive(eng, [&] { return eng.stats().snapshot_io == 0; });
-    if (corrupt ? eng.stats().spills != sp : eng.stats().spills == sp) {
-      std::printf("  %s: spills %llu -> %llu\n", corrupt ? "corrupt" : "blocking", (unsigned long long)sp,
-                  (unsigned long long)eng.stats().spills);
-      ++bad;
-    }
-    std::printf("%-26s fresh request done in %d iterations while a read was out; spills %llu, disk hits %llu, read %.1f MB: %s\n",
-                corrupt ? "disk corrupted" : "loading does not block", iters, (unsigned long long)eng.stats().spills,
-                (unsigned long long)eng.stats().disk_hits, double(eng.stats().disk_read_bytes) / 1e6, bad ? "BAD" : "ok");
   } catch (const std::exception& e) {
-    std::printf("  blocking: exception: %s\n", e.what());
+    std::printf("  loading: exception: %s\n", e.what());
     ++bad;
   }
   return bad;
 }
 
-// A request aborted while its snapshot is being read: the read finishes into its RAM slot, which is then cached (not
-// freed under the read, not leaked), and the next request with that prefix is served from it.
-int abort_loading_test(const std::string& dir) {
-  int bad = 0;
-  std::atomic<bool> gate{false};
-  FakeModel model(4, 64, 1024, 16, 128, 2, 3, 0);
-  EngineConfig ec;
-  ec.max_batch_tokens = 128;
-  ec.snapshot_dir = dir;
-  ec.disk_snapshots = 16;
-  ec.io_hook = [&](bool write) {
-    for (int i = 0; i < 5000 && !write && !gate; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  };
-  struct Open {
-    std::atomic<bool>& g;
-    ~Open() { g = true; }
-  } opener{gate};
-  try {
-    Engine eng(model, ec, false);
-    Result r[3];
-    int cached[3] = {0, 0, 0};
-    uint64_t id[3] = {0, 0, 0};
-    const auto submit = [&](int i, std::vector<int32_t> p) {
-      GenRequest q;
-      q.prompt = std::move(p);
-      q.max_tokens = 3;
-      q.sampling.temperature = 0.0f;
-      id[i] = eng.submit(std::move(q), [&r, &cached, i](GenOutput&& o) {
-        r[i].tokens.insert(r[i].tokens.end(), o.tokens.begin(), o.tokens.end());
-        if (o.finished) {
-          r[i].finished = true;
-          r[i].reason = o.reason;
-          cached[i] = o.cached_tokens;
-        }
-      });
-    };
-    gate = true;
-    for (int k = 1; k <= 6; ++k) {
-      GenRequest q;
-      q.prompt = distinct_prompt(k, 195);
-      q.max_tokens = 1;
-      q.sampling.temperature = 0.0f;
-      bool fin = false;
-      eng.submit(std::move(q), [&fin](GenOutput&& o) { fin |= o.finished; });
-      if (!drive(eng, [&] { return fin; }) || !drive(eng, [&] { return eng.stats().snapshot_io == 0; }))
-        throw std::runtime_error("setup timed out");
-    }
-    gate = false;
-    std::vector<int32_t> again = distinct_prompt(1, 195);
-    again.push_back(5);
-    submit(0, again);
-    for (int i = 0; i < 20; ++i) eng.iterate();
-    const auto s1 = eng.stats();
-    eng.abort(id[0]);
-    for (int i = 0; i < 5; ++i) eng.iterate();
-    if (s1.disk_hits == 0 || !r[0].finished || r[0].reason != FinishReason::Abort || eng.stats().running != 0 ||
-        eng.stats().snapshot_io < 1) {  // (the read, and a spill queued behind it)
-      std::printf("  abort while loading: hits %llu, finished %d, running %d, I/Os %d\n", (unsigned long long)s1.disk_hits,
-                  int(r[0].finished), eng.stats().running, eng.stats().snapshot_io);
-      ++bad;
-    }
-    gate = true;
-    if (!drive(eng, [&] { return eng.stats().snapshot_io == 0; })) throw std::runtime_error("the read never finished");
-    submit(1, again);
-    if (!drive(eng, [&] { return r[1].finished; })) throw std::runtime_error("the second request never finished");
-    const auto s2 = eng.stats();
-    FinishReason why;
-    if (r[1].tokens != reference(again, 3, 64 * 16, why) || cached[1] != 192 || s2.disk_hits != s1.disk_hits ||
-        s2.free_snapshots != 3 || s2.disk_read_bytes == 0) {
-      std::printf("  abort while loading: second request cached %d tokens, disk hits %llu -> %llu, %d RAM snapshots unreferenced\n",
-                  cached[1], (unsigned long long)s1.disk_hits, (unsigned long long)s2.disk_hits, s2.free_snapshots);
-      ++bad;
-    }
-    std::printf("%-26s the abandoned read's RAM slot was cached and served the next request: %s\n", "abort while loading",
-                bad ? "BAD" : "ok");
-  } catch (const std::exception& e) {
-    std::printf("  abort while loading: exception: %s\n", e.what());
-    ++bad;
-  }
-  return bad;
-}
-
-// The GLM pattern: 256-token pages, 3072-token prefill steps, 2 RAM snapshots, a prompt of 32791 tokens with decode
-// after it, then followers that share its first 32768 tokens. Every follower must resume at 32768: the snapshot at the
-// prompt's last boundary may not be lost to the saves (every 16 pages, rolling decode ones) made while spills are out.
-int glm_pattern_test(const std::string& dir, int write_ms, int step_ms) {
+// A long prompt with 256-token pages, 3072-token steps and 2 RAM snapshots, decode after it, then followers that share
+// its first 32768 tokens. Every follower must resume at 32768: the snapshot at the prompt's last boundary may not be
+// lost to the saves made while writes are out.
+int long_prompt_test(const std::string& dir, int write_ms, int step_ms) {
   int bad = 0;
   FakeModel model(4, 160, 1200, 256, 3072, 2, 2, 0);
-  EngineConfig ec;
+  EngineConfig ec = store_config(dir, "long");
   ec.max_batch_tokens = 3072;
-  ec.snapshot_dir = dir;
-  ec.disk_snapshots = 64;
   ec.io_hook = [write_ms](bool write) {
     if (write) std::this_thread::sleep_for(std::chrono::milliseconds(write_ms));
   };
@@ -752,68 +893,69 @@ int glm_pattern_test(const std::string& dir, int write_ms, int step_ms) {
     for (int i = 1; i <= 4; ++i) {
       FinishReason why;
       if (cached[i] != 32768 || r[i].tokens != reference(prompts[size_t(i)], 2, 160 * 256, why)) {
-        std::printf("  glm pattern: follower %d resumed at %d\n", i, cached[i]);
+        std::printf("  long prompt: follower %d resumed at %d\n", i, cached[i]);
         ++bad;
       }
     }
-    const auto st = eng.stats();
-    std::printf("%-26s write %d ms, step %d ms: followers resumed at %d %d %d %d, spills %llu, disk hits %llu: %s\n",
-                "GLM save pattern", write_ms, step_ms, cached[1], cached[2], cached[3], cached[4],
-                (unsigned long long)st.spills, (unsigned long long)st.disk_hits, bad ? "BAD" : "ok");
+    std::printf("%-30s write %d ms, step %d ms: followers resumed at %d %d %d %d: %s\n", "long prompt, 2 RAM snapshots",
+                write_ms, step_ms, cached[1], cached[2], cached[3], cached[4], bad ? "BAD" : "ok");
   } catch (const std::exception& e) {
-    std::printf("  glm pattern: exception: %s\n", e.what());
+    std::printf("  long prompt: exception: %s\n", e.what());
     ++bad;
   }
   return bad;
 }
 
-int disk_tests(uint64_t seed, int n_req, const std::string& base_dir) {
+int store_tests(uint64_t seed, int n_req, const std::string& base_dir) {
   char tmpl[512];
-  std::snprintf(tmpl, sizeof tmpl, "%s/snap-disk-test-XXXXXX", base_dir.c_str());
+  std::snprintf(tmpl, sizeof tmpl, "%s/prefix-store-test-XXXXXX", base_dir.c_str());
   if (!mkdtemp(tmpl)) {
     std::printf("mkdtemp(%s): %s\n", tmpl, std::strerror(errno));
     return 1;
   }
-  const std::string dir = tmpl;
+  const std::string root = tmpl;
+  int n = 0;
+  const auto fresh = [&] {
+    const std::string d = root + "/" + std::to_string(n++);
+    std::filesystem::create_directories(d);
+    return d;
+  };
   int bad = 0;
   const Workload w = make_workload(seed, std::max(n_req, 120), 12, 16);
   const int plenty = 4000;  // never short of RAM snapshots
-  const Run unlimited = run_workload(w, plenty, "", 0);
-  bad += check_run("unlimited RAM", w, unlimited, nullptr, plenty, false, 0);
-  // The tier set up but not used must be today's behaviour bit for bit: same steps, same cache hits.
-  const Run off_dir = run_workload(w, plenty, dir, 0);
-  const Run idle_disk = run_workload(w, plenty, dir, 64);
-  bad += check_run("dir without slots", w, off_dir, &unlimited, plenty, false, 0);
-  bad += check_run("disk, RAM never short", w, idle_disk, &unlimited, plenty, false, 64);
-  for (const Run* r : {&off_dir, &idle_disk})
-    if (r->steps != unlimited.steps || r->restores != unlimited.restores || r->saves != unlimited.saves ||
-        r->st.cached_tokens != unlimited.st.cached_tokens) {
-      std::printf("  not the same run as without the tier\n");
-      ++bad;
-    }
-  const Run ram_only = run_workload(w, 3, "", 0);
-  bad += check_run("3 RAM, no disk", w, ram_only, &unlimited, 3, false, 0);
-  const Run few = run_workload(w, 3, dir, 200);
-  bad += check_run("3 RAM, 200 disk", w, few, &unlimited, 3, true, 200);
+  const Run unlimited = run_workload(w, plenty, "");
+  bad += check_run("unlimited RAM, no store", w, unlimited, nullptr, plenty, false);
+  // The store with RAM never short: the same steps and cache hits as without it.
+  const Run idle = run_workload(w, plenty, fresh());
+  bad += check_run("store, RAM never short", w, idle, &unlimited, plenty, false);
+  if (idle.steps != unlimited.steps || idle.restores != unlimited.restores || idle.saves != unlimited.saves ||
+      idle.st.cached_tokens != unlimited.st.cached_tokens) {
+    std::printf("  not the same run as without the store\n");
+    ++bad;
+  }
+  const Run ram_only = run_workload(w, 3, "");
+  bad += check_run("3 RAM, no store", w, ram_only, &unlimited, 3, false);
+  const Run few = run_workload(w, 3, fresh());
+  bad += check_run("3 RAM, store", w, few, &unlimited, 3, true);
   if (few.st.cached_tokens <= ram_only.st.cached_tokens) {
-    std::printf("  the disk tier added no cache hits (%llu vs %llu cached tokens)\n", (unsigned long long)few.st.cached_tokens,
+    std::printf("  the store added no cache hits (%llu vs %llu cached tokens)\n", (unsigned long long)few.st.cached_tokens,
                 (unsigned long long)ram_only.st.cached_tokens);
     ++bad;
   }
-  const Run tiny = run_workload(w, 3, dir, 10);  // disk slots evicted too
-  bad += check_run("3 RAM, 10 disk", w, tiny, &unlimited, 3, true, 10);
-  const Run two = run_workload(w, 2, dir, 64, 0, 0, 200);
-  bad += check_run("2 RAM, 64 disk", w, two, &unlimited, 2, true, 64);
-  const Run spec = run_workload(w, 3, dir, 200, 4);
-  bad += check_run("3 RAM, 200 disk, spec 4", w, spec, nullptr, 3, true, 200);
-  const Run aborts = run_workload(w, 3, dir, 64, 0, 3, 300);  // aborts while reads are out
-  bad += check_run("3 RAM, 64 disk, aborts", w, aborts, nullptr, 3, true, 64);
-  bad += blocking_tests(dir, false);
-  bad += blocking_tests(dir, true);
-  bad += abort_loading_test(dir);
-  bad += glm_pattern_test(dir, 20, 5);
-  bad += glm_pattern_test(dir, 5, 5);
-  ::rmdir(dir.c_str());
+  const Run two = run_workload(w, 2, fresh(), 0, 0, 200);
+  bad += check_run("2 RAM, store, slow reads", w, two, &unlimited, 2, true);
+  const Run spec = run_workload(w, 3, fresh(), 4);
+  bad += check_run("3 RAM, store, spec 4", w, spec, nullptr, 3, true);
+  const Run aborts = run_workload(w, 3, fresh(), 0, 3, 300);  // aborts while reads are out
+  bad += check_run("3 RAM, store, aborts", w, aborts, nullptr, 3, false);
+  bad += restart_tests(fresh());
+  bad += sweep_tests(fresh());
+  bad += loading_tests(fresh(), false);
+  bad += loading_tests(fresh(), true);
+  bad += long_prompt_test(fresh(), 20, 5);
+  bad += long_prompt_test(fresh(), 5, 5);
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
   return bad;
 }
 
@@ -912,10 +1054,18 @@ int main(int argc, char** argv) {
   int n_req = 300;
   uint64_t seed = 1;
   std::string disk_dir = "/tmp";
+  bool only_store = false;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--requests") && i + 1 < argc) n_req = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
     else if (!std::strcmp(argv[i], "--disk-dir") && i + 1 < argc) disk_dir = argv[++i];
+    else if (!std::strcmp(argv[i], "--only-store")) only_store = true;
+  }
+  if (only_store) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    const int f = store_tests(seed, n_req, disk_dir);
+    std::printf(f ? "%d FAILURES\n" : "all ok\n", f);
+    return f ? 1 : 0;
   }
   int failures = 0;
   // Configurations: (slots, pages per seq, pool pages, page tokens, step tokens, batch budget).
@@ -1116,7 +1266,7 @@ int main(int argc, char** argv) {
     }
     failures += bad;
   }
-  failures += disk_tests(seed, n_req, disk_dir);
+  failures += store_tests(seed, n_req, disk_dir);
   failures += metrics_test();
   // A 2000-token prompt (64-token steps: ~32 steps of prefill), then a 20-token one a step later.
   // Shortest-first and the threshold let the short one finish within a few steps; FCFS queues it behind

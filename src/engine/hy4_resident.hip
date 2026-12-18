@@ -868,6 +868,11 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
 }
 
 Hy4ResidentModel::~Hy4ResidentModel() {
+  for (int kc = 0; kc < 2; ++kc)
+    if (io_st_[kc]) {
+      rt::DeviceGuard g(card_[kc].dev);
+      (void)hipStreamDestroy(io_st_[kc]);
+    }
   if (cache_) {  // its threads first: they read the cards' histograms and fill their slots
     {
       std::lock_guard lk(cache_->mu);
@@ -917,6 +922,49 @@ Hy4ResidentModel::~Hy4ResidentModel() {
     }
     for (hipEvent_t e : {f.handoff, f.saved, f.consumed, f.done})
       if (e) (void)hipEventDestroy(e);
+  }
+}
+
+size_t Hy4ResidentModel::page_bytes() const {
+  const size_t rows = size_t(k::kHy4PageRows) * k::kHy4Row * 2, pooled = size_t(k::kHy4PageRows) / c_.idx_pool * c_.idx_dim * 2;
+  size_t n = 0;
+  for (int L = 0; L < c_.n_layers; ++L)
+    if (c_.is_sparse(L)) n += rows + pooled;
+  return n;
+}
+
+// Full cache pages no step writes, or pages no step reads yet (step.hpp): copies beside the steps.
+void Hy4ResidentModel::copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) {
+  const size_t rows = size_t(k::kHy4PageRows) * k::kHy4Row * 2, pooled = size_t(k::kHy4PageRows) / c_.idx_pool * c_.idx_dim * 2;
+  for (int kc = 0; kc < 2; ++kc)
+    if (!io_st_[kc]) {
+      rt::DeviceGuard g(card_[kc].dev);
+      UH_CHECK(hipStreamCreateWithFlags(&io_st_[kc], hipStreamNonBlocking));
+    }
+  for (size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i] < 0 || pages[i] >= geo_.num_pages) throw std::runtime_error("hy4: copy of a bad page");
+    const size_t p = size_t(pages[i]);
+    uint8_t* h = host[i];
+    for (int L = 0; L < c_.n_layers; ++L) {
+      if (!c_.is_sparse(L)) continue;
+      bool done = false;
+      for (int kc = 0; kc < 2 && !(to_host && done); ++kc)
+        for (const model::Hy4Cache& ca : card_[kc].cache) {
+          if (ca.layer != L) continue;
+          rt::DeviceGuard g(card_[kc].dev);
+          uint8_t* r = ca.rows.as<uint8_t>() + p * rows;
+          uint8_t* q = ca.pooled.as<uint8_t>() + p * pooled;
+          UH_CHECK(hipMemcpyAsync(to_host ? h : r, to_host ? r : h, rows, hipMemcpyDefault, io_st_[kc]));
+          UH_CHECK(hipMemcpyAsync(to_host ? h + rows : q, to_host ? q : h + rows, pooled, hipMemcpyDefault, io_st_[kc]));
+          done = true;
+        }
+      if (!done) throw std::runtime_error("hy4: no card holds sparse layer " + std::to_string(L));
+      h += rows + pooled;
+    }
+  }
+  for (int kc = 0; kc < 2; ++kc) {
+    rt::DeviceGuard g(card_[kc].dev);
+    UH_CHECK(hipStreamSynchronize(io_st_[kc]));
   }
 }
 

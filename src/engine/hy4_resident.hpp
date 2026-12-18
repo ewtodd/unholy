@@ -127,6 +127,10 @@ class Hy4ResidentModel final : public StepModel {
   int max_inflight() const override { return 2; }
   int num_snapshots() const override { return snapshots_; }
   void snapshot_host(int id, std::vector<std::pair<uint8_t*, size_t>>& segs) const override;
+  // The prefix store: a page is each sparse layer's rows and pooled keys of the page, in layer order, from the card
+  // holding the layer (TP2: the first; copied in to every card holding it), on a stream of each card's own.
+  size_t page_bytes() const override;
+  void copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) override;
   bool whole_image_blocks() const override { return false; }
   int draft_block() const override { return dfly_ ? model::kHy4DraftTokens : 0; }
   int max_verify() const override { return dfly_ ? model::kHy4DraftRows : 0; }
@@ -225,6 +229,7 @@ class Hy4ResidentModel final : public StepModel {
   void submit_tp2(const StepInput& in, Flight& f, const model::Hy4Batch& b, bool mrope, bool tables, uint64_t ticket);
   struct Cache;
   std::unique_ptr<Cache> cache_;
+  hipStream_t io_st_[2] = {nullptr, nullptr};  // copy_pages' (the engine's I/O thread)
   void publish_cache_swaps(int kc, uint64_t ticket);
   void publish_cache_swaps_tp2(uint64_t ticket);
 };

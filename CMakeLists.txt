@@ -76,6 +76,7 @@ target_link_libraries(unholy-hy4-preprocess PRIVATE unholy_vision)
 # Scheduler / sampler: host-only, tested against a fake model.
 add_library(unholy_sched STATIC
   src/engine/engine.cpp
+  src/engine/prefix_store.cpp
   src/engine/sampler.cpp
   src/engine/expert_cache.cpp
 )

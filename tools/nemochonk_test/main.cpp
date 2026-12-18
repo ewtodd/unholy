@@ -17,6 +17,12 @@
 // the encoder (rows compared with the oracle's image_rows.bin, and the oracle's against its -fp32 twin's when that run
 // exists); the rows go into the steps (KL and --spec runs).
 //
+// --roundtrip B [--mtp]: the prefix store's copies instead. The oracle's ids to the page boundary B in slot 0 (its state
+// saved into snapshot 0 there); those pages and that snapshot copied out (copy_pages, snapshot_host, as the store writes
+// them) and into slot 1's own pages and snapshot 1 (as the store reads them back); then the rest of the sequence, chunk
+// for chunk, in slot 0 as it is and in slot 1 restored from snapshot 1. The logits must be bit-identical. --mtp: with the
+// MTP layer's caches allocated (and copied), as when serving with drafts.
+//
 // --bench N: a timing run instead, as serving steps it: the first N of the oracle's ids file as prefill chunks of
 // --chunk tokens with logits for each chunk's last row only (prefill tok/s per chunk), then --decode greedy
 // one-token steps (ms per token). No comparison.
@@ -84,7 +90,8 @@ struct Row {  // log-softmax helpers over one row
 int main(int argc, char** argv) {
   std::string model_dir = "/scratch/models/nemochonk-nano-95b-a7b-preview", oracle, out_path,
               shortlist = "data/nemochonk_draft_shortlist.txt", images;
-  int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0, spec = 0;
+  int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0, spec = 0, roundtrip = 0;
+  bool mtp = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -100,6 +107,8 @@ int main(int argc, char** argv) {
     else if (a == "--out") out_path = next();
     else if (a == "--bench") bench = std::stoi(next());
     else if (a == "--spec") spec = std::stoi(next());
+    else if (a == "--roundtrip") roundtrip = std::stoi(next());
+    else if (a == "--mtp") mtp = true;
     else if (a == "--shortlist") shortlist = next();  // "": the full head
     else if (a == "--images") images = next();
     else {
@@ -128,8 +137,12 @@ int main(int argc, char** argv) {
     engine::NemoChonkGeometry geo;
     geo.max_tokens = chunk;
     geo.max_logit_rows = bench > 0 || spec > 0 ? 8 : chunk;
-    geo.mtp_drafts = spec > 0 ? 3 : 0;
-    if (spec > 0) geo.draft_shortlist = shortlist;
+    geo.mtp_drafts = spec > 0 || mtp ? 3 : 0;
+    if (spec > 0 || mtp) geo.draft_shortlist = shortlist;
+    if (roundtrip > 0) {
+      slots = 2;
+      geo.snapshots = 2;
+    }
     geo.max_slots = slots;
     geo.page_tokens = 64;
     geo.max_seq = (S + (bench > 0 ? decode : 0) + (spec > 0 ? spec + 8 : 0) + 63) / 64 * 64;
@@ -323,6 +336,126 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count() * 1e3 / decode,
                     decode, P);
       return 0;
+    }
+    if (roundtrip > 0) {
+      const int pt = geo.page_tokens, nb = roundtrip / pt;
+      std::vector<float> step;
+      if (roundtrip % pt || roundtrip >= P) throw std::runtime_error("--roundtrip: a page boundary before the decode");
+      const auto chunk_in = [&](int sl, int s0, int n) {
+        engine::StepInput in;
+        in.chunks.push_back({sl, s0, n, 0});
+        for (int i = 0; i < n; ++i) {
+          in.ids.push_back(ids[size_t(s0 + i)]);
+          in.pos.push_back(s0 + i);
+          in.logit_rows.push_back(i);
+        }
+        return in;
+      };
+      for (int s0 = 0; s0 < roundtrip; s0 += chunk) {  // slot 0 to the boundary, saving its state there
+        const int n = std::min(chunk, roundtrip - s0);
+        engine::StepInput in = chunk_in(0, s0, n);
+        if (s0 + n == roundtrip) in.save.push_back({0, 0});
+        m.step(in, step);
+      }
+      const size_t pb = m.page_bytes(), pbuf = (pb + 4095) / 4096 * 4096;
+      if (pb == 0) throw std::runtime_error("the model cannot copy its pages");
+      uint8_t* buf = static_cast<uint8_t*>(std::aligned_alloc(4096, pbuf * size_t(nb)));
+      std::vector<int32_t> src(static_cast<size_t>(nb)), dst(static_cast<size_t>(nb));
+      std::vector<uint8_t*> host(static_cast<size_t>(nb));
+      for (int i = 0; i < nb; ++i) {
+        src[size_t(i)] = tables[size_t(i)];
+        dst[size_t(i)] = tables[size_t(pps + i)];
+        host[size_t(i)] = buf + size_t(i) * pbuf;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      m.copy_pages(true, src, host);
+      const double t_out = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      m.copy_pages(false, dst, host);
+      const double t_in = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() - t_out;
+      std::vector<std::pair<uint8_t*, size_t>> s0segs, s1segs;
+      m.snapshot_host(0, s0segs);
+      m.snapshot_host(1, s1segs);
+      if (s0segs.size() != s1segs.size()) throw std::runtime_error("snapshot segments");
+      for (size_t k = 0; k < s0segs.size(); ++k) std::memcpy(s1segs[k].first, s0segs[k].first, s0segs[k].second);
+      std::free(buf);
+      // UNHOLY_ROUNDTRIP_SAME=1: the second pass in slot 0 again, restored from snapshot 0 over its own pages (the RAM
+      // prefix cache's path, no copies), to tell a restore problem from a copy problem.
+      const bool same = std::getenv("UNHOLY_ROUNDTRIP_SAME") != nullptr;
+      // UNHOLY_ROUNDTRIP_FRESH=1: the second pass computes the whole sequence from position 0 (no snapshot, no copies), in
+      // slot 1 or (SAME) slot 0 again: whether two passes compute the same at all.
+      const bool fresh = std::getenv("UNHOLY_ROUNDTRIP_FRESH") != nullptr;
+      std::vector<float> l[2];
+      for (int pass = 0; pass < 2; ++pass) {  // the rest, chunk for chunk, in each slot
+        const int sl = same ? 0 : pass;
+        if (pass == 1 && fresh)  // the whole sequence again from position 0 in that slot (after the first pass)
+          for (int s0 = 0; s0 < roundtrip; s0 += chunk) {
+            engine::StepInput in = chunk_in(sl, s0, std::min(chunk, roundtrip - s0));
+            m.step(in, step);
+          }
+        bool first = true;
+        const auto go = [&](int s0, int n) {
+          engine::StepInput in = chunk_in(sl, s0, n);
+          if (pass == 1 && first && !fresh) in.restore.push_back({sl, sl});
+          first = false;
+          m.step(in, step);
+          l[pass].insert(l[pass].end(), step.begin(), step.end());
+        };
+        for (int s0 = roundtrip; s0 < P; s0 += chunk) go(s0, std::min(chunk, P - s0));
+        for (int t = P; t < S; ++t) go(t, 1);
+      }
+      size_t differ = 0;
+      float maxd = 0;
+      for (size_t i = 0; i < l[0].size(); ++i)
+        if (std::memcmp(&l[0][i], &l[1][i], 4) != 0) ++differ, maxd = std::max(maxd, std::fabs(l[0][i] - l[1][i]));
+      std::printf("roundtrip at %d (%d pages of %.2f MB: out %.3f s, in %.3f s; snapshot %.1f MB): %zu logits after it, "
+                  "%zu differ (max %.3g): %s\n",
+                  roundtrip, nb, double(pb) / 1e6, t_out, t_in, double(s0segs.empty() ? 0 : s0segs[0].second) / 1e6,
+                  l[0].size(), differ, double(maxd), differ == 0 && l[0].size() == l[1].size() ? "bit-identical" : "DIFFERENT");
+      if (differ) {  // how far apart: KL of the second pass's distributions from the first's, per position
+        const size_t rows = l[0].size() / size_t(V);
+        double ksum = 0, kmax = 0;
+        int same_top = 0;
+        for (size_t r = 0; r < rows; ++r) {
+          Row ra, rb;
+          ra.of(l[0].data() + r * V, V);
+          rb.of(l[1].data() + r * V, V);
+          double kl = 0;
+          for (int v = 0; v < V; ++v) {
+            const double lpa = l[0][r * V + size_t(v)] - ra.lse, lpb = l[1][r * V + size_t(v)] - rb.lse;
+            kl += std::exp(lpa) * (lpa - lpb);
+          }
+          ksum += kl;
+          kmax = std::max(kmax, kl);
+          same_top += ra.arg == rb.arg;
+        }
+        std::printf("  between the passes: mean KL %.3e, max %.3e, top-1 agreement %.2f%% (%zu positions)\n",
+                    ksum / double(rows), kmax, 100.0 * same_top / double(rows), rows);
+        // Each pass against the oracle (its logits.bin rows for the positions after the boundary), when there is one.
+        std::ifstream orl(oracle + "/logits.bin", std::ios::binary);
+        orl.seekg(std::streamoff(size_t(roundtrip) * V * 4));
+        std::vector<float> ref(static_cast<size_t>(V));
+        double ko[2] = {0, 0};
+        int top[2] = {0, 0}, n = 0;
+        for (size_t r = 0; r < rows && orl.read(reinterpret_cast<char*>(ref.data()), std::streamsize(size_t(V) * 4)); ++r, ++n) {
+          Row ro;
+          ro.of(ref.data(), V);
+          for (int k = 0; k < 2; ++k) {
+            Row rp;
+            rp.of(l[k].data() + r * V, V);
+            double kl = 0;
+            for (int v = 0; v < V; ++v) {
+              const double lpa = ref[size_t(v)] - ro.lse, lpb = l[k][r * V + size_t(v)] - rp.lse;
+              kl += std::exp(lpa) * (lpa - lpb);
+            }
+            ko[k] += kl;
+            top[k] += ro.arg == rp.arg;
+          }
+        }
+        if (n > 0)
+          std::printf("  vs the oracle over %d positions: first pass KL %.3e (top-1 %.2f%%), second pass KL %.3e (top-1 %.2f%%)\n",
+                      n, ko[0] / n, 100.0 * top[0] / n, ko[1] / n, 100.0 * top[1] / n);
+      }
+      return differ == 0 ? 0 : 1;
     }
     std::ifstream orc(oracle + "/logits.bin", std::ios::binary);
     std::ofstream out;

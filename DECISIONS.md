@@ -2022,3 +2022,48 @@ So --tp2 stays off. The layer split is unchanged by the TP2 code (checked bit fo
 runs most (several streams, drafts) is the APU's cold experts; for one row, the launches. Either would have to move
 before TP2 could pay: fewer, fused kernels (the all-reduce folded into its neighbours, a 16-head attention that shares
 the key stream), and less work on the APU.
+
+## 2026-12-18 — DeepSeek-V4-Flash and GLM-5.3-Flash leave main
+
+The owner asked to reduce unholy to the two models in use, since the others can be restored from git. The tag
+`deepseek-glm-final` (b55eef5) keeps them; `tools/retired.sh` builds it (its flake pins the toolchain), checks it out,
+or copies their weights back from son-of-anton's cold storage (/cold, anton's tank/son-of-anton; SHA-256 of every file
+checked on both ends before the /scratch copies went). 0a2f0fe deleted their code, tools, data and docs (~29,600 lines)
+and the kernels only they used; the kept kernels lost the branches only they took. No behaviour change: 476 kernels
+compile to the same instructions, Hy4 flash's and NemoChonk Nano's logits are bit-identical to b55eef5's (Hy4: fp8 and
+NVFP4 experts, decode probe and code1024; NemoChonk: code1024, the two-image case, MTP drafts), and both units'
+command lines serve (/work/runs/2026-12-18-retire-check).
+
+## 2026-12-18 — A persistent prefix store
+
+The owner's ask (with the son-of-anton harness's design note on resuming sessions): prefixes should survive restarts,
+llm-mode switches and deploys, on a finite disk with entries aged out after about a month; RAM snapshots can go to disk
+at the end of a session. The old disk tier could not do this: it spilled snapshots only, into a file truncated at
+every start, and a snapshot is useless without its KV pages, which lived only in VRAM.
+
+What it is (engine/prefix_store.hpp, engine.cpp): as a request finishes, its pages up to its deepest saved boundary
+(and the snapshot there, and the one at its prompt's end) are written by the I/O thread, one file per page / snapshot
+named by the chained page hash the prefix cache uses; pages already stored are only touched (a file's mtime is its last
+use). A request's match runs over the pool, the RAM snapshots and the store together; what only the store has is read
+back into pool pages and a RAM slot while the request waits and the others run. Each page record carries its chain
+(hash, parent, index) and its tokens' keys, each snapshot a second hash of its boundary's tokens, both a payload
+checksum: a record that is not exactly what was asked for is removed and that prefix recomputed. The model copies its
+pages (StepModel::copy_pages) on its own streams beside the steps (only full cache pages, or pages no step reads yet).
+Decided with the owner: entries keyed by the checkpoint, the cache layout and the flags that change cached values (Hy4's
+expert formats), not by the build or the expert placement (their differences are at the noise level); 150 GB per
+instance, least recently used first; 30 days unused, gone. It replaces the spill file. With the store, a prefill save
+supersedes the same request's previous one, and a RAM snapshot that loses nothing (superseded, or stored) is dropped
+first, otherwise the least recently used.
+
+Checked:
+- unholy-sched-test (fake model whose restores check the pages they continue over): workloads with 2-3 RAM snapshots
+  (7x the cached tokens of RAM alone, same outputs), a fresh engine and model resuming from the store, another key
+  reading nothing, a damaged record recomputed and removed, age and budget sweeps, reads that do not block others,
+  aborts while loading, a 32k prompt's followers resuming at 32768 with 2 RAM snapshots, requests running at shutdown.
+- NemoChonk Nano (unholy-nemochonk-test --roundtrip: pages and snapshot copied out and into another slot's pages):
+  bit-identical at 1032 tokens. At 4096 the copies are as close as two identical runs are to each other: NemoChonk is
+  not deterministic past 2048 positions (KL ~5e-3 between identical runs, each as close to the oracle), likely its
+  top-k's tie-breaking through atomics; below 2048 every run is bit-identical, also in a reused slot.
+- Served (tools/box/store-check.sh, drafts off): Hy4 flash's turns resumed from disk after a restart are bit-identical to
+  the same turns resumed from memory and to them computed (49k-token prompt: 1.65 s to the first token from disk, 0.7 GB
+  read, against 49 s); NemoChonk Nano resumed a 48k-token prompt from disk in 0.82 s against 36 s.

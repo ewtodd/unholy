@@ -42,11 +42,11 @@ Production geometry, written with the CLI's own flag names:
 - `hy4`: `--model /scratch/models/hy4-flash-fp8 --apu-experts-gguf
   /scratch/models/hy4-flash-angelslim/Hy4-flash-SPARK-4Bit.gguf --expert-cache 32 --kv-tokens 1048576
   --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048 --spec-drafts 5 --prefix-snapshots 64
-  --snapshot-dir /work/unholy-snapshots/hy4 --disk-snapshots 256
+  --snapshot-dir /work/unholy-snapshots/hy4 --cache-gb 150 --cache-days 30
   --routing-log /work/unholy-snapshots/hy4/routing-log.txt --port 8270`.
 - `nemochonk` (`HIP_VISIBLE_DEVICES=2`): `--model /scratch/models/nemochonk-nano-95b-a7b-preview
   --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 4096 --prefix-snapshots 32
-  --spec-drafts 3 --port 8280`.
+  --spec-drafts 3 --snapshot-dir /work/unholy-snapshots/nemochonk --cache-gb 150 --cache-days 30 --port 8280`.
 
 For development, run the built binary with the same model flags on port 8300 (`tools/box/serve.sh`).
 `unholy serve` with no arguments lists every flag; `--max-slots`, `--max-seq` and `--num-pages` are the
@@ -124,6 +124,9 @@ encoder; KL at the oracle's noise floor for text and images.
 
 ### Open items
 
-- [ ] The disk tier for its prefix snapshots (`--disk-snapshots` does nothing for it yet).
+- [x] Prefixes on disk: the persistent prefix store (2026-12-18), for both models.
+- [ ] Not deterministic past 2048 positions (where the indexer's top-k selects): two identical computations differ at
+      KL ~5e-3 (top-1 98%), each as close to the oracle as the other; below 2048 runs are bit-identical
+      (`unholy-nemochonk-test --roundtrip`). Likely the top-k's tie-breaking through atomics.
 - [ ] Decode: fp8 storage of the MXFP8 linears. Prefill: the wide residual's write and read in one kernel,
       attention over the key union of neighbouring rows at long contexts.

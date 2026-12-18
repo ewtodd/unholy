@@ -117,6 +117,16 @@ class StepModel {
   // The pinned host regions holding snapshot `id`, in a fixed order, each 4096-byte aligned and a multiple of 4096
   // long (the engine moves them to and from disk). None: the snapshots cannot go to disk.
   virtual void snapshot_host(int id, std::vector<std::pair<uint8_t*, size_t>>& segs) const { (void)id, (void)segs; }
+  // The persistent prefix store (engine/prefix_store.hpp): a physical page's paged state on every device as
+  // page_bytes() bytes of host memory (0: pages cannot be stored). copy_pages copies pages[i] to or from host[i]
+  // (4096-byte aligned, page_bytes() rounded up to 4096) and returns when done. It runs on the engine's I/O thread
+  // while steps run, so it uses its own streams and touches only the pages it is given: full pages of the cache,
+  // which no step writes again (to the host), or pages taken for a sequence that is not scheduled until they are in
+  // (from the host).
+  virtual size_t page_bytes() const { return 0; }
+  virtual void copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) {
+    (void)to_host, (void)pages, (void)host;
+  }
   virtual int draft_block() const { return 0; }    // tokens one draft proposes; 0: no drafter
   virtual int max_verify() const { return 0; }     // longest verify chunk (1 + drafts) backups cover
   virtual bool whole_image_blocks() const { return true; }  // see ImageRows

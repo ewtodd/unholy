@@ -62,6 +62,11 @@ class NemoChonkModel : public StepModel {
   void draft(const std::vector<RingRestore>& restore, const std::vector<DraftReq>& reqs, std::vector<int32_t>& tokens,
              std::vector<float>& conf) override;
   size_t snapshot_bytes() const { return snap_bytes_; }
+  // The prefix store: snapshots in pinned host memory (one segment each, padded to 4096 bytes); a page is each attention
+  // layer's (and the MTP layer's) K / V rows and indexer keys of the page, copied on a stream of its own.
+  void snapshot_host(int id, std::vector<std::pair<uint8_t*, size_t>>& segs) const override;
+  size_t page_bytes() const override;
+  void copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) override;
   void set_block_tables(const std::vector<int32_t>& tables) override;
   uint64_t submit(const StepInput& in) override;
   void wait(uint64_t ticket, std::vector<float>& logits) override;
@@ -143,8 +148,9 @@ class NemoChonkModel : public StepModel {
   // per-slot state and caches
   std::vector<rt::DeviceBuffer> conv_state_, gdp_state_, kv_pool_, idx_pool_;
   rt::DeviceBuffer tables_;
-  rt::DeviceBuffer snaps_;  // [snapshots][per GDP layer: conv state, recurrent state]
-  size_t snap_bytes_ = 0;
+  uint8_t* snaps_ = nullptr;  // pinned host [snapshots][snap_stride_]: per GDP layer, conv state, recurrent state
+  size_t snap_bytes_ = 0, snap_stride_ = 0;
+  hipStream_t io_st_ = nullptr;  // copy_pages' (the engine's I/O thread)
   static constexpr int kIdxRows = 64;  // the indexer's scores buffer holds at least this many rows of max_seq
   size_t scores_elems_ = 0;
 

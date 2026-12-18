@@ -156,7 +156,8 @@ Prefix caching is a radix tree over 256-token pages. A cached prefix is only res
 the fixed state at its boundary, so the tree stores **state snapshots** (window rings +
 carries, ~6 MB) at chosen boundaries — end of prompt, turn boundaries, every N pages — the
 way sglang/vLLM cache hybrid (Mamba/GDN) models. Snapshots can live in host memory and be
-uploaded on a hit.
+uploaded on a hit. (2026-12-18: finished requests' pages and snapshots also go to a persistent prefix store on disk,
+engine/prefix_store.hpp, so prefixes outlive the process.)
 
 ### Scheduler
 

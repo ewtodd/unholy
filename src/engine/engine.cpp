@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -54,10 +55,17 @@ struct Engine::Seq {
   int registered = 0;            // leading pages entered in the cache (or found there)
   int done_pos = 0;              // positions whose steps have completed
   int restore = -1;              // snapshot to load into the slot with the next chunk
-  bool loading = false;          // its restore snapshot is being read from disk (load_id): not scheduled until done
-  int load_dslot = -1;           // the disk slot it reads (a reference on it), once matched
-  uint64_t load_id = 0, load_hash = 0;
-  bool cached_by_load = false;   // its first admission counted the disk prefix as cached tokens
+  bool loading = false;          // its prefix is being read from the store (load_id): not scheduled until done
+  bool load_pending = false;     // match_prefix planned that read (load_job); admission starts it
+  IoJob load_job;
+  uint64_t load_id = 0;
+  bool cached_by_load = false;   // its first admission counted the stored prefix as cached tokens
+  int saved_pages = 0;           // its deepest boundary with a snapshot (saved or matched), in pages: what persist() writes
+  uint64_t saved_hash = 0;
+  int cut_pages = 0;             // the prompt's last boundary, once saved (persist() writes it too)
+  uint64_t cut_hash = 0;
+  int prefill_prev = -1;         // its last prefill save short of that boundary, superseded by the next
+  uint64_t prefill_prev_hash = 0;
   bool waiting_slot = false;       // its save at the prompt's last boundary waits for a RAM slot (since slot_wait)
   std::chrono::steady_clock::time_point slot_wait;
   int cut = 0;                   // the prompt's last page boundary: a prefill chunk ends there to save state
@@ -93,7 +101,7 @@ Engine::Engine(StepModel& model, EngineConfig cfg, bool start) : model_(model), 
     snap_info_.resize(size_t(model_.num_snapshots()));
     for (int s = model_.num_snapshots() - 1; s >= 0; --s) free_snaps_.push_back(s);
   }
-  if (cache_on_) init_disk();
+  if (cache_on_) init_store();
   slots_ = model_.max_slots();
   if (cfg_.max_running > 0) slots_ = std::min(slots_, cfg_.max_running);
   for (int s = slots_ - 1; s >= 0; --s) free_slots_.push_back(s);
@@ -101,7 +109,7 @@ Engine::Engine(StepModel& model, EngineConfig cfg, bool start) : model_(model), 
   tables_.assign(size_t(model_.max_slots()) * model_.max_pages_per_seq(), 0);
   stats_.total_pages = stats_.free_pages = model_.num_pages();
   stats_.slots = slots_;
-  stats_.disk_slots = disk_on_ ? cfg_.disk_snapshots : 0;
+  stats_.store_on = store_on_;
   if (start) thread_ = std::thread([this] { loop(); });
 }
 
@@ -121,8 +129,14 @@ Engine::~Engine() {
   }
   for (auto& s : incoming_) finish(*s, FinishReason::Abort);
   for (auto& s : waiting_) finish(*s, FinishReason::Abort);
-  for (auto& s : running_) finish(*s, FinishReason::Abort);
+  for (auto& s : running_) finish(*s, FinishReason::Abort);  // (persisting what they computed)
   if (io_thread_.joinable()) {
+    // The store's queued writes get store_flush_ms (the model copies the pages; no step is needed).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.store_flush_ms);
+    while (io_pending_ > 0 && std::chrono::steady_clock::now() < deadline)
+      if (!poll_io()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (io_pending_ > 0) std::fprintf(stderr, "engine: prefix store: %d jobs left unwritten at shutdown\n", io_pending_);
+    io_abandon_ = true;
     {
       std::lock_guard lk(io_mu_);
       io_stop_ = true;
@@ -130,10 +144,7 @@ Engine::~Engine() {
     io_cv_.notify_all();
     io_thread_.join();
   }
-  if (fd_ >= 0) {
-    ::close(fd_);
-    ::unlink(path_.c_str());
-  }
+  std::free(stage_);
 }
 
 uint64_t Engine::submit(GenRequest req, Sink sink) {
@@ -164,6 +175,7 @@ EngineStats Engine::stats() const {
 void Engine::finish(Seq& s, FinishReason r, const std::string& err) {
   if (s.done) return;
   s.done = true;
+  if (r != FinishReason::Error) persist(s);
   release(s);
   s.out.finished = true;
   s.out.reason = r;
@@ -209,28 +221,32 @@ void Engine::note_first_token(Seq& s) {
   ++stats_.first_tokens;
 }
 
+void Engine::unref_page(int32_t p) {
+  PageInfo& pi = page_info_[size_t(p)];
+  if (--pi.refs > 0) return;
+  if (pi.cached) pi.lru = evictable_.insert(evictable_.end(), p);
+  else free_pages_.push_back(p);
+}
+
 void Engine::unref_pages(Seq& s) {
   // Tail first: a sequence's last pages become evictable before its first ones.
-  for (auto it = s.pages.rbegin(); it != s.pages.rend(); ++it) {
-    PageInfo& pi = page_info_[size_t(*it)];
-    if (--pi.refs > 0) continue;
-    if (pi.cached) pi.lru = evictable_.insert(evictable_.end(), *it);
-    else free_pages_.push_back(*it);
-  }
+  for (auto it = s.pages.rbegin(); it != s.pages.rend(); ++it) unref_page(*it);
   s.pages.clear();
 }
 
 void Engine::release(Seq& s) {
   unref_pages(s);
-  // A started read keeps its disk slot and RAM slot until it completes (poll_io); one not started gives them back.
-  if (s.load_dslot >= 0 && !s.loading) put_disk(s.load_dslot);
-  s.load_dslot = -1;
-  s.loading = false;
+  // A started read holds its own references on its pages and keeps its RAM snapshot (io) until it completes (poll_io);
+  // one not started gives them back here.
+  s.loading = s.load_pending = false;
+  s.load_job = IoJob{};
   if (s.restore >= 0) put_snapshot(s.restore);
   s.restore = -1;
   if (s.slot >= 0) free_slots_.push_back(s.slot);
   s.slot = -1;
-  s.computed = s.done_pos = s.registered = s.cut = s.last_save = 0;
+  s.computed = s.done_pos = s.registered = s.cut = s.last_save = s.saved_pages = s.cut_pages = 0;
+  s.saved_hash = s.cut_hash = 0;
+  s.prefill_prev = -1;
   s.rolling = -1;
   s.drafts.clear();
 }
@@ -283,60 +299,85 @@ void Engine::hash_pages(Seq& s, int npages) {
   }
 }
 
-// The deepest page boundary (short of the last token, which must be computed for its logits) whose
-// pages are all cached and whose state was saved: take the pages and the snapshot.
+// The deepest page boundary (short of the last token, which must be computed for its logits) whose pages are all
+// cached and whose state was saved: take the pages and the snapshot. With the store, pages and snapshots it has count
+// too, when the pool and the RAM snapshots have room to read them back (the sequence then waits for that, loading).
 void Engine::match_prefix(Seq& s) {
   const int limit = (int(s.tokens.size()) - 1) / page_tokens_;
   if (!cache_on_ || limit <= 0) return;
   hash_pages(s, limit);
-  int best = 0, snap = -1, dbest = 0, dslot = -1;  // the deepest RAM snapshot; the deepest one only on disk
+  int ram = 0, any = 0;  // deepest boundary in memory only; deepest with the store's pages and snapshots too
+  bool pool_run = true, any_ram_snap = false;
   for (int i = 0; i < limit; ++i) {
-    if (!page_by_hash_.count(s.hashes[size_t(i)])) break;
+    const uint64_t h = s.hashes[size_t(i)];
+    if (!page_by_hash_.count(h)) {
+      pool_run = false;
+      if (!store_on_ || !store_->has_page(h)) break;
+    }
     // Never resume inside a whole image block: its tokens see the whole block.
     const int boundary = (i + 1) * page_tokens_;
     bool inside = false;
     if (model_.whole_image_blocks())
       for (const GenImage& im : s.req.images) inside |= boundary > im.start && boundary < im.start + im.len;
     if (inside) continue;
-    if (const auto it = snap_by_hash_.find(s.hashes[size_t(i)]); it != snap_by_hash_.end()) {
-      best = i + 1;
-      snap = it->second;
-    } else if (const auto dt = disk_on_ ? disk_by_hash_.find(s.hashes[size_t(i)]) : disk_by_hash_.end();
-               dt != disk_by_hash_.end()) {
-      dbest = i + 1;
-      dslot = dt->second;
+    const bool ram_snap = snap_by_hash_.count(h) > 0;
+    if (ram_snap && pool_run) ram = i + 1;
+    if (ram_snap || (store_on_ && store_->has_snap(h))) any = i + 1, any_ram_snap = ram_snap;
+  }
+  int best = ram;
+  if (any > ram) {
+    // Room to read it back: pool pages for the stored ones (beside the first chunk's and the running sequences'
+    // headroom, as admission asks, and not counting this prefix's own evictable pages), and a RAM slot for a stored
+    // snapshot. Otherwise the memory-only match.
+    int missing = 0, own_evictable = 0;
+    for (int i = 0; i < any; ++i) {
+      const auto it = page_by_hash_.find(s.hashes[size_t(i)]);
+      if (it == page_by_hash_.end()) ++missing;
+      else own_evictable += page_info_[size_t(it->second)].refs == 0;
     }
+    const int first = std::min(int(s.tokens.size()) - any * page_tokens_, cfg_.max_batch_tokens);
+    const int after = (any * page_tokens_ + first + page_tokens_ - 1) / page_tokens_ - any;
+    if (missing + after + int(running_.size()) <= available_pages() - own_evictable && (any_ram_snap || snapshot_available()))
+      best = any;
   }
-  // A disk hit deeper than the RAM ones is read into a free RAM slot (none: the RAM hit, if any, is used).
-  const bool from_disk = dbest > best && !free_snaps_.empty();
-  if (from_disk) {
-    best = dbest;
-    snap = free_snaps_.back();
-    free_snaps_.pop_back();
-    SnapInfo& si = snap_info_[size_t(snap)];
-    si.refs = 1;
-    si.cached = si.stale = false;
-    DiskInfo& di = disk_[size_t(dslot)];
-    if (di.refs++ == 0) disk_lru_.erase(di.lru);
-    s.load_dslot = dslot;
-    s.load_hash = s.hashes[size_t(best - 1)];
-  } else if (best == 0) {
-    return;
-  }
+  if (best == 0) return;
+  // The pool's pages first (referenced, so taking pages for the stored ones cannot evict them), then the stored ones.
+  s.pages.assign(size_t(best), -1);
+  for (int i = 0; i < best; ++i)
+    if (const auto it = page_by_hash_.find(s.hashes[size_t(i)]); it != page_by_hash_.end()) {
+      PageInfo& pi = page_info_[size_t(it->second)];
+      if (pi.refs++ == 0) evictable_.erase(pi.lru);
+      s.pages[size_t(i)] = it->second;
+    }
+  IoJob job;
+  job.kind = IoJob::Load;
   for (int i = 0; i < best; ++i) {
-    const int32_t p = page_by_hash_.at(s.hashes[size_t(i)]);
-    PageInfo& pi = page_info_[size_t(p)];
-    if (pi.refs++ == 0) evictable_.erase(pi.lru);
-    s.pages.push_back(p);
+    if (s.pages[size_t(i)] >= 0) continue;
+    const int32_t p = take_page();
+    s.pages[size_t(i)] = p;
+    job.pages.push_back({p, s.hashes[size_t(i)], i ? s.hashes[size_t(i - 1)] : 0, i, page_keys(s, i)});
   }
-  if (!from_disk) {
-    SnapInfo& si = snap_info_[size_t(snap)];
-    if (si.refs++ == 0 && !si.io) snap_lru_.erase(si.lru);  // (a spilling one is not in the LRU)
+  const uint64_t hb = s.hashes[size_t(best - 1)];
+  if (const auto it = snap_by_hash_.find(hb); it != snap_by_hash_.end()) {
+    SnapInfo& si = snap_info_[size_t(it->second)];
+    if (si.refs++ == 0 && !si.io) snap_lru_.erase(si.lru);  // (a snapshot being read is not in the LRU)
     si.stale = false;
+    s.restore = it->second;
+  } else {
+    s.restore = take_snapshot();
+    job.snap = s.restore;
+    job.snap_hash = hb;
+    job.snap_check = boundary_check(s, best);
+    job.snap_pages = best;
   }
-  s.restore = snap;
+  if (!job.pages.empty() || job.snap >= 0) {
+    s.load_pending = true;
+    s.load_job = std::move(job);
+  }
   s.computed = s.done_pos = s.last_save = best * page_tokens_;
-  s.registered = best;
+  s.registered = best;  // (the stored pages are entered when their read completes)
+  s.saved_pages = best;
+  s.saved_hash = hb;
 }
 
 // Enters the sequence's completed full pages into the cache (a page whose hash is already there stays
@@ -356,28 +397,29 @@ void Engine::register_pages(Seq& s) {
   s.registered = full;
 }
 
-// A cached snapshot that can be discarded without losing the prefix (it is superseded, or the disk has it).
+// A cached snapshot that can be discarded without losing the prefix (it is superseded, or the store has it).
 bool Engine::droppable(int id) const {
   const SnapInfo& si = snap_info_[size_t(id)];
-  return si.stale || disk_by_hash_.count(si.hash) > 0;
+  return si.stale || (store_on_ && store_->has_snap(si.hash));
 }
 
+bool Engine::snapshot_available() const { return !free_snaps_.empty() || !snap_lru_.empty(); }
+
+// A free RAM snapshot, else a cached one: first one that loses nothing (superseded, or the store has it), else the least
+// recently used.
 int Engine::take_snapshot() {
   int id;
   if (!free_snaps_.empty()) {
     id = free_snaps_.back();
     free_snaps_.pop_back();
-  } else if (disk_on_) {  // only a cached snapshot that loses nothing: superseded, or already on disk
-    const auto it = std::find_if(snap_lru_.begin(), snap_lru_.end(), [&](int i) { return droppable(i); });
-    if (it == snap_lru_.end()) return -1;
+  } else if (!snap_lru_.empty()) {
+    auto it = snap_lru_.begin();
+    if (store_on_) {
+      const auto d = std::find_if(snap_lru_.begin(), snap_lru_.end(), [&](int i) { return droppable(i); });
+      if (d != snap_lru_.end()) it = d;
+    }
     id = *it;
     snap_lru_.erase(it);
-    snap_by_hash_.erase(snap_info_[size_t(id)].hash);
-    snap_info_[size_t(id)].cached = false;
-    snap_info_[size_t(id)].stale = false;
-  } else if (!snap_lru_.empty()) {
-    id = snap_lru_.front();
-    snap_lru_.pop_front();
     snap_by_hash_.erase(snap_info_[size_t(id)].hash);
     snap_info_[size_t(id)].cached = false;
     snap_info_[size_t(id)].stale = false;
@@ -425,7 +467,9 @@ void Engine::drop_prefix(Seq& s) {
   unref_pages(s);
   if (s.restore >= 0) put_snapshot(s.restore);
   s.restore = -1;
-  s.computed = s.done_pos = s.registered = s.last_save = 0;
+  s.computed = s.done_pos = s.registered = s.last_save = s.saved_pages = s.cut_pages = 0;
+  s.saved_hash = s.cut_hash = 0;
+  s.prefill_prev = -1;
   set_cut(s);
 }
 
@@ -518,13 +562,13 @@ bool Engine::iterate() {
       s.admitted_once = true;
       s.t_admit = std::chrono::steady_clock::now();
       s.cached = s.computed;
-      s.cached_by_load = s.load_dslot >= 0;
+      s.cached_by_load = s.load_pending;
       s.out.cached_tokens = s.cached;
       std::lock_guard lk(stats_mu_);
       stats_.prompt_tokens += uint64_t(s.n_prompt);
       stats_.cached_tokens += uint64_t(s.cached);
     }
-    if (s.load_dslot >= 0) start_load(s);
+    if (s.load_pending) start_load(s);
     running_.push_back(std::move(waiting_.front()));
     waiting_.pop_front();
   }
@@ -543,7 +587,12 @@ bool Engine::iterate() {
       completed = true;
     }
   }
-  spill();
+  if (store_on_ && std::chrono::steady_clock::now() >= next_sweep_) {
+    next_sweep_ = std::chrono::steady_clock::now() + std::chrono::seconds(cfg_.store_sweep_s);
+    IoJob sw;
+    sw.kind = IoJob::Sweep;
+    queue_job(std::move(sw));
+  }
   // Counts refreshed on every path (an abort during intake can empty the running set).
   const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
   std::lock_guard lk(stats_mu_);
@@ -565,8 +614,14 @@ bool Engine::iterate() {
   stats_.cached_pages = int(page_by_hash_.size());
   stats_.snapshots = int(snap_by_hash_.size());
   stats_.free_snapshots = int(free_snaps_.size() + snap_lru_.size());
-  stats_.disk_snapshots = int(disk_by_hash_.size());
   stats_.snapshot_io = io_pending_;
+  stats_.store_on = store_on_;
+  if (store_) {
+    const PrefixStore::Stats st = store_->stats();
+    stats_.store_pages = st.pages;
+    stats_.store_snaps = st.snaps;
+    stats_.store_bytes = st.bytes;
+  }
   return submitted || completed || polled;
 }
 
@@ -578,7 +633,7 @@ bool Engine::submit_step(int budget0) {
   const auto build = [&]() {
     plan.clear();
     int musts = 0, snap_budget = 0;  // saves at a prompt's last boundary planned; RAM slots they can take
-    if (disk_on_) {
+    if (store_on_) {
       snap_budget = int(free_snaps_.size());
       for (const int id : snap_lru_) snap_budget += droppable(id);
     }
@@ -607,10 +662,10 @@ bool Engine::submit_step(int budget0) {
       if (n <= 0) return;
       const bool logits = n == remaining;
       if (logits && logit_rows == 0) return;
-      // With the disk tier a save at the prompt's last boundary needs a RAM slot that loses nothing (a free one, or a
-      // droppable one): when there is none and slots are about to free (spills, steps), wait for them instead.
-      if (disk_on_ && !decode && s.cut > 0 && s.computed + n == s.cut) {
-        if (musts >= snap_budget && (io_pending_ > 0 || !inflight_.empty())) {
+      // With the store a save at the prompt's last boundary should take a RAM slot that loses nothing (a free one, or a
+      // droppable one): when there is none while store writes are out (they make snapshots droppable), wait for them.
+      if (store_on_ && !decode && s.cut > 0 && s.computed + n == s.cut) {
+        if (musts >= snap_budget && io_pending_ > 0) {
           // (not for long: a stalled disk must not hold a request back; the save is then skipped)
           const auto t = std::chrono::steady_clock::now();
           if (!s.waiting_slot) s.waiting_slot = true, s.slot_wait = t;
@@ -705,8 +760,8 @@ bool Engine::submit_step(int budget0) {
   if (plan.empty()) return false;
 
   StepInput in;
-  in.sync_saves = disk_on_;  // spills read the saves from host memory
-  if (disk_on_)  // the saves at a prompt's last boundary take their slots before the others do
+  in.sync_saves = store_on_;  // the store reads the saves from host memory
+  if (store_on_)  // the saves at a prompt's last boundary take their slots before the others do
     for (auto& it : plan)
       if (cache_on_ && it.end == it.s->cut && save_at(*it.s, it.end, it.n == 1 || it.ndraft > 0)) it.save = take_snapshot();
   for (auto& it : plan) {
@@ -926,13 +981,6 @@ void Engine::clear_cache() {
   while (io_pending_ > 0) {
     if (!poll_io()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  disk_by_hash_.clear();
-  disk_lru_.clear();
-  free_disk_.clear();
-  for (size_t i = disk_.size(); i-- > 0;) {
-    disk_[i] = DiskInfo{};
-    free_disk_.push_back(int(i));
-  }
   for (const int32_t p : evictable_) {
     page_info_[size_t(p)].cached = false;
     free_pages_.push_back(p);
@@ -959,7 +1007,31 @@ void Engine::commit_snapshot(Seq& s, int id, int end) {
     si.hash = h;
     si.cached = true;
   }
+  if (end / page_tokens_ > s.saved_pages) {  // (an equal one, cached already, names the same state)
+    s.saved_pages = end / page_tokens_;
+    s.saved_hash = h;
+  }
+  const bool prompt_end = end == (s.n_prompt - 1) / page_tokens_ * page_tokens_;  // the prompt's last boundary
+  if (prompt_end) {
+    s.cut_pages = end / page_tokens_;
+    s.cut_hash = h;
+  }
   put_snapshot(id);
+  // A prefill save supersedes the sequence's previous one (dropped first when a RAM slot is needed; the prompt's last
+  // boundary is never superseded this way: a request repeating the prompt resumes there).
+  if (si.cached && end <= s.n_prompt) {
+    if (s.prefill_prev >= 0 && s.prefill_prev != id) {
+      const auto f = snap_by_hash_.find(s.prefill_prev_hash);
+      SnapInfo& old = snap_info_[size_t(s.prefill_prev)];
+      if (f != snap_by_hash_.end() && f->second == s.prefill_prev && old.refs == 0 && !old.io && !old.stale) {
+        snap_lru_.erase(old.lru);
+        old.lru = snap_lru_.insert(snap_lru_.begin(), s.prefill_prev);
+        old.stale = true;
+      }
+    }
+    s.prefill_prev = prompt_end ? -1 : id;
+    s.prefill_prev_hash = h;
+  }
   if (!si.cached || end <= s.n_prompt) return;
   if (s.rolling >= 0 && s.rolling != id) {
     const auto f = snap_by_hash_.find(s.rolling_hash);
@@ -993,76 +1065,146 @@ void Engine::loop() {
   }
 }
 
-namespace {
-// 64 bits over a buffer (8 independent lanes; the I/O thread checks what it read against what it wrote).
-uint64_t sum_bytes(const uint8_t* p, size_t n) {
-  uint64_t h[8];
-  for (int l = 0; l < 8; ++l) h[l] = 0x9e3779b97f4a7c15ull * uint64_t(l + 1);
-  size_t i = 0;
-  for (; i + 64 <= n; i += 64)
-    for (int l = 0; l < 8; ++l) {
-      uint64_t w;
-      std::memcpy(&w, p + i + size_t(l) * 8, 8);
-      h[l] = (h[l] ^ w) * 0xff51afd7ed558ccdull;
-      h[l] ^= h[l] >> 32;
-    }
-  uint64_t t = n;
-  for (int l = 0; l < 8; ++l) t = mix64(t + h[l]);
-  for (; i < n; ++i) t = mix64(t + p[i]);
-  return t;
-}
-}  // namespace
+// ---- The persistent prefix store -------------------------------------------------------------------------------
 
-void Engine::disk_fail(const std::string& why) {
-  if (!disk_on_) return;
-  disk_on_ = false;
-  std::fprintf(stderr, "engine: snapshot disk tier off: %s\n", why.c_str());
+void Engine::store_fail(const std::string& why) {
+  if (!store_on_) return;
+  store_on_ = false;
+  std::fprintf(stderr, "engine: prefix store off: %s\n", why.c_str());
 }
 
-// Creates the file (truncated, preallocated) and starts the I/O thread. Failures turn the tier off.
-void Engine::init_disk() {
-  if (cfg_.disk_snapshots <= 0 && cfg_.snapshot_dir.empty()) return;
-  if (cfg_.disk_snapshots <= 0 || cfg_.snapshot_dir.empty()) {
-    std::fprintf(stderr, "engine: snapshot disk tier needs both a directory and a slot count; off\n");
-    return;
-  }
-  disk_on_ = true;
+// Opens the store and starts the I/O thread; any failure leaves it off.
+void Engine::init_store() {
+  if (cfg_.snapshot_dir.empty()) return;
+  const size_t pb = model_.page_bytes();
   std::vector<std::pair<uint8_t*, size_t>> segs;
   model_.snapshot_host(0, segs);
-  size_t bytes = 0;
-  bool aligned = true;
-  for (const auto& [p, n] : segs) {
-    bytes += n;
-    aligned &= uintptr_t(p) % 4096 == 0 && n % 4096 == 0;
+  if (pb == 0 || segs.empty()) {
+    std::fprintf(stderr, "engine: prefix store off: the model cannot copy its %s to host memory\n",
+                 pb == 0 ? "pages" : "snapshots");
+    return;
   }
-  if (bytes == 0) return disk_fail("the model's snapshots are not in host memory");
-  slot_bytes_ = bytes;
-  std::error_code ec;
-  std::filesystem::create_directories(cfg_.snapshot_dir, ec);
-  path_ = cfg_.snapshot_dir + "/snapshots.bin";
-  direct_ = aligned;
-  fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC | (direct_ ? O_DIRECT : 0), 0600);
-  if (fd_ < 0 && direct_ && errno == EINVAL) {  // tmpfs and the like
-    direct_ = false;
-    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+  PrefixStoreConfig sc;
+  sc.dir = cfg_.snapshot_dir;
+  sc.key = cfg_.store_key;
+  sc.budget_bytes = cfg_.store_budget_bytes;
+  sc.max_age_days = cfg_.store_max_age_days;
+  sc.page_tokens = page_tokens_;
+  sc.page_bytes = pb;
+  for (const auto& sg : segs) sc.snap_segs.push_back(sg.second);
+  auto store = std::make_unique<PrefixStore>();
+  std::string err;
+  if (!store->open(sc, err)) {
+    std::fprintf(stderr, "engine: prefix store off: %s\n", err.c_str());
+    return;
   }
-  if (fd_ < 0) return disk_fail("open " + path_ + ": " + std::strerror(errno));
-  const off_t total = off_t(slot_bytes_) * cfg_.disk_snapshots;
-  if (const int e = ::posix_fallocate(fd_, 0, total); e == EOPNOTSUPP || e == EINVAL) {
-    if (::ftruncate(fd_, total) != 0) return disk_fail(std::string("ftruncate: ") + std::strerror(errno));
-  } else if (e != 0) {
-    return disk_fail(std::string("allocating ") + std::to_string(total >> 20) + " MiB in " + path_ + ": " + std::strerror(e));
+  stage_ = static_cast<uint8_t*>(std::aligned_alloc(4096, store->page_buffer_bytes()));
+  if (!stage_) {
+    std::fprintf(stderr, "engine: prefix store off: out of memory\n");
+    return;
   }
-  disk_.resize(size_t(cfg_.disk_snapshots));
-  for (int d = cfg_.disk_snapshots - 1; d >= 0; --d) free_disk_.push_back(d);
-  spill_reserve_ = std::clamp(model_.num_snapshots() - 1, 1, 2);
+  std::memset(stage_, 0, store->page_buffer_bytes());
+  store_ = std::move(store);
+  store_on_ = true;
+  next_sweep_ = std::chrono::steady_clock::now();  // a sweep first
+  const PrefixStore::Stats st = store_->stats();
+  std::fprintf(stderr,
+               "engine: prefix store %s: %d pages, %d snapshots (%.1f GB in %s; budget %.0f GB, entries unused %d days "
+               "go); pages %.2f MB\n",
+               store_->path().c_str(), st.pages, st.snaps, double(st.bytes) / 1e9, cfg_.snapshot_dir.c_str(),
+               double(cfg_.store_budget_bytes) / 1e9, cfg_.store_max_age_days, double(pb) / 1e6);
   io_thread_ = std::thread([this] { io_loop(); });
-  std::fprintf(stderr, "engine: snapshot disk tier: %d slots of %.1f MB in %s (%s), %d RAM snapshots kept free\n",
-               cfg_.disk_snapshots, double(slot_bytes_) / 1e6, path_.c_str(),
-               direct_ ? "O_DIRECT" : "buffered, pages dropped after each I/O", spill_reserve_);
 }
 
-// The I/O thread: one operation at a time, in queue order.
+// A second hash of the tokens before a boundary (a different function from the page chain's), stored with a snapshot.
+uint64_t Engine::boundary_check(const Seq& s, int npages) const {
+  uint64_t h = 0x6a09e667f3bcc909ull;
+  for (int p = 0; p < npages * page_tokens_; ++p) h = mix64(h ^ (token_key(s, p) * 0xff51afd7ed558ccdull + uint64_t(p)));
+  return h;
+}
+
+std::vector<uint64_t> Engine::page_keys(const Seq& s, int index) const {
+  std::vector<uint64_t> k(static_cast<size_t>(page_tokens_));
+  for (int j = 0; j < page_tokens_; ++j) k[size_t(j)] = token_key(s, index * page_tokens_ + j);
+  return k;
+}
+
+// A finishing sequence's prefix up to its deepest snapshot into the store: pages it lacks (referenced until written),
+// then the snapshot (the store's entries are touched instead). In jobs of 64 pages, the snapshot with the last.
+void Engine::persist(Seq& s) {
+  // (not while its prefix is being read back: those pages are still being filled, and the store has them anyway)
+  if (!store_on_ || s.loading || s.load_pending || s.saved_pages <= 0 || int(s.pages.size()) < s.saved_pages) return;
+  const auto rs = snap_by_hash_.find(s.saved_hash);
+  if (rs == snap_by_hash_.end() && !store_->has_snap(s.saved_hash)) return;  // its state is gone
+  hash_pages(s, s.saved_pages);
+  IoJob job;
+  for (int i = 0; i < s.saved_pages; ++i) {
+    StorePage sp{-1, s.hashes[size_t(i)], i ? s.hashes[size_t(i - 1)] : 0, i, {}};
+    if (!store_->has_page(sp.hash)) {
+      sp.page = s.pages[size_t(i)];
+      sp.keys = page_keys(s, i);
+      ++page_info_[size_t(sp.page)].refs;
+    }
+    job.pages.push_back(std::move(sp));
+    if (job.pages.size() == 64) {
+      queue_job(std::move(job));
+      job = IoJob{};
+    }
+  }
+  if (rs != snap_by_hash_.end()) {
+    SnapInfo& si = snap_info_[size_t(rs->second)];
+    if (si.refs++ == 0 && !si.io) snap_lru_.erase(si.lru);
+    job.snap = rs->second;
+    job.snap_ref = true;
+  }
+  job.snap_hash = s.saved_hash;
+  job.snap_check = boundary_check(s, s.saved_pages);
+  job.snap_pages = s.saved_pages;
+  queue_job(std::move(job));
+  // The prompt's last boundary too, when it is not the deepest (a request repeating the prompt resumes there; its pages
+  // are among the ones above).
+  if (s.cut_pages > 0 && s.cut_pages < s.saved_pages) {
+    IoJob cj;
+    if (const auto rc = snap_by_hash_.find(s.cut_hash); rc != snap_by_hash_.end()) {
+      SnapInfo& si = snap_info_[size_t(rc->second)];
+      if (si.refs++ == 0 && !si.io) snap_lru_.erase(si.lru);
+      cj.snap = rc->second;
+      cj.snap_ref = true;
+    } else if (!store_->has_snap(s.cut_hash)) {
+      return;
+    }
+    cj.snap_hash = s.cut_hash;
+    cj.snap_check = boundary_check(s, s.cut_pages);
+    cj.snap_pages = s.cut_pages;
+    queue_job(std::move(cj));
+  }
+}
+
+// Starts the read match_prefix planned; the sequence waits (loading). The job holds its own references on the pages it
+// fills, and the RAM snapshot it fills is not takeable (io), until it completes, whatever happens to the sequence.
+void Engine::start_load(Seq& s) {
+  IoJob job = std::move(s.load_job);
+  s.load_job = IoJob{};
+  s.load_pending = false;
+  for (const StorePage& sp : job.pages) ++page_info_[size_t(sp.page)].refs;
+  if (job.snap >= 0) snap_info_[size_t(job.snap)].io = true;
+  s.loading = true;
+  s.load_id = job.id = ++io_ids_;
+  queue_job(std::move(job));
+  std::lock_guard lk(stats_mu_);
+  ++stats_.store_hits;
+}
+
+void Engine::queue_job(IoJob job) {
+  ++io_pending_;
+  {
+    std::lock_guard lk(io_mu_);
+    io_q_.push_back(std::move(job));
+  }
+  io_cv_.notify_one();
+}
+
+// The I/O thread: one job at a time, in queue order.
 void Engine::io_loop() {
   for (;;) {
     IoDone d;
@@ -1070,36 +1212,16 @@ void Engine::io_loop() {
       std::unique_lock lk(io_mu_);
       io_cv_.wait(lk, [&] { return io_stop_ || !io_q_.empty(); });
       if (io_stop_) return;
-      d.op = std::move(io_q_.front());
+      d.job = std::move(io_q_.front());
       io_q_.pop_front();
     }
-    if (cfg_.io_hook) cfg_.io_hook(d.op.write);
-    d.ok = true;
-    const off_t base = off_t(d.op.dslot) * off_t(slot_bytes_);
-    off_t off = base;
-    uint64_t sum = 0;
-    for (const auto& [p, n] : d.op.segs) {
-      for (size_t done = 0; done < n;) {
-        const ssize_t r = d.op.write ? ::pwrite(fd_, p + done, n - done, off + off_t(done))
-                                     : ::pread(fd_, p + done, n - done, off + off_t(done));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) {
-          d.ok = false;
-          d.err = std::string(d.op.write ? "write" : "read") + " of snapshot slot " + std::to_string(d.op.dslot) + ": " +
-                  (r < 0 ? std::strerror(errno) : "end of file");
-          break;
-        }
-        done += size_t(r);
-      }
-      if (!d.ok) break;
-      off += off_t(n);
-      sum = mix64(sum ^ sum_bytes(p, n));
-    }
-    if (!direct_) ::posix_fadvise(fd_, base, off_t(slot_bytes_), POSIX_FADV_DONTNEED);
-    if (d.ok && d.op.write) d.sum = sum;
-    if (d.ok && !d.op.write && sum != d.op.sum) {
+    if (cfg_.io_hook && d.job.kind != IoJob::Sweep) cfg_.io_hook(d.job.kind == IoJob::Persist);
+    try {
+      run_job(d);
+    } catch (const std::exception& e) {
       d.ok = false;
-      d.err = "snapshot slot " + std::to_string(d.op.dslot) + " read back differently from what was written";
+      d.fatal = true;
+      d.err = e.what();
     }
     {
       std::lock_guard lk(io_mu_);
@@ -1113,85 +1235,77 @@ void Engine::io_loop() {
   }
 }
 
-void Engine::queue_io(bool write, int snap, int dslot, uint64_t id, uint64_t sum) {
-  IoOp op;
-  op.write = write;
-  op.snap = snap;
-  op.dslot = dslot;
-  op.id = id;
-  op.sum = sum;
-  model_.snapshot_host(snap, op.segs);
-  ++io_pending_;
-  {
-    std::lock_guard lk(io_mu_);
-    io_q_.push_back(std::move(op));
+void Engine::run_job(IoDone& d) {
+  IoJob& j = d.job;
+  if (j.kind == IoJob::Sweep) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+    const PrefixStore::SweepResult r = store_->sweep(now - cfg_.store_keep_s);
+    if (r.files > 0)
+      std::fprintf(stderr, "engine: prefix store: swept %d files, %.2f GB\n", r.files, double(r.bytes) / 1e9);
+    return;
   }
-  io_cv_.notify_one();
-}
-
-// Reads the sequence's disk snapshot into the RAM slot match_prefix took; the sequence waits (loading).
-void Engine::start_load(Seq& s) {
-  SnapInfo& si = snap_info_[size_t(s.restore)];
-  si.io = true;
-  si.hash = s.load_hash;
-  s.loading = true;
-  s.load_id = ++io_ids_;
-  queue_io(false, s.restore, s.load_dslot, s.load_id, disk_[size_t(s.load_dslot)].sum);
-  std::lock_guard lk(stats_mu_);
-  ++stats_.disk_hits;
-}
-
-int Engine::take_disk_slot() {
-  int d;
-  if (!free_disk_.empty()) {
-    d = free_disk_.back();
-    free_disk_.pop_back();
-  } else if (!disk_lru_.empty()) {  // (slots being read are not in the LRU)
-    d = disk_lru_.front();
-    disk_lru_.pop_front();
-    disk_by_hash_.erase(disk_[size_t(d)].hash);
-    disk_[size_t(d)].valid = false;
-  } else {
-    return -1;
-  }
-  return d;
-}
-
-void Engine::put_disk(int d) {
-  DiskInfo& di = disk_[size_t(d)];
-  if (--di.refs == 0 && di.valid) di.lru = disk_lru_.insert(disk_lru_.end(), d);
-}
-
-// Keeps spill_reserve_ RAM snapshots free: the least recently used cached ones are written to disk (their RAM
-// slots go free when the write completes), or dropped when a later rolling snapshot superseded them or the disk
-// has them already. Only unreferenced cached snapshots are in the LRU, so none is being saved into or restored.
-void Engine::spill() {
-  if (!disk_on_) return;
-  while (int(free_snaps_.size()) + spills_out_ < spill_reserve_ && !snap_lru_.empty()) {
-    const int id = snap_lru_.front();
-    SnapInfo& si = snap_info_[size_t(id)];
-    const auto dt = disk_by_hash_.find(si.hash);
-    if (si.stale || dt != disk_by_hash_.end()) {
-      if (dt != disk_by_hash_.end() && disk_[size_t(dt->second)].refs == 0) {  // used again: the disk copy too
-        disk_lru_.erase(disk_[size_t(dt->second)].lru);
-        disk_[size_t(dt->second)].lru = disk_lru_.insert(disk_lru_.end(), dt->second);
+  const size_t pbuf = store_->page_buffer_bytes();
+  if (j.kind == IoJob::Persist) {
+    for (const StorePage& sp : j.pages) {
+      if (io_abandon_) {
+        d.ok = false;
+        d.err = "abandoned at shutdown";
+        return;
       }
-      snap_lru_.pop_front();
-      snap_by_hash_.erase(si.hash);
-      si.cached = si.stale = false;
-      free_snaps_.push_back(id);
-      continue;
+      if (store_->has_page(sp.hash)) {
+        store_->touch_page(sp.hash);
+        continue;
+      }
+      if (sp.page < 0) continue;  // was stored when queued, swept since: the chain stays incomplete
+      model_.copy_pages(true, {sp.page}, {stage_});
+      if (!store_->write_page(sp.hash, sp.parent, sp.index, sp.keys.data(), stage_, d.err)) {
+        d.ok = false;
+        d.fatal = true;
+        return;
+      }
+      d.write_bytes += pbuf;
+      ++d.pages_written;
     }
-    const int d = take_disk_slot();
-    if (d < 0) break;  // every disk slot is being read
-    snap_lru_.pop_front();
-    si.io = true;
-    ++spills_out_;
-    queue_io(true, id, d, 0, 0);
+    if (j.snap_hash == 0) return;
+    if (store_->has_snap(j.snap_hash)) {
+      store_->touch_snap(j.snap_hash);
+    } else if (j.snap >= 0) {
+      std::vector<std::pair<uint8_t*, size_t>> segs;
+      model_.snapshot_host(j.snap, segs);
+      if (!store_->write_snap(j.snap_hash, j.snap_check, j.snap_pages, segs, d.err)) {
+        d.ok = false;
+        d.fatal = true;
+        return;
+      }
+      for (const auto& sg : segs) d.write_bytes += sg.second;
+      ++d.snaps_written;
+    }
+    return;
+  }
+  // Load. A record that is missing, damaged or not the one asked for costs the prefix (recomputed) and is removed.
+  for (const StorePage& sp : j.pages) {
+    if (!store_->read_page(sp.hash, sp.parent, sp.index, sp.keys.data(), stage_, d.err)) {
+      d.ok = false;
+      store_->remove_page(sp.hash);
+      return;
+    }
+    model_.copy_pages(false, {sp.page}, {stage_});
+    d.read_bytes += pbuf;
+  }
+  if (j.snap >= 0) {
+    std::vector<std::pair<uint8_t*, size_t>> segs;
+    model_.snapshot_host(j.snap, segs);
+    if (!store_->read_snap(j.snap_hash, j.snap_check, j.snap_pages, segs, d.err)) {
+      d.ok = false;
+      store_->remove_snap(j.snap_hash);
+      return;
+    }
+    for (const auto& sg : segs) d.read_bytes += sg.second;
   }
 }
 
-// Handles the finished disk operations; true if there were any.
+// Handles the finished store jobs; true if there were any.
 bool Engine::poll_io() {
   io_ready_ = false;  // before taking the completions: one that lands after sets it again
   if (io_pending_ == 0) return false;
@@ -1202,62 +1316,56 @@ bool Engine::poll_io() {
   }
   for (IoDone& d : done) {
     --io_pending_;
-    SnapInfo& si = snap_info_[size_t(d.op.snap)];
-    si.io = false;
-    if (!d.ok) disk_fail(d.err);
-    if (!d.op.write) {
-      const int dslot = d.op.dslot;
-      const uint64_t h = disk_[size_t(dslot)].hash;
-      put_disk(dslot);
-      Seq* seq = nullptr;  // none if it was preempted, aborted or finished meanwhile
-      for (auto& r : running_)
-        if (r->loading && r->load_id == d.op.id) seq = r.get();
+    IoJob& j = d.job;
+    if (d.fatal) store_fail(d.err);
+    {
+      std::lock_guard lk(stats_mu_);
+      stats_.store_read_bytes += d.read_bytes;
+      stats_.store_write_bytes += d.write_bytes;
+      stats_.store_pages_written += uint64_t(d.pages_written);
+      stats_.store_snaps_written += uint64_t(d.snaps_written);
+    }
+    if (j.kind == IoJob::Persist) {
+      for (const StorePage& sp : j.pages)
+        if (sp.page >= 0) unref_page(sp.page);
+      if (j.snap_ref) put_snapshot(j.snap);
+      continue;
+    }
+    if (j.kind != IoJob::Load) continue;
+    Seq* seq = nullptr;  // none if it was preempted, aborted or finished meanwhile
+    for (auto& r : running_)
+      if (r->loading && r->load_id == j.id) seq = r.get();
+    // The pages read are cached like any other (also when their sequence is gone); a failed read's are not.
+    for (const StorePage& sp : j.pages) {
+      PageInfo& pi = page_info_[size_t(sp.page)];
+      if (d.ok && !pi.cached && page_by_hash_.emplace(sp.hash, sp.page).second) {
+        pi.hash = sp.hash;
+        pi.cached = true;
+      }
+      unref_page(sp.page);
+    }
+    if (j.snap >= 0) {
+      SnapInfo& si = snap_info_[size_t(j.snap)];
+      si.io = false;
       if (d.ok) {
-        si.hash = h;
-        if (snap_by_hash_.emplace(h, d.op.snap).second) si.cached = true;  // the RAM copy is cached too
-        std::lock_guard lk(stats_mu_);
-        stats_.disk_read_bytes += slot_bytes_;
+        si.hash = j.snap_hash;
+        if (snap_by_hash_.emplace(j.snap_hash, j.snap).second) si.cached = true;
       }
-      if (seq) {
-        seq->loading = false;
-        seq->load_dslot = -1;
-        seq->load_id = 0;
-        if (!d.ok) {  // recomputed from the start
-          drop_prefix(*seq);
-          if (seq->cached_by_load) {
-            std::lock_guard lk(stats_mu_);
-            stats_.cached_tokens -= uint64_t(seq->cached);
-            seq->cached = seq->out.cached_tokens = 0;
-            seq->cached_by_load = false;
-          }
-        }
-      } else if (si.refs == 0) {
-        settle_snapshot(d.op.snap);
-      }
-    } else {
-      --spills_out_;
-      DiskInfo& di = disk_[size_t(d.op.dslot)];
-      const bool stored = d.ok && disk_on_ && disk_by_hash_.emplace(si.hash, d.op.dslot).second;
-      if (stored) {
-        di.hash = si.hash;
-        di.sum = d.sum;
-        di.valid = true;
-        di.refs = 0;
-        di.lru = disk_lru_.insert(disk_lru_.end(), d.op.dslot);
-        std::lock_guard lk(stats_mu_);
-        ++stats_.spills;
-        stats_.disk_write_bytes += slot_bytes_;
-      } else {
-        free_disk_.push_back(d.op.dslot);
-      }
-      if (si.refs == 0) {  // (a request that hit it meanwhile keeps the RAM copy; it is cached again when released)
-        if (stored) {
-          if (const auto f = snap_by_hash_.find(si.hash); f != snap_by_hash_.end() && f->second == d.op.snap)
-            snap_by_hash_.erase(f);
-          si.cached = false;
-          free_snaps_.push_back(d.op.snap);
-        } else {
-          settle_snapshot(d.op.snap);
+      if (!seq && si.refs == 0) settle_snapshot(j.snap);
+    }
+    if (!d.ok && !d.fatal)
+      std::fprintf(stderr, "engine: prefix store: a stored prefix could not be read back (%s); recomputing it\n",
+                   d.err.c_str());
+    if (seq) {
+      seq->loading = false;
+      seq->load_id = 0;
+      if (!d.ok) {  // recomputed from the start
+        drop_prefix(*seq);
+        if (seq->cached_by_load) {
+          std::lock_guard lk(stats_mu_);
+          stats_.cached_tokens -= uint64_t(seq->cached);
+          seq->cached = seq->out.cached_tokens = 0;
+          seq->cached_by_load = false;
         }
       }
     }

@@ -145,9 +145,15 @@ against them or against a second path to the same values, bit-identical where th
   groups, ~18 MB; NemoChonk: the DeltaProduct states and conv windows, ~28 MB).
   That
   state is snapshotted to pinned host memory at page boundaries, so a cached prefix is resumed exactly.
-  With `--snapshot-dir DIR --disk-snapshots N` the least recently used snapshots spill to a preallocated file
-  on a disk (O_DIRECT, one I/O thread; a disk hit is read back while other requests run), so the pinned
-  RAM can stay small (`--prefix-snapshots 2`) and many more prefixes stay resumable (not yet for NemoChonk Nano).
+- **Persistent prefix store** (`--snapshot-dir DIR`): as a request finishes, its KV pages and its deepest snapshot
+  (and the one at its prompt's end) are written to DIR, one file each (O_DIRECT, one I/O thread; pages already there
+  are only touched), and at shutdown whatever is still queued. A prefix thus outlives the KV pool, the RAM snapshots
+  and the process: after a restart, a redeploy or an llm-mode switch, NemoChonk Nano resumed a 48k-token prompt in
+  0.8 s instead of 36 s. A request whose prefix is only on disk gets pool pages for it and waits while they are read
+  back and checked (each record names its page's chain, tokens and checksum); the others keep running. Entries are
+  keyed by the checkpoint, the cache layout and the flags that change cached values (Hy4's expert formats), not by the
+  build; `--cache-gb` (default 150) bounds the directory, least recently used first, and entries unused for
+  `--cache-days` (default 30) go. A page is 3.7 MB for Hy4 flash and 2.7 MB for NemoChonk Nano (256 tokens).
 - **Speculative decoding** with each checkpoint's drafter: Hy4 flash's DFly2, a 5-layer block drafter over the
   target's own KV rows and indexer picks, 5 drafts per step, verified while the drafter's cumulative
   probability for them holds (at least 0.2 with NVFP4 experts, 0.4 with fp8), with the window rings, indexer
