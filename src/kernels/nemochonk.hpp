@@ -98,8 +98,12 @@ void nc_idx_scores(const float* qf, const float* wf, const int32_t* row_slot, co
 // The top `k` (<= 2048) keys of each row with pos >= k: idx [T][k] (unordered; ties at the threshold by lowest index).
 void nc_topk(const float* scores, int ld, const int32_t* pos, int T, int k, int32_t* idx, hipStream_t st);
 // out[t] = softmax(q_h . K_j / 16) V_j over row t's keys (all j <= pos when pos < k, else idx[t]), 16 heads of 256.
+// Steps of <= kNcAttnSplitRows rows with `part` (nc_attn_part_bytes()) split each row's keys over kNcAttnSplits
+// workgroups and merge their softmax states (decode: one row would otherwise run on one CU).
+constexpr int kNcAttnSplits = 32, kNcAttnSplitRows = 16;
+inline size_t nc_attn_part_bytes() { return size_t(kNcAttnSplitRows) * kNcAttnSplits * 16 * 258 * 4; }
 void nc_sparse_attn(const bf16* q, int ldq, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st);
+                    const int32_t* idx, int k, bf16* out, int T, hipStream_t st, float* part = nullptr);
 
 // ---- latent MoE -----------------------------------------------------------------------------------------------------
 // xa[p] = nc_fq32(x[eidx[p]]) for the P pair rows (K values each).
@@ -107,6 +111,14 @@ void nc_moe_gather_fq(const bf16* x, int ldx, const int32_t* eidx, bf16* xa, int
 // out[t] = bf16(sum_j y[pidx[t K + j]] * ewt[pidx[..]]) in fp32, in pidx order.
 void nc_moe_combine(const bf16* y, const int32_t* pidx, const float* ewt, bf16* out, int T, int K, int dim,
                     hipStream_t st);
+
+// ---- dense GEMM ---------------------------------------------------------------------------------------------------
+// C = A W^T, bf16 [M][K] x bf16 [N][K] -> bf16 or f32 [M][ldc], fp32 accumulation in 16-wide K steps (WMMA). gfx11:
+// 128 x 128 tiles, 8 waves of 64 x 32, double-buffered LDS with the next K slab prefetched in registers; elsewhere
+// gemm_bf16_wmma. K % 32 == 0.
+void nc_gemm_bf16(const bf16* a, int lda, const bf16* w, bf16* c, int ldc, int M, int N, int K, hipStream_t st);
+void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ldc, int M, int N, int K,
+                         hipStream_t st);
 
 // ---- misc ---------------------------------------------------------------------------------------------------------
 // bf16 -> f32 (small parameter vectors at load).

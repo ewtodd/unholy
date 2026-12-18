@@ -7,6 +7,10 @@
 //
 // --slots N runs the sequence in slot N - 1 (its pages after the earlier slots'). --device: a HIP device id; default
 // the first gfx1151 (the Strix Halo's GPU). Run with HIP_VISIBLE_DEVICES limited to it when the cards are serving.
+//
+// --bench N: a timing run instead, as serving steps it: the first N of the oracle's ids file as prefill chunks of
+// --chunk tokens with logits for each chunk's last row only (prefill tok/s per chunk), then --decode greedy
+// one-token steps (ms per token). No comparison.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -66,7 +70,7 @@ struct Row {  // log-softmax helpers over one row
 
 int main(int argc, char** argv) {
   std::string model_dir = "/scratch/models/nemochonk-nano-95b-a7b-preview", oracle, out_path;
-  int chunk = 512, decode = 8, slots = 1, device = -1;
+  int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -80,6 +84,7 @@ int main(int argc, char** argv) {
     else if (a == "--slots") slots = std::stoi(next());
     else if (a == "--device") device = std::stoi(next());
     else if (a == "--out") out_path = next();
+    else if (a == "--bench") bench = std::stoi(next());
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -88,7 +93,7 @@ int main(int argc, char** argv) {
   try {
     if (oracle.empty()) throw std::runtime_error("--oracle DIR");
     const auto meta = gufo::json::parse(read_text(oracle + "/meta.json"));
-    const int S = int(meta.find("S")->as_double());
+    const int S = bench > 0 ? bench : int(meta.find("S")->as_double());
     std::vector<int32_t> ids;
     {
       std::ifstream f(meta.find("ids")->get_str(), std::ios::binary);
@@ -97,18 +102,18 @@ int main(int argc, char** argv) {
       if (f.gcount() < std::streamsize(size_t(S) * 4)) throw std::runtime_error("ids file shorter than S");
       ids.assign(raw.begin(), raw.end());
     }
-    decode = std::clamp(decode, 0, S - 1);
-    const int P = S - decode;
+    if (bench <= 0) decode = std::clamp(decode, 0, S - 1);
+    const int P = bench > 0 ? S : S - decode;
 
     auto ck = model::Checkpoint::open(model_dir);
     const auto c = model::NemoChonkConfig::from_params(ck->config());
     if (device < 0) device = find_apu();
     engine::NemoChonkGeometry geo;
     geo.max_tokens = chunk;
-    geo.max_logit_rows = chunk;
+    geo.max_logit_rows = bench > 0 ? 8 : chunk;
     geo.max_slots = slots;
     geo.page_tokens = 64;
-    geo.max_seq = (S + 63) / 64 * 64;
+    geo.max_seq = (S + (bench > 0 ? decode : 0) + 63) / 64 * 64;
     const int pps = geo.max_seq / geo.page_tokens;
     geo.num_pages = pps * slots;
     const auto tl = std::chrono::steady_clock::now();
@@ -121,6 +126,39 @@ int main(int argc, char** argv) {
     m.set_block_tables(tables);
 
     const int V = c.vocab;
+    if (bench > 0) {
+      std::vector<float> lg;
+      double total = 0;
+      for (int s0 = 0; s0 < P; s0 += chunk) {
+        const int n = std::min(chunk, P - s0);
+        engine::StepInput in;
+        in.chunks.push_back({slot, s0, n, 0});
+        for (int i = 0; i < n; ++i) in.ids.push_back(ids[size_t(s0 + i)]), in.pos.push_back(s0 + i);
+        in.logit_rows.push_back(n - 1);
+        const auto ts = std::chrono::steady_clock::now();
+        m.step(in, lg);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+        total += dt;
+        std::printf("prefill [%6d, %6d): %.3f s, %.0f tok/s\n", s0, s0 + n, dt, n / dt);
+      }
+      std::printf("prefill: %d tokens in %.2f s, %.0f tok/s\n", P, total, P / total);
+      int32_t tok = int32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      const auto td = std::chrono::steady_clock::now();
+      for (int t = 0; t < decode; ++t) {
+        engine::StepInput in;
+        in.chunks.push_back({slot, P + t, 1, 0});
+        in.ids.push_back(tok);
+        in.pos.push_back(P + t);
+        in.logit_rows.push_back(0);
+        m.step(in, lg);
+        tok = int32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      }
+      if (decode)
+        std::printf("decode: %.1f ms/token over %d tokens at %d context\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count() * 1e3 / decode,
+                    decode, P);
+      return 0;
+    }
     std::ifstream orc(oracle + "/logits.bin", std::ios::binary);
     std::ofstream out;
     if (!out_path.empty()) out.open(out_path, std::ios::binary);

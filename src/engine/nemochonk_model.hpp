@@ -106,7 +106,7 @@ class NemoChonkModel : public StepModel {
   rt::DeviceBuffer ids_, pos_, row_slot_, logit_rows_;
   rt::DeviceBuffer X_, xn_, xq_, sc_, fn_, fq_, y_, routed_, shared_;
   rt::DeviceBuffer qkvg_, dbo_, ycv_, qn_, kn_, eg_, beta_, go_, gn_;
-  rt::DeviceBuffer qkv_, ln_, qi_, kwo_, qf_, wf_, scores_, topidx_, ao_;
+  rt::DeviceBuffer qkv_, ln_, qi_, kwo_, qf_, wf_, scores_, topidx_, ao_, apart_;
   rt::DeviceBuffer rlogits_, sel_, wt_, count_, off_, fill_, plan_, tiles_, rtiles_, eidx_, ewt_, row_expert_, pidx_;
   rt::DeviceBuffer rin_, xa_, eh_, ey_, racc_, rn_, sh_, dh_;
   rt::DeviceBuffer xl_, hl_, logits_;
