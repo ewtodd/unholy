@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     P += c;
   }
   // Tile lists: v1 runs of <= 64 rows, v2 of <= 128.
-  std::vector<k::Exl3Tile> t1, t2;
+  std::vector<k::MoeTile> t1, t2;
   for (int e = 0, row = 0; e < E; row += counts[size_t(e)], ++e) {
     for (int i = 0; i < counts[size_t(e)]; i += 64) t1.push_back({e, row + i, std::min(64, counts[size_t(e)] - i)});
     for (int i = 0; i < counts[size_t(e)]; i += 128) t2.push_back({e, row + i, std::min(128, counts[size_t(e)] - i)});
@@ -89,8 +89,8 @@ int main(int argc, char** argv) {
   for (auto& v : hsvh) v = f2h((rng() & 1 ? 1.0f : -1.0f) * (0.5f + 0.01f * float(rng() % 100)));
 
   rt::DeviceBuffer dtr(dev, htr.size() * 4), dx(dev, hx.size() * 2), dsvh(dev, hsvh.size() * 2),
-      dtab(dev, size_t(E) * 8), dstab(dev, size_t(E) * 8), dt1(dev, t1.size() * sizeof(k::Exl3Tile)),
-      dt2(dev, t2.size() * sizeof(k::Exl3Tile)), o1(dev, size_t(P) * N * 2), o2(dev, size_t(P) * N * 2);
+      dtab(dev, size_t(E) * 8), dstab(dev, size_t(E) * 8), dt1(dev, t1.size() * sizeof(k::MoeTile)),
+      dt2(dev, t2.size() * sizeof(k::MoeTile)), o1(dev, size_t(P) * N * 2), o2(dev, size_t(P) * N * 2);
   UH_CHECK(hipMemcpy(dtr.data(), htr.data(), htr.size() * 4, hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(dx.data(), hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(dsvh.data(), hsvh.data(), hsvh.size() * 2, hipMemcpyHostToDevice));
@@ -101,8 +101,8 @@ int main(int argc, char** argv) {
   }
   UH_CHECK(hipMemcpy(dtab.data(), tab.data(), tab.size() * 8, hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(dstab.data(), stab.data(), stab.size() * 8, hipMemcpyHostToDevice));
-  UH_CHECK(hipMemcpy(dt1.data(), t1.data(), t1.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
-  UH_CHECK(hipMemcpy(dt2.data(), t2.data(), t2.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
+  UH_CHECK(hipMemcpy(dt1.data(), t1.data(), t1.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
+  UH_CHECK(hipMemcpy(dt2.data(), t2.data(), t2.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
   UH_CHECK(hipMemset(o1.data(), 0, o1.size()));
   UH_CHECK(hipMemset(o2.data(), 0, o2.size()));
   const auto* trt = dtab.as<const uint16_t*>();
@@ -117,11 +117,11 @@ int main(int argc, char** argv) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / nrep;
   };
   const double ms1 = no_v1 ? 0.0 : time([&] {
-    k::exl3_grouped_gemm_v1(dx.as<uint16_t>(), K, dt1.as<k::Exl3Tile>(), int(t1.size()), trt, svt, bits,
+    k::exl3_grouped_gemm_v1(dx.as<uint16_t>(), K, dt1.as<k::MoeTile>(), int(t1.size()), trt, svt, bits,
                             o1.as<uint16_t>(), N, N, nullptr);
   });
   const double ms2 = time([&] {
-    k::exl3_grouped_gemm(dx.as<uint16_t>(), K, dt2.as<k::Exl3Tile>(), int(t2.size()), trt, svt, bits,
+    k::exl3_grouped_gemm(dx.as<uint16_t>(), K, dt2.as<k::MoeTile>(), int(t2.size()), trt, svt, bits,
                          o2.as<uint16_t>(), N, N, nullptr);
   }, reps);
   std::vector<uint16_t> a(size_t(P) * N), b(size_t(P) * N);
@@ -139,25 +139,25 @@ int main(int argc, char** argv) {
   double gemv_ms = 0, maxrel = 0, gemv_fused_ms = 0;
   size_t gemv_fused_diff = 0;
   if (!gemm_only) {
-    std::vector<k::Exl3Tile> tv;
+    std::vector<k::MoeTile> tv;
     int rowsv = 0;
     for (int e = 0; e < E; ++e) {
       const int r = gemv_rows > 0 ? gemv_rows : 1 + int(rng() % 8);
       tv.push_back({e, rowsv, r});
       rowsv += r;
     }
-    rt::DeviceBuffer dtv(dev, tv.size() * sizeof(k::Exl3Tile)), yp(dev, size_t(rowsv) * N * 4),
+    rt::DeviceBuffer dtv(dev, tv.size() * sizeof(k::MoeTile)), yp(dev, size_t(rowsv) * N * 4),
         og(dev, size_t(rowsv) * N * 2), ov(dev, size_t(rowsv) * N * 2), dxv(dev, size_t(rowsv) * K * 2);
     {  // its own input rows (the GEMM's P rows may be fewer)
       std::vector<uint16_t> hxv(size_t(rowsv) * K);
       for (auto& v : hxv) v = f2h(nd(rng) * 0.3f);
       UH_CHECK(hipMemcpy(dxv.data(), hxv.data(), hxv.size() * 2, hipMemcpyHostToDevice));
     }
-    UH_CHECK(hipMemcpy(dtv.data(), tv.data(), tv.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
-    k::exl3_grouped_gemm(dxv.as<uint16_t>(), K, dtv.as<k::Exl3Tile>(), int(tv.size()), trt, svt, bits,
+    UH_CHECK(hipMemcpy(dtv.data(), tv.data(), tv.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
+    k::exl3_grouped_gemm(dxv.as<uint16_t>(), K, dtv.as<k::MoeTile>(), int(tv.size()), trt, svt, bits,
                          og.as<uint16_t>(), N, N, nullptr);
     gemv_ms = time([&] {
-      k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::Exl3Tile>(), int(tv.size()), trt, svt, bits,
+      k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::MoeTile>(), int(tv.size()), trt, svt, bits,
                            yp.as<float>(), ov.as<uint16_t>(), N, N, nullptr);
     });
     std::vector<uint16_t> g(size_t(rowsv) * N), v(size_t(rowsv) * N);
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
       rt::DeviceBuffer of(dev, size_t(rowsv) * N * 2), cnt(dev, tv.size() * (N / 128) * 4);
       UH_CHECK(hipMemset(cnt.data(), 0, cnt.size()));
       gemv_fused_ms = time([&] {
-        k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::Exl3Tile>(), int(tv.size()), trt, svt, bits, yp.as<float>(),
+        k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::MoeTile>(), int(tv.size()), trt, svt, bits, yp.as<float>(),
                              of.as<uint16_t>(), N, N, nullptr, nullptr, cnt.as<uint32_t>());
       });
       std::vector<uint16_t> f(size_t(rowsv) * N);
@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
       UH_CHECK(hipEventCreate(&e1));
       auto run = [&] {
         for (int g = 0; g < groups; ++g)
-          k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::Exl3Tile>() + size_t(g) * gemv_tiles, gemv_tiles, trt,
+          k::exl3_grouped_gemv(dxv.as<uint16_t>(), K, dtv.as<k::MoeTile>() + size_t(g) * gemv_tiles, gemv_tiles, trt,
                                svt, bits, yp.as<float>(), of.as<uint16_t>(), N, N, nullptr, nullptr,
                                cnt.as<uint32_t>());
       };
@@ -238,23 +238,23 @@ int main(int argc, char** argv) {
     for (auto& v : hsuh) v = f2h((rng() & 1 ? 1.0f : -1.0f) * (0.5f + 0.01f * float(rng() % 100)));
     rt::DeviceBuffer dxb(dev, hxb.size() * 2), dsuh(dev, hsuh.size() * 2), dtab3(dev, 3 * 8), dzero(dev, size_t(rows) * 4),
         dxh(dev, size_t(rows) * K * 2), dyp(dev, size_t(rows) * N * 4), dcnt(dev, size_t(N / 128) * 4),
-        oa(dev, size_t(rows) * N * 2), ob(dev, size_t(rows) * N * 2), dt(dev, sizeof(k::Exl3Tile));
+        oa(dev, size_t(rows) * N * 2), ob(dev, size_t(rows) * N * 2), dt(dev, sizeof(k::MoeTile));
     UH_CHECK(hipMemcpy(dxb.data(), hxb.data(), hxb.size() * 2, hipMemcpyHostToDevice));
     UH_CHECK(hipMemcpy(dsuh.data(), hsuh.data(), hsuh.size() * 2, hipMemcpyHostToDevice));
     const void* t3[3] = {tab[0], dsuh.data(), stab[0]};
     UH_CHECK(hipMemcpy(dtab3.data(), t3, sizeof t3, hipMemcpyHostToDevice));
     UH_CHECK(hipMemset(dzero.data(), 0, dzero.size()));
     UH_CHECK(hipMemset(dcnt.data(), 0, dcnt.size()));
-    const k::Exl3Tile t{0, 0, rows};
+    const k::MoeTile t{0, 0, rows};
     UH_CHECK(hipMemcpy(dt.data(), &t, sizeof t, hipMemcpyHostToDevice));
     const auto* t3d = dtab3.as<const uint16_t*>();
     sep_ms = time([&] {
       k::exl3_xform_in(dxb.as<uint16_t>(), K, dzero.as<int32_t>(), t3d + 1, dxh.as<uint16_t>(), rows, K, false, nullptr);
-      k::exl3_grouped_gemv(dxh.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), 1, t3d, t3d + 2, bits, dyp.as<float>(),
+      k::exl3_grouped_gemv(dxh.as<uint16_t>(), K, dt.as<k::MoeTile>(), 1, t3d, t3d + 2, bits, dyp.as<float>(),
                            oa.as<uint16_t>(), N, N, nullptr);
     });
     fused_ms = time([&] {
-      k::exl3_linear_gemv(dxb.as<uint16_t>(), K, K, dt.as<k::Exl3Tile>(), 1, t3d, bits, dyp.as<float>(),
+      k::exl3_linear_gemv(dxb.as<uint16_t>(), K, K, dt.as<k::MoeTile>(), 1, t3d, bits, dyp.as<float>(),
                           dcnt.as<uint32_t>(), ob.as<uint16_t>(), N, N, nullptr);
     });
     std::vector<uint16_t> a2(size_t(rows) * N), b2(size_t(rows) * N);

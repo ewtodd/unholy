@@ -360,7 +360,7 @@ size_t hy4_expert_bytes(const Hy4Config& c, Hy4ExpertFormat f) {
 
 int hy4_expert_tile_rows(bool mx, int tokens) {
   if (!mx) return tokens <= kHy4GemvTokens ? k::kHy4GemvRows : k::kHy4TileRows;
-  return k::mx_use_gemv(tokens) ? k::kMxGemvTileRows : k::kExl3TileRows;
+  return k::mx_use_gemv(tokens) ? k::kMxGemvTileRows : k::kMoeTileRows;
 }
 
 int hy4_max_tiles(const Hy4Config& c, int max_tokens) {
@@ -1161,14 +1161,14 @@ std::vector<size_t> scratch_sizes(const Hy4Config& c, int max_tokens, int max_se
       T * 2 * I * 2, T * I * 2, T * I * 2,  // shared gate (or gate and up, [T][2 I]), up, h
       E * 4, E * 4, E * 4,                // MoE count, off, fill
       2 * sizeof(k::MoePlan),
-      (max_tiles + E + 1) * sizeof(k::Exl3Tile),
-      (max_tiles + E + 1) * sizeof(k::Exl3Tile),
+      (max_tiles + E + 1) * sizeof(k::MoeTile),
+      (max_tiles + E + 1) * sizeof(k::MoeTile),
       size_t(c.n_layers) * E * 4,         // routing histogram: prefill-sized steps
       size_t(c.n_layers) * E * 4,         // routing histogram: decode-sized steps
       T * c.inter * 2, T * c.inter * 2, T * c.inter * 2,  // dense MLP
       T * 1536 * 2,                       // Engram rows
       T * 5 * D * 4,                      // Engram projections (fp32)
-      (T / k::kHy4GemvRows + T / k::kHy4TileRows + 4) * sizeof(k::Exl3Tile),  // fp8 linears' tiles (8-row, 64-row)
+      (T / k::kHy4GemvRows + T / k::kHy4TileRows + 4) * sizeof(k::MoeTile),  // fp8 linears' tiles (8-row, 64-row)
       k::hy4_attn_split_bytes(std::max(c.heads_sparse, c.heads_window)),       // split attention partials
       k::hy4_ihc_ws_bytes(max_tokens, c.hc, c.dim),                             // hc mix partials, counters
   };

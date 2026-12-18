@@ -246,8 +246,8 @@ Scratch make_scratch(const Dsv4Config& c, int dev, int max_tokens, int max_seq, 
   s.dispatch.off = rt::DeviceBuffer(dev, size_t(c.n_experts) * 4);
   s.dispatch.fill = rt::DeviceBuffer(dev, size_t(c.n_experts) * 4);
   s.dispatch.plan = rt::DeviceBuffer(dev, 2 * sizeof(kernels::MoePlan));  // a two-part step's two parts
-  s.dispatch.ltiles = rt::DeviceBuffer(dev, size_t(s.dispatch.max_tiles) * sizeof(kernels::Exl3Tile));
-  s.dispatch.rtiles = rt::DeviceBuffer(dev, size_t(s.dispatch.max_tiles) * sizeof(kernels::Exl3Tile));
+  s.dispatch.ltiles = rt::DeviceBuffer(dev, size_t(s.dispatch.max_tiles) * sizeof(kernels::MoeTile));
+  s.dispatch.rtiles = rt::DeviceBuffer(dev, size_t(s.dispatch.max_tiles) * sizeof(kernels::MoeTile));
   return s;
 }
 
@@ -313,7 +313,7 @@ Exl3MoeScratch make_exl3_moe_scratch(const Dsv4Config& c, int dev, int rows, boo
   s.h1 = rt::DeviceBuffer(dev, R * c.moe_inter * 2);
   s.h3 = rt::DeviceBuffer(dev, R * c.moe_inter * 2);
   s.xh2 = rt::DeviceBuffer(dev, R * c.moe_inter * 2);
-  s.tiles = rt::DeviceBuffer(dev, size_t(s.max_tiles) * sizeof(kernels::Exl3Tile));
+  s.tiles = rt::DeviceBuffer(dev, size_t(s.max_tiles) * sizeof(kernels::MoeTile));
   s.row_expert = rt::DeviceBuffer(dev, R * 4);
   if (exl3) s.yp = rt::DeviceBuffer(dev, R * size_t(std::max(c.dim, c.moe_inter)) * 4);  // the EXL3 GEMV's partials
   // [max_tiles][moe_inter / 128] for the GLU, then [dim / 128] for the token sums
@@ -341,21 +341,21 @@ bool mx_fast_enabled() {
 }
 bool routed_fast(const LayerWeights& w) { return w.exl3_experts ? exl3_fast_enabled() : mx_fast_enabled(); }
 
-std::vector<kernels::Exl3Tile> exl3_tiles(const std::vector<std::array<int, 3>>& runs) {
-  std::vector<kernels::Exl3Tile> t;
+std::vector<kernels::MoeTile> exl3_tiles(const std::vector<std::array<int, 3>>& runs) {
+  std::vector<kernels::MoeTile> t;
   for (const auto& r : runs)
-    for (int i = 0; i < r[2]; i += k::kExl3TileRows) t.push_back({r[0], r[1] + i, std::min(k::kExl3TileRows, r[2] - i)});
+    for (int i = 0; i < r[2]; i += k::kMoeTileRows) t.push_back({r[0], r[1] + i, std::min(k::kMoeTileRows, r[2] - i)});
   return t;
 }
 
 void exl3_moe_forward(const Dsv4Config& c, const LayerWeights& w, const uint16_t* in, const float* rw,
-                      const int32_t* row_expert, const std::vector<kernels::Exl3Tile>& tiles, int P,
+                      const int32_t* row_expert, const std::vector<kernels::MoeTile>& tiles, int P,
                       const Exl3MoeScratch& s, uint16_t* out, hipStream_t st) {
   if (tiles.empty()) return;
   if (int(tiles.size()) > s.max_tiles || P > s.rows) throw std::runtime_error("exl3_moe_forward: scratch too small");
   const int D = c.dim, I = c.moe_inter, E = c.n_experts;
-  auto* dt = s.tiles.as<kernels::Exl3Tile>();
-  UH_CHECK(hipMemcpyAsync(dt, tiles.data(), tiles.size() * sizeof(kernels::Exl3Tile), hipMemcpyHostToDevice, st));
+  auto* dt = s.tiles.as<kernels::MoeTile>();
+  UH_CHECK(hipMemcpyAsync(dt, tiles.data(), tiles.size() * sizeof(kernels::MoeTile), hipMemcpyHostToDevice, st));
   const int nt = int(tiles.size());
   uint16_t* xh1 = s.xh1.as<uint16_t>();
   uint16_t* xh3 = s.xh3.as<uint16_t>();
@@ -396,7 +396,7 @@ ScratchPart::~ScratchPart() { g_part = {prev_[0], prev_[1], prev_[2], prev_[3]};
 
 void mx_moe_forward_dev_q(const Dsv4Config& c, const LayerWeights& w, const uint8_t* q, const uint8_t* s,
                           const int32_t* p2u, const kernels::MoePlan* plan, const float* rw, const int32_t* row_expert,
-                          const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev, int P,
+                          const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev, int P,
                           const Exl3MoeScratch& sc, uint16_t* out, hipStream_t st, const int32_t* u2p) {
   if (P > sc.rows) throw std::runtime_error("mx_moe_forward_dev_q: scratch too small");
   if (w.exl3_experts) throw std::runtime_error("mx_moe_forward_dev_q: native MXFP4 experts only");
@@ -413,7 +413,7 @@ void mx_moe_forward_dev_q(const Dsv4Config& c, const LayerWeights& w, const uint
     if (gemv) k::mx_grouped_gemv(a...);
     else k::mx_grouped_gemm(a...);
   };
-  const int rows = std::min(P / c.n_active, k::kExl3TileRows);  // an expert has at most one row per token
+  const int rows = std::min(P / c.n_active, k::kMoeTileRows);  // an expert has at most one row per token
   if (gemv && I % 128 == 0) {  // the SwiGLU transform in the w1 / w3 launch
     k::mx_grouped_gemv(xa, D, tiles, max_tiles, tab(0, 0), tab(0, 1), g, I, I, st, ntiles_dev, tab(1, 0), tab(1, 1), u,
                        rows, k::MxGlu{rw, row_expert, tab(2, 1), hh, c.swiglu_limit, sc.counters.as<uint32_t>()});
@@ -440,7 +440,7 @@ void mx_moe_forward_dev_q(const Dsv4Config& c, const LayerWeights& w, const uint
 }
 
 void exl3_moe_forward_dev(const Dsv4Config& c, const LayerWeights& w, const uint16_t* in, const float* rw,
-                          const int32_t* row_expert, const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev,
+                          const int32_t* row_expert, const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev,
                           int P, const Exl3MoeScratch& s, uint16_t* out, hipStream_t st, const int32_t* in_rows) {
   if (in_rows && w.exl3_experts) throw std::runtime_error("exl3_moe_forward_dev: EXL3 experts take gathered pair rows");
   if (P > s.rows) throw std::runtime_error("exl3_moe_forward_dev: scratch too small");
@@ -458,7 +458,7 @@ void exl3_moe_forward_dev(const Dsv4Config& c, const LayerWeights& w, const uint
       if (gemv) k::mx_grouped_gemv(a...);
       else k::mx_grouped_gemm(a...);
     };
-    const int rows = std::min(P / c.n_active, k::kExl3TileRows);  // an expert has at most one row per token
+    const int rows = std::min(P / c.n_active, k::kMoeTileRows);  // an expert has at most one row per token
     if (gemv && I % 128 == 0) {  // the SwiGLU transform in the w1 / w3 launch
       k::mx_grouped_gemv(xa, D, tiles, max_tiles, tab(0, 0), tab(0, 1), g, I, I, st, ntiles_dev, tab(1, 0), tab(1, 1), u,
                          rows, k::MxGlu{rw, row_expert, tab(2, 1), hh, c.swiglu_limit, s.counters.as<uint32_t>()});
@@ -1058,8 +1058,8 @@ MoeDispatch moe_device_dispatch(const Dsv4Config& c, const LayerWeights& w, cons
   int32_t* off = ds.off.as<int32_t>();
   int32_t* fill = ds.fill.as<int32_t>();
   auto* plan = dispatch_plan(scr);
-  auto* lt = ds.ltiles.as<k::Exl3Tile>();
-  auto* rtl = ds.rtiles.as<k::Exl3Tile>();
+  auto* lt = ds.ltiles.as<k::MoeTile>();
+  auto* rtl = ds.rtiles.as<k::MoeTile>();
   int32_t* eidx = B<int32_t>(scr, kEIdx);
   float* ewt = B<float>(scr, kEWt);
   int32_t* pidx = B<int32_t>(scr, kPairIdx);
@@ -1067,7 +1067,7 @@ MoeDispatch moe_device_dispatch(const Dsv4Config& c, const LayerWeights& w, cons
   bf16* pair_in = B<bf16>(scr, kPairIn);
   bf16* pair_out = B<bf16>(scr, kPairOut);
   uint32_t* hist = scr.route_hist.as<uint32_t>() + size_t(w.layer) * E;
-  const int tile_rows = !w.exl3_experts && k::mx_use_gemv(class_rows(T)) ? k::kMxGemvTileRows : k::kExl3TileRows;
+  const int tile_rows = !w.exl3_experts && k::mx_use_gemv(class_rows(T)) ? k::kMxGemvTileRows : k::kMoeTileRows;
   const bool any_remote = w.n_resident < E;
   bool qin = false, combined = false;
   if (any_remote) {

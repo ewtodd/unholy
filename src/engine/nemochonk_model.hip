@@ -319,9 +319,9 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
   fill_ = buf(E * 4);
   UH_CHECK(hipMemset(fill_.data(), 0, E * 4));
   plan_ = buf(sizeof(k::MoePlan));
-  max_tiles_ = int((P + k::kExl3TileRows - 1) / k::kExl3TileRows + E);
-  tiles_ = buf(size_t(max_tiles_) * sizeof(k::Exl3Tile));
-  rtiles_ = buf(size_t(max_tiles_) * sizeof(k::Exl3Tile));
+  max_tiles_ = int((P + k::kMoeTileRows - 1) / k::kMoeTileRows + E);
+  tiles_ = buf(size_t(max_tiles_) * sizeof(k::MoeTile));
+  rtiles_ = buf(size_t(max_tiles_) * sizeof(k::MoeTile));
   eidx_ = buf(P * 4);
   ewt_ = buf(P * 4);
   row_expert_ = buf(P * 4);
@@ -985,9 +985,9 @@ void NemoChonkModel::moe(const Block& b, int T) {
   auto* plan = ptr<k::MoePlan>(plan_);
   k::moe_count(ptr<int32_t>(sel_), T, K, ptr<int32_t>(count_), E, st_);
   const bool gv = k::mx_use_gemv(T);  // decode-sized steps: 8-row tiles through the grouped GEMV
-  k::moe_plan(ptr<int32_t>(count_), ptr<uint8_t>(resident_), E, P, plan, ptr<k::Exl3Tile>(tiles_),
-              ptr<k::Exl3Tile>(rtiles_), ptr<int32_t>(off_), ptr<int32_t>(fill_), max_tiles_, st_,
-              gv ? k::kMxGemvTileRows : k::kExl3TileRows);
+  k::moe_plan(ptr<int32_t>(count_), ptr<uint8_t>(resident_), E, P, plan, ptr<k::MoeTile>(tiles_),
+              ptr<k::MoeTile>(rtiles_), ptr<int32_t>(off_), ptr<int32_t>(fill_), max_tiles_, st_,
+              gv ? k::kMxGemvTileRows : k::kMoeTileRows);
   k::moe_scatter(ptr<int32_t>(sel_), ptr<float>(wt_), T, K, ptr<int32_t>(off_), ptr<int32_t>(fill_),
                  ptr<int32_t>(eidx_), ptr<float>(ewt_), ptr<int32_t>(row_expert_), ptr<int32_t>(pidx_), st_);
   // routed: latent down, experts, combine, norm, up
@@ -996,15 +996,15 @@ void NemoChonkModel::moe(const Block& b, int T) {
   const auto* tab = ptr<const uint8_t* const>(b.tabs);
   const int nt = gv ? std::min(max_tiles_, P + E) : max_tiles_;
   // w1 (K = 768, below the GEMV's K % 512) always through the GEMM; its tiles are the plan's either way.
-  k::mx_grouped_gemm(ptr<bf16>(xa_), Lt, ptr<k::Exl3Tile>(tiles_), nt, tab, tab + E, ptr<bf16>(eh_), I, I, st_,
+  k::mx_grouped_gemm(ptr<bf16>(xa_), Lt, ptr<k::MoeTile>(tiles_), nt, tab, tab + E, ptr<bf16>(eh_), I, I, st_,
                      tiles_count(plan));
   if (gv) {
     k::nc_relu2(ptr<bf16>(eh_), I, P, I, c_.clamp, true, true, st_);
-    k::mx_grouped_gemv(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
+    k::mx_grouped_gemv(ptr<bf16>(eh_), I, ptr<k::MoeTile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
                        Lt, st_, tiles_count(plan));
   } else {  // (fused into w2's input tiles it was slower: w2's 6 column blocks each redo the activation)
     k::nc_relu2(ptr<bf16>(eh_), I, P, I, c_.clamp, true, true, st_);
-    k::mx_grouped_gemm(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
+    k::mx_grouped_gemm(ptr<bf16>(eh_), I, ptr<k::MoeTile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
                        Lt, st_, tiles_count(plan));
   }
   k::nc_moe_combine(ptr<bf16>(ey_), ptr<int32_t>(pidx_), ptr<float>(ewt_), ptr<bf16>(racc_), T, K, Lt, st_);

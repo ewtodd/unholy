@@ -7,9 +7,25 @@
 #include <cstdint>
 
 #include "kernels/elem_fast.hpp"
-#include "kernels/exl3_moe.hpp"
 
 namespace unholy::kernels {
+
+using bf16 = uint16_t;
+
+// A run of up to kMoeTileRows pair rows of one expert.
+constexpr int kMoeTileRows = 128;
+struct MoeTile {
+  int expert, row0, rows;
+};
+
+// Per token of a step, the fp32 sum of its pair rows of an expert GEMV's output (glm_remote_partial's arithmetic):
+// dst[u] = sum over j of out[u2p[u * K + j]] (j ascending, -1 skipped), u < *n_tokens; dst [tokens][N].
+struct MoeTokenSums {
+  const int32_t* u2p = nullptr;
+  const int* n_tokens = nullptr;
+  float* dst = nullptr;
+  int K = 0;
+};
 
 struct MoePlan {
   int P;               // pair rows (T * K)
@@ -26,17 +42,17 @@ void moe_trace(const int32_t* sel, int n, uint8_t* dst, hipStream_t st);
 void moe_count(const int32_t* sel, int T, int K, int32_t* count, int E, hipStream_t st, uint32_t* hist = nullptr);
 // `resident` [E]: 1 = this device holds the expert. Clears `fill`, and `count` for the next moe_count.
 // Tiles hold <= tile_rows rows.
-void moe_plan(int32_t* count, const uint8_t* resident, int E, int P, MoePlan* plan, Exl3Tile* local_tiles,
-              Exl3Tile* remote_tiles, int32_t* off, int32_t* fill, int max_tiles, hipStream_t st,
-              int tile_rows = kExl3TileRows);
+void moe_plan(int32_t* count, const uint8_t* resident, int E, int P, MoePlan* plan, MoeTile* local_tiles,
+              MoeTile* remote_tiles, int32_t* off, int32_t* fill, int max_tiles, hipStream_t st,
+              int tile_rows = kMoeTileRows);
 void moe_scatter(const int32_t* sel, const float* wt, int T, int K, const int32_t* off, int32_t* fill, int32_t* eidx,
                  float* ewt, int32_t* row_expert, int32_t* pidx, hipStream_t st);
 // Rows [remote0, P) (and their weights / experts) between two buffers with the same row indexing,
 // e.g. device pair rows -> pinned host staging; grids sized for max_rows.
 // The remote side's per-layer inputs (plan, remote tiles, rows' routing weights and experts) into its
 // staging, by a kernel: stream-ordered with the flag packets around it.
-void stage_remote(const MoePlan* plan, const Exl3Tile* rtiles, const float* ewt, const int32_t* row_expert,
-                  MoePlan* plan_dst, Exl3Tile* tiles_dst, float* w_dst, int32_t* e_dst, int max_rows, hipStream_t st);
+void stage_remote(const MoePlan* plan, const MoeTile* rtiles, const float* ewt, const int32_t* row_expert,
+                  MoePlan* plan_dst, MoeTile* tiles_dst, float* w_dst, int32_t* e_dst, int max_rows, hipStream_t st);
 void copy_remote_rows(const uint16_t* src, uint16_t* dst, const MoePlan* plan, int dim, int max_rows, hipStream_t st);
 // Compact remote inputs (native MXFP4 experts): the tokens with at least one remote pair, in token
 // order. tok2u [T] (-1: none), u2t [T] (compact -> token), plan->n_remote_tokens, and p2u_dst[p] = the
@@ -85,14 +101,14 @@ struct MoeSmallArgs {
   const uint8_t* resident;
   int E, P, max_tiles, tile_rows;
   MoePlan* plan;
-  Exl3Tile *lt, *rtl;
+  MoeTile *lt, *rtl;
   int32_t* eidx;
   float* ewt;
   int32_t *row_expert, *pidx;
   bool remote, qin;              // experts elsewhere; their inputs go as compact fp8 tokens (remote_tokens)
   int32_t *tok2u, *u2t, *p2u_dst, *u2p_dst;  // remote_tokens (u2p_dst: null without combined outputs)
   MoePlan* plan_dst;             // stage_remote
-  Exl3Tile* tiles_dst;
+  MoeTile* tiles_dst;
   float* w_dst;
   int32_t* e_dst;
   // GLM's routing in the same launch (null: sel / wt are inputs): glm_route's sigmoid(logits) + bias, its top K and

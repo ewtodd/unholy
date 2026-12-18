@@ -30,8 +30,8 @@
 #include "kernels/hy4.hpp"
 #include "kernels/tp.hpp"
 #include "kernels/moe_dispatch.hpp"
-#include "model/dsv4.hpp"
-#include "model/forward_ref.hpp"
+#include "model/loader.hpp"
+#include "model/types.hpp"
 #include "model/safetensors.hpp"
 #include "rt/arena.hpp"
 #include "rt/hip.hpp"
@@ -290,12 +290,12 @@ void hy4_head_forward(const Hy4Config& c, const Hy4HeadWeights& h, const Hy4Scra
 // down, times the routing weight rw [P] -> out [P][latent]. eh / gu: [P][moe_inter] / [P][2 moe_inter] scratch.
 // Tiles of hy4_expert_tile_rows(w, tokens) rows.
 void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_t* xa, const float* rw,
-                     const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev, int P, uint16_t* gu,
+                     const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev, int P, uint16_t* gu,
                      uint16_t* eh, uint16_t* out, hipStream_t st, const int* row0_dev = nullptr,
                      const int* row1_dev = nullptr);
 
 // Rows per expert tile for a step of `tokens` tokens: fp8 kHy4GemvRows up to kHy4GemvTokens tokens, else kHy4TileRows; MXFP4 the mx GEMV's when mx_use_gemv(tokens),
-// else kExl3TileRows. hy4_max_tiles: the tile list's room for a step of up to max_tokens tokens.
+// else kMoeTileRows. hy4_max_tiles: the tile list's room for a step of up to max_tokens tokens.
 constexpr int kHy4GemvTokens = 32;  // steps of up to this many tokens take the fp8 GEMVs
 constexpr int kHy4DecodeHistTokens = 64;  // steps of up to this many tokens count in kBufRouteHistDecode (8 x 6 rows)
 int hy4_expert_tile_rows(bool mx, int tokens);

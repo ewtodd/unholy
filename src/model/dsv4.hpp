@@ -20,6 +20,7 @@
 
 #include "gufo/json.hpp"
 #include "model/safetensors.hpp"
+#include "model/types.hpp"
 #include "rt/arena.hpp"
 #include "rt/hip.hpp"
 
@@ -50,19 +51,6 @@ struct Dsv4Config {
 // `yarn` = the compressed-layer family (compress_rope_theta + YaRN); otherwise rope_theta, no YaRN.
 std::vector<float> rope_table(const Dsv4Config& c, int max_pos, bool yarn);
 
-// A device copy of one checkpoint tensor (raw bytes, optional dtype conversion): owns its buffer, or
-// points into an Arena that outlives it.
-struct DevTensor {
-  rt::DeviceBuffer buf;
-  void* ptr = nullptr;
-  DType dtype = DType::Unknown;
-  std::vector<int64_t> shape;
-  template <typename T>
-  T* p() const {
-    return static_cast<T*>(ptr);
-  }
-  explicit operator bool() const { return ptr != nullptr; }
-};
 
 struct Fp8Linear {  // e4m3 [out, in] + e8m0 [ceil(out/128), in/128]
   DevTensor w, s;

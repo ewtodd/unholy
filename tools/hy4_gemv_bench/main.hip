@@ -97,12 +97,12 @@ int main(int argc, char** argv) {
   UH_CHECK(hipMalloc(&dy, size_t(E) * R * N * 2));
   UH_CHECK(hipMalloc(&dwt, size_t(E) * 8));
   UH_CHECK(hipMalloc(&dst, size_t(E) * 8));
-  UH_CHECK(hipMalloc(&dtiles, size_t(E) * sizeof(k::Exl3Tile)));
+  UH_CHECK(hipMalloc(&dtiles, size_t(E) * sizeof(k::MoeTile)));
   UH_CHECK(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(ds, sc.data(), sc.size(), hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
   std::vector<const void*> wt(static_cast<size_t>(E)), stab(static_cast<size_t>(E));
-  std::vector<k::Exl3Tile> tiles(static_cast<size_t>(E));
+  std::vector<k::MoeTile> tiles(static_cast<size_t>(E));
   for (int e = 0; e < E; ++e) {
     wt[size_t(e)] = static_cast<uint8_t*>(dw) + size_t(e) * wbytes;
     stab[size_t(e)] = static_cast<uint8_t*>(ds) + size_t(e) * sbytes;
@@ -110,16 +110,16 @@ int main(int argc, char** argv) {
   }
   UH_CHECK(hipMemcpy(dwt, wt.data(), size_t(E) * 8, hipMemcpyHostToDevice));
   UH_CHECK(hipMemcpy(dst, stab.data(), size_t(E) * 8, hipMemcpyHostToDevice));
-  UH_CHECK(hipMemcpy(dtiles, tiles.data(), tiles.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
+  UH_CHECK(hipMemcpy(dtiles, tiles.data(), tiles.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
   hipStream_t st;
   UH_CHECK(hipStreamCreate(&st));
   std::function<void()> call = [&] {
     if (nv)
-      k::hy4_nvfp4_grouped_gemv(static_cast<uint16_t*>(dx), K, K, static_cast<k::Exl3Tile*>(dtiles), E,
+      k::hy4_nvfp4_grouped_gemv(static_cast<uint16_t*>(dx), K, K, static_cast<k::MoeTile*>(dtiles), E,
                                 static_cast<const uint8_t* const*>(dwt), static_cast<const uint8_t* const*>(dst),
                                 static_cast<uint16_t*>(dy), N, N, st);
     else
-      k::hy4_fp8_grouped_gemv(static_cast<uint16_t*>(dx), K, K, static_cast<k::Exl3Tile*>(dtiles), E,
+      k::hy4_fp8_grouped_gemv(static_cast<uint16_t*>(dx), K, K, static_cast<k::MoeTile*>(dtiles), E,
                               static_cast<const uint8_t* const*>(dwt), static_cast<const uint16_t* const*>(dst),
                               static_cast<uint16_t*>(dy), N, N, st);
   };
@@ -127,11 +127,11 @@ int main(int argc, char** argv) {
   if (gemm) {
     call = [&] {
       if (nv)
-        k::hy4_nvfp4_grouped_gemm(static_cast<uint16_t*>(dx), K, static_cast<k::Exl3Tile*>(dtiles), E,
+        k::hy4_nvfp4_grouped_gemm(static_cast<uint16_t*>(dx), K, static_cast<k::MoeTile*>(dtiles), E,
                                   static_cast<const uint8_t* const*>(dwt), static_cast<const uint8_t* const*>(dst),
                                   static_cast<uint16_t*>(dy), N, N, st);
       else
-        k::hy4_fp8_grouped_gemm(static_cast<uint16_t*>(dx), K, static_cast<k::Exl3Tile*>(dtiles), E,
+        k::hy4_fp8_grouped_gemm(static_cast<uint16_t*>(dx), K, static_cast<k::MoeTile*>(dtiles), E,
                                 static_cast<const uint8_t* const*>(dwt), static_cast<const uint16_t* const*>(dst),
                                 static_cast<uint16_t*>(dy), N, N, st);
     };
@@ -142,18 +142,18 @@ int main(int argc, char** argv) {
   const int spare = std::getenv("BENCH_SPARE_TILES") ? std::atoi(std::getenv("BENCH_SPARE_TILES")) : 0;
   void* dcount = nullptr;
   if (spare > 0) {
-    std::vector<k::Exl3Tile> all(tiles);
-    all.resize(size_t(E + spare), k::Exl3Tile{0, 0, 0});
+    std::vector<k::MoeTile> all(tiles);
+    all.resize(size_t(E + spare), k::MoeTile{0, 0, 0});
     UH_CHECK(hipFree(dtiles));
-    UH_CHECK(hipMalloc(&dtiles, all.size() * sizeof(k::Exl3Tile)));
-    UH_CHECK(hipMemcpy(dtiles, all.data(), all.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
+    UH_CHECK(hipMalloc(&dtiles, all.size() * sizeof(k::MoeTile)));
+    UH_CHECK(hipMemcpy(dtiles, all.data(), all.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
     UH_CHECK(hipMalloc(&dcount, 4));
     UH_CHECK(hipMemcpy(dcount, &E, 4, hipMemcpyHostToDevice));
   }
   if (wmma) {
     const auto gemv_call = call;
     call = [&, gemv_call] {
-      if (!k::hy4_wmma_gemv(nv ? 1 : 0, static_cast<uint16_t*>(dx), K, K, static_cast<k::Exl3Tile*>(dtiles), E + spare,
+      if (!k::hy4_wmma_gemv(nv ? 1 : 0, static_cast<uint16_t*>(dx), K, K, static_cast<k::MoeTile*>(dtiles), E + spare,
                             static_cast<const uint8_t* const*>(dwt), static_cast<const void* const*>(dst),
                             static_cast<uint16_t*>(dy), N, N, st, static_cast<const int*>(dcount)))
         gemv_call();

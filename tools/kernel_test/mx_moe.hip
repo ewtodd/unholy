@@ -92,11 +92,11 @@ int main(int argc, char** argv) {
       P += 37 - counts[0];
       counts[0] = 37;
     }
-    std::vector<k::Exl3Tile> tiles;
+    std::vector<k::MoeTile> tiles;
     std::vector<int> row_expert;
     for (int e = 0, row = 0; e < E; row += counts[size_t(e)], ++e) {
-      for (int i = 0; i < counts[size_t(e)]; i += k::kExl3TileRows)
-        tiles.push_back({e, row + i, std::min(k::kExl3TileRows, counts[size_t(e)] - i)});
+      for (int i = 0; i < counts[size_t(e)]; i += k::kMoeTileRows)
+        tiles.push_back({e, row + i, std::min(k::kMoeTileRows, counts[size_t(e)] - i)});
       for (int i = 0; i < counts[size_t(e)]; ++i) row_expert.push_back(e);
     }
     std::vector<uint8_t> hw(size_t(E) * N * K / 2), hs(size_t(E) * N * (K / 32));
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
 
     rt::DeviceBuffer dw(dev, hw.size()), ds(dev, hs.size()), tw(dev, hw.size()), ts(dev, hs.size()),
         tmp(dev, size_t(N) * K / 2 + size_t(N) * (K / 32)), dx(dev, hx.size() * 2), xa(dev, hx.size() * 2),
-        re(dev, row_expert.size() * 4), dt(dev, tiles.size() * sizeof(k::Exl3Tile)), wt(dev, size_t(E) * 8),
+        re(dev, row_expert.size() * 4), dt(dev, tiles.size() * sizeof(k::MoeTile)), wt(dev, size_t(E) * 8),
         st(dev, size_t(E) * 8), out(dev, size_t(P) * N * 2), ref(dev, size_t(P) * N * 2), qb(dev, size_t(P) * K),
         qs(dev, size_t(P) * (K / 128));
     UH_CHECK(hipMemcpy(dw.data(), hw.data(), hw.size(), hipMemcpyHostToDevice));
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
       k::mx_repack(tw.as<uint8_t>() + size_t(e) * N * K / 2, ts.as<uint8_t>() + size_t(e) * N * (K / 32), N, K,
                    tmp.as<uint8_t>(), nullptr);
     UH_CHECK(hipMemcpy(re.data(), row_expert.data(), row_expert.size() * 4, hipMemcpyHostToDevice));
-    UH_CHECK(hipMemcpy(dt.data(), tiles.data(), tiles.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
+    UH_CHECK(hipMemcpy(dt.data(), tiles.data(), tiles.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
     std::vector<const uint8_t*> wtab(static_cast<size_t>(E)), stab(static_cast<size_t>(E));
     std::vector<const uint8_t*> wref(static_cast<size_t>(E)), sref(static_cast<size_t>(E));
     for (int e = 0; e < E; ++e) {
@@ -157,11 +157,11 @@ int main(int argc, char** argv) {
     if (mode == 2) {
       std::vector<uint16_t> o[3];
       double ms[3];
-      const int max_rows[3] = {k::kExl3TileRows, 16, 64};
+      const int max_rows[3] = {k::kMoeTileRows, 16, 64};
       for (int v = 0; v < 3; ++v) {
         k::mx_gemm_force_rb(v ? 0 : -1);  // gfx11: the skinny variants with the register-B tiles off
         const auto go = [&] {
-          k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp,
+          k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp,
                              out.as<uint16_t>(), N, N, nullptr, nullptr, nullptr, nullptr, nullptr, max_rows[v]);
         };
         UH_CHECK(hipMemset(out.data(), 0, out.size()));
@@ -186,10 +186,10 @@ int main(int argc, char** argv) {
     }
     auto run = [&] {
       if (mode == 0)
-        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp,
+        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp,
                            out.as<uint16_t>(), N, N, nullptr);
       else
-        k::mx_grouped_gemv(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp,
+        k::mx_grouped_gemv(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp,
                            out.as<uint16_t>(), N, N, nullptr);
     };
     run();
@@ -287,7 +287,7 @@ int main(int argc, char** argv) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
       };
       const auto gemm_old = [&] {
-        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp, gb.as<uint16_t>(), N, N,
+        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp, gb.as<uint16_t>(), N, N,
                            nullptr, nullptr, w3p, s3p, ub.as<uint16_t>());
       };
       const auto swiglu_old = [&] {
@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
                      limit, nullptr);
       };
       const auto fused = [&] {
-        k::mx_grouped_gemm_glu(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp, w3p, s3p, N,
+        k::mx_grouped_gemm_glu(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp, w3p, s3p, N,
                                k::MxGlu{dwt.as<float>(), re.as<int32_t>(), s2p, hnew.as<uint16_t>(), limit, nullptr}, nullptr);
       };
       k::mx_gemm_force_rb(1);
@@ -325,7 +325,7 @@ int main(int argc, char** argv) {
     }
     if (mode == 0 && std::getenv("MX_TEST_SKINNY")) {  // experiment: the skinny kernel on prefill tiles
       const auto go = [&] {
-        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::Exl3Tile>(), int(tiles.size()), wtp, stp,
+        k::mx_grouped_gemm(xa.as<uint16_t>(), K, dt.as<k::MoeTile>(), int(tiles.size()), wtp, stp,
                            out.as<uint16_t>(), N, N, nullptr, nullptr, nullptr, nullptr, nullptr, 64);
       };
       UH_CHECK(hipMemset(out.data(), 0, out.size()));

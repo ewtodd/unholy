@@ -34,11 +34,11 @@ __global__ void f16_to_bf16_kernel(const uint16_t* x, uint16_t* y, size_t n) {
   }
 }
 
-// Tiles of a dense EXL3 linear over `rows` rows: expert 0, <= kExl3TileRows rows each.
-__global__ void dense_tiles_kernel(k::Exl3Tile* t, int rows) {
+// Tiles of a dense EXL3 linear over `rows` rows: expert 0, <= kMoeTileRows rows each.
+__global__ void dense_tiles_kernel(k::MoeTile* t, int rows) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int r0 = i * k::kExl3TileRows;
-  if (r0 < rows) t[i] = k::Exl3Tile{0, r0, min(k::kExl3TileRows, rows - r0)};
+  const int r0 = i * k::kMoeTileRows;
+  if (r0 < rows) t[i] = k::MoeTile{0, r0, min(k::kMoeTileRows, rows - r0)};
 }
 
 // kv_b [H (dn + dv)][r] -> uk_t [H][r][dn] (each head's key rows, transposed) and uv [H][dv][r].
@@ -80,20 +80,20 @@ void prepare_linear(GLinear& l, int dev, hipStream_t st) {
 
 // Set once per forward (every dense linear of a forward has its rows): the dense tiles for `rows`.
 void set_rows(const Glm5Scratch& s, int rows, hipStream_t st) {
-  const int n = (rows + k::kExl3TileRows - 1) / k::kExl3TileRows;
-  dense_tiles_kernel<<<(n + 63) / 64, 64, 0, st>>>(s.at<k::Exl3Tile>(kDenseTiles), rows);
+  const int n = (rows + k::kMoeTileRows - 1) / k::kMoeTileRows;
+  dense_tiles_kernel<<<(n + 63) / 64, 64, 0, st>>>(s.at<k::MoeTile>(kDenseTiles), rows);
   UH_CHECK_LAUNCH();
 }
 
 // xh (fp16, the input transform done) -> out through EXL3 linear l, over `rows` rows (tiles from set_rows).
 void exl3_mm(const GLinear& l, const uint16_t* xh, bf16* out, int ldo, int rows, const Glm5Scratch& s, hipStream_t st) {
   const auto* tab = l.tab.as<const uint16_t* const>();
-  const auto* tiles = s.at<k::Exl3Tile>(kDenseTiles);
+  const auto* tiles = s.at<k::MoeTile>(kDenseTiles);
   if (rows <= 8)  // the output transform in the launch when the counters cover the columns
     k::exl3_grouped_gemv(xh, l.in, tiles, 1, tab, tab + 2, l.x.bits, s.at<float>(kYp), out, ldo, l.out, st, nullptr,
                          size_t(l.out / 128) * 4 <= s.bufs[kGemvCount].size() ? s.at<uint32_t>(kGemvCount) : nullptr);
   else
-    k::exl3_grouped_gemm(xh, l.in, tiles, (rows + k::kExl3TileRows - 1) / k::kExl3TileRows, tab, tab + 2, l.x.bits, out,
+    k::exl3_grouped_gemm(xh, l.in, tiles, (rows + k::kMoeTileRows - 1) / k::kMoeTileRows, tab, tab + 2, l.x.bits, out,
                          ldo, l.out, st);
 }
 
@@ -104,7 +104,7 @@ void linear(const GLinear& l, const bf16* x, int ldx, bf16* out, int ldo, int ro
   if (l.exl3()) {
     const auto* tab = l.tab.as<const uint16_t* const>();
     if (rows <= 8 && ldx % 4 == 0 && size_t(l.out / 128) * 4 <= s.bufs[kGemvCount].size()) {  // one launch
-      k::exl3_linear_gemv(x, ldx, l.in, s.at<k::Exl3Tile>(kDenseTiles), 1, tab, l.x.bits, s.at<float>(kYp),
+      k::exl3_linear_gemv(x, ldx, l.in, s.at<k::MoeTile>(kDenseTiles), 1, tab, l.x.bits, s.at<float>(kYp),
                           s.at<uint32_t>(kGemvCount), out, ldo, l.out, st, hp);
       return;
     }
@@ -312,7 +312,7 @@ struct MoePart {
   RemoteExperts* remote = nullptr;
 };
 
-int moe_cap_tiles(const Glm5Config& c, int T) { return T * c.n_active / k::kExl3TileRows + c.n_experts + 1; }
+int moe_cap_tiles(const Glm5Config& c, int T) { return T * c.n_active / k::kMoeTileRows + c.n_experts + 1; }
 
 void moe_start(const Glm5Config& c, const Glm5LayerWeights& w, const Glm5Scratch& s, const bf16* hn,
                const MoePart& m, hipStream_t st) {
@@ -330,8 +330,8 @@ void moe_start(const Glm5Config& c, const Glm5LayerWeights& w, const Glm5Scratch
   if (!small) k::glm_route(logits, w.router_bias.p<float>(), sel, rw, T, E, K, c.route_scale, st);
 
   auto* plan = s.at<k::MoePlan>(kMoePlan) + m.idx;
-  auto* lt = s.at<k::Exl3Tile>(kMoeLTiles) + m.tile0;
-  auto* rtl = s.at<k::Exl3Tile>(kMoeRTiles) + m.tile0;
+  auto* lt = s.at<k::MoeTile>(kMoeLTiles) + m.tile0;
+  auto* rtl = s.at<k::MoeTile>(kMoeRTiles) + m.tile0;
   int32_t* eidx = s.at<int32_t>(kEIdx) + P0;
   float* ewt = s.at<float>(kEWt) + P0;
   int32_t* row_expert = s.at<int32_t>(kRowExpert) + P0;
@@ -345,7 +345,7 @@ void moe_start(const Glm5Config& c, const Glm5LayerWeights& w, const Glm5Scratch
   if (any_remote && (size_t(P) > remote->capacity_rows || cap_tiles > remote->max_tiles))
     throw std::runtime_error("glm5: remote staging too small");
   if (small) {  // decode-sized: the routing, the bookkeeping and the remote staging in one block
-    k::MoeSmallArgs ma{sel, rw, T, K, hist, w.resident.as<uint8_t>(), E, P, cap_tiles, k::kExl3TileRows, plan, lt, rtl,
+    k::MoeSmallArgs ma{sel, rw, T, K, hist, w.resident.as<uint8_t>(), E, P, cap_tiles, k::kMoeTileRows, plan, lt, rtl,
                        eidx, ewt, row_expert, pidx, any_remote, any_remote, tok2u, u2t,
                        any_remote ? remote->p2u_host : nullptr, any_remote ? remote->u2p_host : nullptr,
                        any_remote ? remote->plan_host : nullptr, any_remote ? remote->tiles_host : nullptr,
@@ -394,7 +394,7 @@ void moe_post(const Glm5Config& c, const Glm5LayerWeights& w, const Glm5Scratch&
   const Glm5ExpertBufs eb{s.at<uint16_t>(kXh1), s.at<uint16_t>(kXh3), s.at<uint16_t>(kXh2), s.at<bf16>(kExpGate),
                           s.at<bf16>(kExpUp), s.at<float>(kYp), s.at<uint32_t>(kGemvCount)};
   if (w.n_resident > 0)  // (the MTP layer's experts are all on the APU)
-    glm5_experts_dev(c, w, pin, ewt, row_expert, s.at<k::Exl3Tile>(kMoeLTiles) + m.tile0, max_tiles,
+    glm5_experts_dev(c, w, pin, ewt, row_expert, s.at<k::MoeTile>(kMoeLTiles) + m.tile0, max_tiles,
                      &plan->n_local_tiles, P, eb, pout, st, nullptr, &plan->remote0);
   bf16* sh = s.at<bf16>(kShared);
   mlp(c, w.sh_gate, w.sh_up, w.sh_down, hn, T, sh, s, st);
@@ -769,9 +769,9 @@ Glm5PagedCache make_glm5_paged_cache(const Glm5Config& c, int layer, int slots, 
 namespace unholy::model {
 
 void glm5_experts_dev(const Glm5Config& c, const Glm5LayerWeights& w, const uint16_t* in, const float* rw,
-                      const int32_t* row_expert, const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev,
+                      const int32_t* row_expert, const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev,
                       int P, const Glm5ExpertBufs& b, uint16_t* out, hipStream_t st, const int* row0_dev,
-                      const int* row1_dev, const int32_t* x_rows, const kernels::Exl3TokenSums* sums) {
+                      const int* row1_dev, const int32_t* x_rows, const kernels::MoeTokenSums* sums) {
   const int D = c.dim, I = c.moe_inter, E = c.n_experts;
   max_tiles = std::min(max_tiles, P);  // every tile has >= 1 row
   k::exl3_xform_in(in, D, row_expert, w.tab(0, 1, E), b.xh1, P, D, false, st, row0_dev, row1_dev, x_rows,

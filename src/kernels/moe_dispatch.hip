@@ -2,7 +2,7 @@
 //
 //   moe_count     sel [T, K] -> count [E]
 //   moe_plan      count + resident mask -> pair offsets (resident experts first, then remote, each in
-//                 ascending expert order), remote0, and the <= kExl3TileRows-row tile lists of both groups
+//                 ascending expert order), remote0, and the <= kMoeTileRows-row tile lists of both groups
 //   moe_scatter   per token: its K picks sorted by expert id; each pick gets a pair row
 //                 (off[e] + atomic fill): eidx (token), ewt (weight), row_expert, pidx[t][j]
 //
@@ -40,7 +40,7 @@ __global__ void moe_trace_kernel(const int32_t* sel, int n, uint8_t* dst) {
 // in order, resident ones first.
 template <int NE>
 __global__ __launch_bounds__(NE) void moe_plan_kernel(int32_t* count, const uint8_t* resident, int E, int P,
-                                                       MoePlan* plan, Exl3Tile* local_tiles, Exl3Tile* remote_tiles,
+                                                       MoePlan* plan, MoeTile* local_tiles, MoeTile* remote_tiles,
                                                        int32_t* off, int32_t* fill, int max_tiles, int tile_rows) {
   __shared__ int sc[4][NE];  // inclusive scans: local rows, remote rows, local tiles, remote tiles
   const int e = threadIdx.x;
@@ -63,10 +63,10 @@ __global__ __launch_bounds__(NE) void moe_plan_kernel(int32_t* count, const uint
   if (in) {
     const int row = loc ? sc[0][e] - v[0] : remote0 + sc[1][e] - v[1];
     const int tile = loc ? sc[2][e] - v[2] : sc[3][e] - v[3];
-    Exl3Tile* dst = loc ? local_tiles : remote_tiles;
+    MoeTile* dst = loc ? local_tiles : remote_tiles;
     off[e] = row;
     for (int i = 0; i < nt && tile + i < max_tiles; ++i)
-      dst[tile + i] = Exl3Tile{e, row + i * tile_rows, min(tile_rows, c - i * tile_rows)};
+      dst[tile + i] = MoeTile{e, row + i * tile_rows, min(tile_rows, c - i * tile_rows)};
     fill[e] = 0;
     count[e] = 0;  // for the next moe_count (saves a memset launch per layer)
   }
@@ -132,8 +132,8 @@ __global__ void copy_remote_meta_kernel(const float* ewt, const int32_t* row_exp
 // Everything the remote side needs for one layer, written by one kernel (so it is ordered with the
 // stream's flag packets like any kernel): the plan, the remote tiles, and the routing weight and expert
 // of the remote rows [remote0, P).
-__global__ void stage_remote_kernel(const MoePlan* plan, const Exl3Tile* rtiles, const float* ewt,
-                                    const int32_t* row_expert, MoePlan* plan_dst, Exl3Tile* tiles_dst, float* w_dst,
+__global__ void stage_remote_kernel(const MoePlan* plan, const MoeTile* rtiles, const float* ewt,
+                                    const int32_t* row_expert, MoePlan* plan_dst, MoeTile* tiles_dst, float* w_dst,
                                     int32_t* e_dst) {
   const MoePlan p = *plan;
   const int tid = blockIdx.x * blockDim.x + threadIdx.x, n = gridDim.x * blockDim.x;
@@ -458,10 +458,10 @@ __global__ __launch_bounds__(NE) void moe_dispatch_small_kernel(MoeSmallArgs a) 
   if (in) {
     const int row = loc ? sc[0][e] - v[0] : remote0 + sc[1][e] - v[1];
     const int tile = loc ? sc[2][e] - v[2] : sc[3][e] - v[3];
-    Exl3Tile* dst = loc ? a.lt : a.rtl;
+    MoeTile* dst = loc ? a.lt : a.rtl;
     soff[e] = row;
     for (int i = 0; i < nt && tile + i < a.max_tiles; ++i)
-      dst[tile + i] = Exl3Tile{e, row + i * a.tile_rows, min(a.tile_rows, c - i * a.tile_rows)};
+      dst[tile + i] = MoeTile{e, row + i * a.tile_rows, min(a.tile_rows, c - i * a.tile_rows)};
   }
   sfill[tid] = 0;
   if (tid == 0) {
@@ -607,8 +607,8 @@ void quant_remote_tokens(const uint16_t* x, int dim, const int32_t* u2t, const M
   UH_CHECK_LAUNCH();
 }
 
-void stage_remote(const MoePlan* plan, const Exl3Tile* rtiles, const float* ewt, const int32_t* row_expert,
-                  MoePlan* plan_dst, Exl3Tile* tiles_dst, float* w_dst, int32_t* e_dst, int max_rows, hipStream_t st) {
+void stage_remote(const MoePlan* plan, const MoeTile* rtiles, const float* ewt, const int32_t* row_expert,
+                  MoePlan* plan_dst, MoeTile* tiles_dst, float* w_dst, int32_t* e_dst, int max_rows, hipStream_t st) {
   stage_remote_kernel<<<std::max(1, std::min((max_rows + 255) / 256, 64)), 256, 0, st>>>(plan, rtiles, ewt, row_expert,
                                                                                        plan_dst, tiles_dst, w_dst, e_dst);
   UH_CHECK_LAUNCH();
@@ -633,10 +633,10 @@ void moe_count(const int32_t* sel, int T, int K, int32_t* count, int E, hipStrea
   UH_CHECK_LAUNCH();
 }
 
-void moe_plan(int32_t* count, const uint8_t* resident, int E, int P, MoePlan* plan, Exl3Tile* local_tiles,
-              Exl3Tile* remote_tiles, int32_t* off, int32_t* fill, int max_tiles, hipStream_t st, int tile_rows) {
+void moe_plan(int32_t* count, const uint8_t* resident, int E, int P, MoePlan* plan, MoeTile* local_tiles,
+              MoeTile* remote_tiles, int32_t* off, int32_t* fill, int max_tiles, hipStream_t st, int tile_rows) {
   if (E > 512) throw std::runtime_error("moe_plan: more than 512 experts");
-  if (tile_rows < 1 || tile_rows > kExl3TileRows) throw std::runtime_error("moe_plan: tile rows");
+  if (tile_rows < 1 || tile_rows > kMoeTileRows) throw std::runtime_error("moe_plan: tile rows");
   if (E <= 256)
     moe_plan_kernel<256><<<1, 256, 0, st>>>(count, resident, E, P, plan, local_tiles, remote_tiles, off, fill,
                                             max_tiles, tile_rows);

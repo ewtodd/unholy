@@ -100,14 +100,14 @@ int main(int argc, char** argv) {
     UH_CHECK(hipMalloc(&stab, size_t(C) * 8));
     UH_CHECK(hipMemcpy(wtab, pw.data(), size_t(C) * 8, hipMemcpyHostToDevice));
     UH_CHECK(hipMemcpy(stab, ps.data(), size_t(C) * 8, hipMemcpyHostToDevice));
-    UH_CHECK(hipMalloc(&tiles, size_t(C) * sizeof(k::Exl3Tile)));
+    UH_CHECK(hipMalloc(&tiles, size_t(C) * sizeof(k::MoeTile)));
     for (int M : {1, 2, 4, 6, 8}) {
-      std::vector<k::Exl3Tile> ht(static_cast<size_t>(C));
+      std::vector<k::MoeTile> ht(static_cast<size_t>(C));
       for (int c = 0; c < C; ++c) ht[size_t(c)] = {c, 0, M};
-      UH_CHECK(hipMemcpy(tiles, ht.data(), ht.size() * sizeof(k::Exl3Tile), hipMemcpyHostToDevice));
+      UH_CHECK(hipMemcpy(tiles, ht.data(), ht.size() * sizeof(k::MoeTile), hipMemcpyHostToDevice));
       const auto* bx = static_cast<const uint16_t*>(x);
       auto* by = static_cast<uint16_t*>(y);
-      const auto* tl = static_cast<const k::Exl3Tile*>(tiles);
+      const auto* tl = static_cast<const k::MoeTile*>(tiles);
       const auto* tw = static_cast<const uint8_t* const*>(wtab);
       double t_gemv = 0;
       if (sh.fmt == 2)

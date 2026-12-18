@@ -218,7 +218,7 @@ constexpr int BM = 64, BN = 128, KS = 32, NT = 256;
 
 template <int BITS>
 __global__ __launch_bounds__(NT) void exl3_gemm_kernel(const uint16_t* __restrict__ xh, int K,
-                                                       const Exl3Tile* __restrict__ tiles,
+                                                       const MoeTile* __restrict__ tiles,
                                                        const uint16_t* const* __restrict__ trellis_tab,
                                                        const uint16_t* const* __restrict__ svh_tab, bf16* out,
                                                        int ldo, int N, const int* ntiles_dev) {
@@ -230,7 +230,7 @@ __global__ __launch_bounds__(NT) void exl3_gemm_kernel(const uint16_t* __restric
   __shared__ uint32_t sT[NTILE][NW];
   __shared__ float sC[BM][BN + 4];
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;  // grid sized for the maximum
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int n0 = blockIdx.x * BN;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_tab[tile.expert]);
@@ -395,7 +395,7 @@ __device__ __forceinline__ void decode_lane8(const uint32_t* w, int L, uint32_t 
 
 template <int BITS>
 __global__ __launch_bounds__(V2_NT) void exl3_gemm_v2_kernel(const uint16_t* __restrict__ xh, int K,
-                                                             const Exl3Tile* __restrict__ tiles,
+                                                             const MoeTile* __restrict__ tiles,
                                                              const uint16_t* const* __restrict__ trellis_tab,
                                                              const uint16_t* const* __restrict__ svh_tab, bf16* out,
                                                              int ldo, int N, const int* ntiles_dev) {
@@ -411,7 +411,7 @@ __global__ __launch_bounds__(V2_NT) void exl3_gemm_v2_kernel(const uint16_t* __r
   float(*sC)[V2_BN + 4] = reinterpret_cast<float(*)[V2_BN + 4]>(smem);
 
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int n0 = blockIdx.x * V2_BN;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_tab[tile.expert]);
@@ -576,7 +576,7 @@ void exl3_swiglu_xform(const bf16* g, const bf16* u, const float* w, const int32
   UH_CHECK_LAUNCH();
 }
 
-void exl3_grouped_gemm_v1(const uint16_t* xh, int K, const Exl3Tile* tiles, int ntiles,
+void exl3_grouped_gemm_v1(const uint16_t* xh, int K, const MoeTile* tiles, int ntiles,
                           const uint16_t* const* trellis_tab, const uint16_t* const* svh_tab, int bits, bf16* out,
                           int ldo, int N, hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -593,7 +593,7 @@ void exl3_grouped_gemm_v1(const uint16_t* xh, int K, const Exl3Tile* tiles, int 
   UH_CHECK_LAUNCH();
 }
 
-void exl3_grouped_gemm(const uint16_t* xh, int K, const Exl3Tile* tiles, int ntiles,
+void exl3_grouped_gemm(const uint16_t* xh, int K, const MoeTile* tiles, int ntiles,
                        const uint16_t* const* trellis_tab, const uint16_t* const* svh_tab, int bits, bf16* out,
                        int ldo, int N, hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -650,7 +650,7 @@ struct GvFused {
   int ldo = 0;
   HcPostArgs hp;       // kOut: the post-mix of the output columns
   GvGlu glu;           // kTail 1
-  Exl3TokenSums sums;  // kTail 2
+  MoeTokenSums sums;  // kTail 2
 };
 
 // One block per (16-column block nb, tile); y'[row][n] = xh[row] @ W_inner[e][:, n] for the tile's rows. kIn: the input
@@ -660,7 +660,7 @@ struct GvFused {
 // to finish a segment runs remote_partial_kernel's sums over it (bit for bit).
 template <int BITS, bool kIn = false, bool kOut = false, int kTail = 0>
 __global__ __launch_bounds__(GV_NT) void exl3_gemv_kernel(const uint16_t* __restrict__ xh, int K,
-                                                          const Exl3Tile* __restrict__ tiles,
+                                                          const MoeTile* __restrict__ tiles,
                                                           const uint16_t* const* __restrict__ trellis_tab,
                                                           float* __restrict__ yp, int N, const int* ntiles_dev,
                                                           GvFused fu = {}) {
@@ -676,7 +676,7 @@ __global__ __launch_bounds__(GV_NT) void exl3_gemv_kernel(const uint16_t* __rest
       fu.out = fu.glu.out;
       fu.counters += size_t(gridDim.y) * (N / 128);
     }
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int nb = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int M = tile.rows;
   __shared__ _Float16 sX[GV_ROWS][GV_KC];
@@ -872,12 +872,12 @@ __global__ __launch_bounds__(GV_NT) void exl3_gemv_kernel(const uint16_t* __rest
 }
 
 // out[row] = bf16(H128(y'[row]) * svh[e] / sqrt(128)) for the tiles' rows; block per (segment, tile row).
-__global__ __launch_bounds__(128) void exl3_out_rows_kernel(const float* yp, const Exl3Tile* tiles,
+__global__ __launch_bounds__(128) void exl3_out_rows_kernel(const float* yp, const MoeTile* tiles,
                                                             const uint16_t* const* svh_tab, bf16* out, int ldo, int N,
                                                             const int* ntiles_dev) {
   const int ti = blockIdx.y / GV_ROWS, m = blockIdx.y % GV_ROWS;
   if (ntiles_dev && ti >= *ntiles_dev) return;
-  const Exl3Tile tile = tiles[ti];
+  const MoeTile tile = tiles[ti];
   if (m >= tile.rows) return;
   __shared__ float b[128];
   const int seg = blockIdx.x, i = threadIdx.x, row = tile.row0 + m;
@@ -891,7 +891,7 @@ __global__ __launch_bounds__(128) void exl3_out_rows_kernel(const float* yp, con
 
 }  // namespace
 
-void exl3_linear_gemv(const bf16* x, int ldx, int K, const Exl3Tile* tiles, int ntiles, const uint16_t* const* tab,
+void exl3_linear_gemv(const bf16* x, int ldx, int K, const MoeTile* tiles, int ntiles, const uint16_t* const* tab,
                       int bits, float* yp, uint32_t* counters, bf16* out, int ldo, int N, hipStream_t st,
                       const HcPostArgs& hp) {
   if (ntiles <= 0) return;
@@ -917,7 +917,7 @@ void exl3_linear_gemv(const bf16* x, int ldx, int K, const Exl3Tile* tiles, int 
   UH_CHECK_LAUNCH();
 }
 
-void exl3_grouped_gemv_glu(const uint16_t* xh_g, const uint16_t* xh_u, int K, const Exl3Tile* tiles, int ntiles,
+void exl3_grouped_gemv_glu(const uint16_t* xh_g, const uint16_t* xh_u, int K, const MoeTile* tiles, int ntiles,
                            const uint16_t* const* tab_g, const uint16_t* const* svh_g, const uint16_t* const* tab_u,
                            const uint16_t* const* svh_u, int bits, float* yp_g, float* yp_u, bf16* g, bf16* u, int N,
                            const float* rw, float limit, const uint16_t* const* suh_down, uint16_t* xh_down,
@@ -945,9 +945,9 @@ void exl3_grouped_gemv_glu(const uint16_t* xh_g, const uint16_t* xh_u, int K, co
   UH_CHECK_LAUNCH();
 }
 
-void exl3_grouped_gemv(const uint16_t* xh, int K, const Exl3Tile* tiles, int ntiles, const uint16_t* const* trellis_tab,
+void exl3_grouped_gemv(const uint16_t* xh, int K, const MoeTile* tiles, int ntiles, const uint16_t* const* trellis_tab,
                        const uint16_t* const* svh_tab, int bits, float* yp, bf16* out, int ldo, int N, hipStream_t st,
-                       const int* ntiles_dev, uint32_t* counters, const Exl3TokenSums* sums) {
+                       const int* ntiles_dev, uint32_t* counters, const MoeTokenSums* sums) {
   if (ntiles <= 0) return;
   if (K % GV_KC || N % 128) throw std::runtime_error("exl3_grouped_gemv: K % 512 or N % 128");
   const dim3 grid(N / 16, ntiles);

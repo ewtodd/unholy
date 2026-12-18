@@ -1040,14 +1040,14 @@ __device__ __forceinline__ uint4 nvfp4_eight(const uint8_t* W, const uint8_t* S,
 
 // kFmt 0: e4m3 [N][K] with bf16 128x128 scales (s_tab -> bf16); 1: NVFP4 (s_tab -> uint8 [N][K / 16]).
 template <int kFmt>
-__global__ __launch_bounds__(GNT) void fp8_grouped_kernel(const bf16* __restrict__ A, int K, const Exl3Tile* tiles,
+__global__ __launch_bounds__(GNT) void fp8_grouped_kernel(const bf16* __restrict__ A, int K, const MoeTile* tiles,
                                                           int ntiles, const int* ntiles_dev,
                                                           const uint8_t* const* w_tab, const void* const* s_tab,
                                                           bf16* __restrict__ C, int ldc, int N) {
 #if defined(UH_GFX12) || defined(UH_GFX11)
   const int nt = ntiles_dev ? *ntiles_dev : ntiles;
   if (int(blockIdx.y) >= nt) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const uint8_t* W = w_tab[tile.expert];
   const void* Sv = s_tab[tile.expert];
   if (!W || tile.rows <= 0) return;
@@ -1180,12 +1180,12 @@ __global__ void swiglu_clamp2_kernel(const bf16* g, const bf16* u, bf16* h, int 
 constexpr int kGemvCols = 4;  // output columns per wave
 
 template <int kFmt>
-__global__ __launch_bounds__(256) void fp8_gemv_kernel(const bf16* __restrict__ A, int ldi, int K, const Exl3Tile* tiles,
+__global__ __launch_bounds__(256) void fp8_gemv_kernel(const bf16* __restrict__ A, int ldi, int K, const MoeTile* tiles,
                                                        int ntiles, const int* ntiles_dev, const uint8_t* const* w_tab,
                                                        const void* const* s_tab, bf16* __restrict__ C, int ldc, int N) {
   const int nt = ntiles_dev ? *ntiles_dev : ntiles;
   if (int(blockIdx.y) >= nt) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const uint8_t* W = w_tab[tile.expert];
   const void* Sv = s_tab[tile.expert];
   if (!W || tile.rows <= 0) return;
@@ -1261,7 +1261,7 @@ __global__ __launch_bounds__(256) void fp8_gemv_kernel(const bf16* __restrict__ 
 
 // wmma_gemv_kernel's store: the sums over the 8 waves (red [wave][column group][row * 16 + column]) through the
 // epilogue (Hy4GemvEpilogue) into C.
-__device__ __forceinline__ void gemv_store(const float (*red)[2][256], const Exl3Tile& tile, int rows, int c0,
+__device__ __forceinline__ void gemv_store(const float (*red)[2][256], const MoeTile& tile, int rows, int c0,
                                            bf16* __restrict__ C, int ldc, const Hy4GemvEpilogue& ep) {
   const int t = threadIdx.x, r = t >> 4, cc = t & 15;
   if (r >= rows) return;
@@ -1295,7 +1295,7 @@ __device__ __forceinline__ void gemv_store(const float (*red)[2][256], const Exl
 // fed to 8 WMMAs 8 inputs at a time (A and B permute K alike). C element e of lane l: row 8 h + e, column l & 15.
 template <int kFmt>
 __global__ __launch_bounds__(256) void wmma_gemv_kernel(const bf16* __restrict__ A, int ldi, int K,
-                                                        const Exl3Tile* tiles, int ntiles, const int* ntiles_dev,
+                                                        const MoeTile* tiles, int ntiles, const int* ntiles_dev,
                                                         const uint8_t* const* w_tab, const void* const* s_tab,
                                                         const uint8_t* w_direct, bf16* __restrict__ C, int ldc, int N,
                                                         Hy4GemvEpilogue ep) {
@@ -1303,7 +1303,7 @@ __global__ __launch_bounds__(256) void wmma_gemv_kernel(const bf16* __restrict__
   __shared__ float red[8][2][256];
   const int nt = ntiles_dev ? *ntiles_dev : ntiles;
   if (int(blockIdx.y) >= nt) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const uint8_t* W = w_tab ? w_tab[tile.expert] : w_direct;
   const void* Sv = s_tab ? s_tab[tile.expert] : nullptr;
   if (!W || tile.rows <= 0) return;
@@ -1401,7 +1401,7 @@ __global__ __launch_bounds__(256) void wmma_gemv_kernel(const bf16* __restrict__
   __shared__ float red[8][2][256];
   const int nt = ntiles_dev ? *ntiles_dev : ntiles;
   if (int(blockIdx.y) >= nt) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const uint8_t* W = w_tab ? w_tab[tile.expert] : w_direct;
   const void* Sv = s_tab ? s_tab[tile.expert] : nullptr;
   if (!W || tile.rows <= 0) return;
@@ -1525,10 +1525,10 @@ __global__ void nvfp4_split_kernel(const uint8_t* blocks, int N, int K, uint8_t*
   }
 }
 
-__global__ void dense_tiles_kernel(Exl3Tile* t, int rows, int tile_rows) {
+__global__ void dense_tiles_kernel(MoeTile* t, int rows, int tile_rows) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int r0 = i * tile_rows;
-  if (r0 < rows) t[i] = Exl3Tile{0, r0, min(tile_rows, rows - r0)};
+  if (r0 < rows) t[i] = MoeTile{0, r0, min(tile_rows, rows - r0)};
 }
 
 __global__ void dequant_fp8_kernel(const uint8_t* w, const bf16* s, bf16* out, int N, int K) {
@@ -1816,7 +1816,7 @@ void hy4_bias_bf16(const float* x, const bf16* bias, bf16* out, int rows, int co
   UH_CHECK_LAUNCH();
 }
 
-void hy4_fp8_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void hy4_fp8_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                           const bf16* const* s_tab, bf16* out, int ldo, int N, hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
   if (K % 128 || N % 128) throw std::runtime_error("hy4_fp8_grouped_gemm: K, N % 128");
@@ -1838,7 +1838,7 @@ void hy4_swiglu_clamp2(const bf16* g, const bf16* u, bf16* h, int rows, int I, f
   UH_CHECK_LAUNCH();
 }
 
-void hy4_fp8_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+void hy4_fp8_grouped_gemv(const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                           const uint8_t* const* w_tab, const bf16* const* s_tab, bf16* out, int ldo, int N,
                           hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -1849,7 +1849,7 @@ void hy4_fp8_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tiles,
   UH_CHECK_LAUNCH();
 }
 
-void hy4_nvfp4_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void hy4_nvfp4_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                             const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                             const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -1859,7 +1859,7 @@ void hy4_nvfp4_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int nt
   UH_CHECK_LAUNCH();
 }
 
-void hy4_nvfp4_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+void hy4_nvfp4_grouped_gemv(const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                             const uint8_t* const* w_tab, const uint8_t* const* s_tab, bf16* out, int ldo, int N,
                             hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -1870,7 +1870,7 @@ void hy4_nvfp4_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tile
   UH_CHECK_LAUNCH();
 }
 
-bool hy4_wmma_gemv(int fmt, const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+bool hy4_wmma_gemv(int fmt, const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                    const uint8_t* const* w_tab, const void* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                    const int* ntiles_dev, const void* w_direct, int step_rows, const Hy4GemvEpilogue* epilogue) {
   static const bool off = std::getenv("UNHOLY_HY4_NO_WMMA_GEMV") != nullptr;  // A/B checks
@@ -2024,7 +2024,7 @@ void hy4_nvfp4_split(const uint8_t* blocks, int N, int K, uint8_t* codes, uint8_
   UH_CHECK_LAUNCH();
 }
 
-void hy4_dense_tiles(Exl3Tile* tiles, int rows, int tile_rows, hipStream_t st) {
+void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st) {
   if (rows <= 0) return;
   const int n = (rows + tile_rows - 1) / tile_rows;
   dense_tiles_kernel<<<(n + 63) / 64, 64, 0, st>>>(tiles, rows, tile_rows);
@@ -2049,14 +2049,14 @@ namespace unholy::kernels {
 namespace {
 
 // One block: an in-order compaction of tiles[0, *n) by keep[expert] (a scan over 256-tile chunks).
-__global__ void keep_tiles_kernel(Exl3Tile* tiles, int* n, const uint8_t* keep) {
+__global__ void keep_tiles_kernel(MoeTile* tiles, int* n, const uint8_t* keep) {
   __shared__ int base, part[256];
   const int total = *n, tid = int(threadIdx.x);
   if (tid == 0) base = 0;
   __syncthreads();
   for (int c0 = 0; c0 < total; c0 += 256) {
     const int i = c0 + tid;
-    Exl3Tile t{};
+    MoeTile t{};
     const bool k = i < total && keep[(t = tiles[i]).expert];
     part[tid] = k;
     __syncthreads();
@@ -2078,7 +2078,7 @@ __global__ void keep_tiles_kernel(Exl3Tile* tiles, int* n, const uint8_t* keep) 
 
 }  // namespace
 
-void hy4_keep_tiles(Exl3Tile* tiles, int* n, const uint8_t* keep, hipStream_t st) {
+void hy4_keep_tiles(MoeTile* tiles, int* n, const uint8_t* keep, hipStream_t st) {
   keep_tiles_kernel<<<1, 256, 0, st>>>(tiles, n, keep);
   UH_CHECK_LAUNCH();
 }

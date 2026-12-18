@@ -28,7 +28,7 @@ size_t Glm5ApuExperts::work_bytes(const model::Glm5Config& c, size_t cap) {
 size_t Glm5ApuExperts::staging_bytes(const model::Glm5Config& c, size_t cap) {
   const size_t tokens = cap / size_t(c.n_active), D = c.dim;
   return tokens * D * (2 + 4) + cap * 4 * 4 + sizeof(k::MoePlan) +
-         (cap / k::kExl3TileRows + c.n_experts + 1) * sizeof(k::Exl3Tile);
+         (cap / k::kMoeTileRows + c.n_experts + 1) * sizeof(k::MoeTile);
 }
 
 Glm5ApuExperts::Work::~Work() {
@@ -42,7 +42,7 @@ Glm5ApuExperts::Glm5ApuExperts(const model::Glm5Config& c, int dev, size_t capac
   rt::DeviceGuard g(dev);
   this->capacity_rows = capacity_rows;
   const size_t D = c.dim, I = c.moe_inter, cap = capacity_rows, tokens = cap / size_t(c.n_active);
-  max_tiles = int(cap / k::kExl3TileRows + c.n_experts + 1);
+  max_tiles = int(cap / k::kMoeTileRows + c.n_experts + 1);
   const unsigned flags = hipHostMallocPortable | hipHostMallocMapped;
   const auto pinned = [&](auto** host, auto** dev_ptr, size_t bytes) {
     UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(host), bytes, flags));
@@ -55,7 +55,7 @@ Glm5ApuExperts::Glm5ApuExperts(const model::Glm5Config& c, int dev, size_t capac
   pinned(&p2u_host, &p2u_dev_, cap * 4);
   pinned(&u2p_host, &u2p_dev_, cap * 4);
   pinned(&plan_host, &plan_dev_, sizeof(k::MoePlan));
-  pinned(&tiles_host, &tiles_dev_, size_t(max_tiles) * sizeof(k::Exl3Tile));
+  pinned(&tiles_host, &tiles_dev_, size_t(max_tiles) * sizeof(k::MoeTile));
   UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&req_flag_), 64, flags | hipHostMallocCoherent));
   UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&done_flag_), 64, flags | hipHostMallocCoherent));
   *req_flag_ = 0;
@@ -112,7 +112,7 @@ void Glm5ApuExperts::enqueue(int layer, hipStream_t card_st, int P) {
   UH_CHECK(hipStreamWaitValue32(wk.st, req_flag_, seq_, hipStreamWaitValueGte, 0xffffffffu));
   const model::Glm5ExpertBufs b{wk.xh1.as<uint16_t>(), wk.xh3.as<uint16_t>(), wk.xh2.as<uint16_t>(),
                                 wk.h1.as<uint16_t>(), wk.h3.as<uint16_t>(), wk.yp.as<float>(), wk.cnt.as<uint32_t>()};
-  const k::Exl3TokenSums sums{u2p_dev_, &plan_dev_->n_remote_tokens, reinterpret_cast<float*>(out_dev_), c_.n_active};
+  const k::MoeTokenSums sums{u2p_dev_, &plan_dev_->n_remote_tokens, reinterpret_cast<float*>(out_dev_), c_.n_active};
   model::glm5_experts_dev(c_, *w, in_dev_, w_dev_, e_dev_, tiles_dev_, max_tiles, &plan_dev_->n_remote_tiles, P, b,
                           wk.xh1.as<uint16_t>(), wk.st, &plan_dev_->remote0, nullptr, p2u_dev_, &sums);
   UH_CHECK(hipStreamWriteValue32(wk.st, done_flag_, seq_, 0));

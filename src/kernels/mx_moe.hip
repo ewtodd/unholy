@@ -189,7 +189,7 @@ constexpr int MX_BM = 128, MX_BN = 128, MX_KS = 64, MX_NT = 256, MX_PAD = 8;
 
 template <int CW>
 __global__ __launch_bounds__(MX_NT) void mx_gemm_kernel(const bf16* __restrict__ xa, int K,
-                                                        const Exl3Tile* __restrict__ tiles,
+                                                        const MoeTile* __restrict__ tiles,
                                                         const uint8_t* const* w_tab, const uint8_t* const* s_tab,
                                                         bf16* out, int ldo, int N, const int* ntiles_dev,
                                                         const uint8_t* const* w_tab2, const uint8_t* const* s_tab2,
@@ -206,7 +206,7 @@ __global__ __launch_bounds__(MX_NT) void mx_gemm_kernel(const bf16* __restrict__
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
   mx_build_lut(sLut, sNz);
   __syncthreads();
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int n0 = blockIdx.x * MX_BN * CW;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int col = lane >> 1, kh = (lane & 1) * 32;
@@ -324,7 +324,7 @@ __global__ __launch_bounds__(MX_NT) void mx_gemm_kernel(const bf16* __restrict__
 // part) 5.84 -> 4.43 ms, 14.2 -> 18.8 TFLOPS (unholy-mx-test --counts; DECISIONS 2026-11-03).
 template <int CW, bool DB>
 __global__ __launch_bounds__(MX_NT) void mx_gemm_rb_kernel(const bf16* __restrict__ xa, int K,
-                                                           const Exl3Tile* __restrict__ tiles,
+                                                           const MoeTile* __restrict__ tiles,
                                                            const uint8_t* const* w_tab, const uint8_t* const* s_tab,
                                                            bf16* out, int ldo, int N, const int* ntiles_dev,
                                                            const uint8_t* const* w_tab2, const uint8_t* const* s_tab2,
@@ -337,7 +337,7 @@ __global__ __launch_bounds__(MX_NT) void mx_gemm_rb_kernel(const bf16* __restric
   constexpr int AROW = MX_KS + MX_PAD;
   __shared__ alignas(16) uint16_t sA[DB ? 2 : 1][MX_BM][AROW];
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int n0 = blockIdx.x * MX_BN * CW;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int bc = lane & 15, bh = lane >> 4;
@@ -474,7 +474,7 @@ constexpr int MXG_NT = 2 * MX_NT, MXG_ROWS = 32, MXG_GROW = MX_BN + 8;
 
 template <bool DB>
 __global__ __launch_bounds__(MXG_NT) void mx_gemm_rb_glu_kernel(const bf16* __restrict__ xa, int K,
-                                                                const Exl3Tile* __restrict__ tiles,
+                                                                const MoeTile* __restrict__ tiles,
                                                                 const uint8_t* const* w1_tab,
                                                                 const uint8_t* const* s1_tab,
                                                                 const uint8_t* const* w3_tab,
@@ -485,7 +485,7 @@ __global__ __launch_bounds__(MXG_NT) void mx_gemm_rb_glu_kernel(const bf16* __re
   __shared__ alignas(16) uint16_t sA[DB ? 2 : 1][MX_BM][AROW];
   static_assert(sizeof(sA) >= 2 * MXG_ROWS * MXG_GROW * 2, "epilogue tiles must fit over the A buffers");
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int n0 = blockIdx.x * MX_BN;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int proj = wave >> 3, wl = wave & 7;  // 0: w1, 1: w3; the wave's 16 columns within the 128
@@ -624,7 +624,7 @@ __global__ __launch_bounds__(MXG_NT) void mx_gemm_rb_glu_kernel(const bf16* __re
 // of the block staging 128 rows per slab between two barriers -- and a block is 4 of them (64 outputs).
 template <int RF>
 __global__ __launch_bounds__(128) void mx_gemm_skinny_kernel(const bf16* __restrict__ xa, int K,
-                                                             const Exl3Tile* __restrict__ tiles,
+                                                             const MoeTile* __restrict__ tiles,
                                                              const uint8_t* const* w_tab, const uint8_t* const* s_tab,
                                                              bf16* out, int ldo, int N, const int* ntiles_dev,
                                                              const uint8_t* const* w_tab2,
@@ -639,7 +639,7 @@ __global__ __launch_bounds__(128) void mx_gemm_skinny_kernel(const bf16* __restr
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
   mx_build_lut(sLut, sNz);
   __syncthreads();
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col = lane >> 1, kh = (lane & 1) * 32;
   const size_t tiles_n = size_t(N / 16), nt = size_t(blockIdx.x) * 4 + wave;
@@ -748,7 +748,7 @@ __global__ __launch_bounds__(128) void mx_gemm_skinny_kernel(const bf16* __restr
 constexpr int MV_NT = 256, MV_MAXM = 8, MV_KC = 512;
 
 __global__ __launch_bounds__(MV_NT) void mx_gemv_kernel(const bf16* __restrict__ xa, int K,
-                                                        const Exl3Tile* __restrict__ tiles,
+                                                        const MoeTile* __restrict__ tiles,
                                                         const uint8_t* const* w_tab, const uint8_t* const* s_tab,
                                                         bf16* out, int ldo, int N, const int* ntiles_dev,
                                                         const uint8_t* const* w_tab2, const uint8_t* const* s_tab2,
@@ -763,7 +763,7 @@ __global__ __launch_bounds__(MV_NT) void mx_gemv_kernel(const bf16* __restrict__
   __shared__ uint32_t sLut[256], sNz[256];
   if (ntiles_dev && int(blockIdx.y) >= *ntiles_dev) return;
   mx_build_lut(sLut, sNz);
-  const Exl3Tile tile = tiles[blockIdx.y];
+  const MoeTile tile = tiles[blockIdx.y];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int M = tile.rows;
   const size_t tiles_n = size_t(N / 16), nt = size_t(blockIdx.x) * 8 + wave;
@@ -1038,7 +1038,7 @@ bool mx_skinny_enabled() {
   return on;
 }
 
-void mx_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void mx_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                      const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st, const int* ntiles_dev,
                      const uint8_t* const* w_tab2, const uint8_t* const* s_tab2, bf16* out2, int max_rows) {
   if (ntiles <= 0) return;
@@ -1078,7 +1078,7 @@ bool mx_gemm_glu() {
   return mx_gemm_rb() && (g_glu < 0 ? env : g_glu > 0);
 }
 
-void mx_grouped_gemm_glu(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w1_tab,
+void mx_grouped_gemm_glu(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w1_tab,
                          const uint8_t* const* s1_tab, const uint8_t* const* w3_tab, const uint8_t* const* s3_tab, int N,
                          const MxGlu& glu, hipStream_t st, const int* ntiles_dev) {
   if (ntiles <= 0) return;
@@ -1093,7 +1093,7 @@ void mx_grouped_gemm_glu(const bf16* xa, int K, const Exl3Tile* tiles, int ntile
   UH_CHECK_LAUNCH();
 }
 
-void mx_grouped_gemv(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void mx_grouped_gemv(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                      const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st, const int* ntiles_dev,
                      const uint8_t* const* w_tab2, const uint8_t* const* s_tab2, bf16* out2, int, const MxGlu& glu,
                      const MxSums& sums) {

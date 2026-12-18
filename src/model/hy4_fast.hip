@@ -34,15 +34,15 @@ bool gemv_ok(const Hy4Linear& l, int rows) {
 // The current forward's dense tile lists (one matrix, the batch's rows): 8-row tiles for the GEMV, 64-row ones for the
 // GEMM; set by set_dense_tiles once per layer forward (every linear of a layer has the batch's rows).
 struct DenseTiles {
-  const k::Exl3Tile* t8 = nullptr;
-  const k::Exl3Tile* t64 = nullptr;
+  const k::MoeTile* t8 = nullptr;
+  const k::MoeTile* t64 = nullptr;
   int rows = 0;
 };
 DenseTiles g_tiles;
 
 // A tile buffer's lists depend only on the row count: written when it changes (*cached: the rows the buffer holds,
 // kept with the buffer's owner; every buffer is written and read on one stream).
-void set_dense_tiles_at(k::Exl3Tile* t, int rows, hipStream_t st, int* cached = nullptr) {
+void set_dense_tiles_at(k::MoeTile* t, int rows, hipStream_t st, int* cached = nullptr) {
   const int n8 = (rows + k::kHy4GemvRows - 1) / k::kHy4GemvRows;
   g_tiles = {t, t + n8, rows};
   if (cached && *cached == rows) return;
@@ -52,7 +52,7 @@ void set_dense_tiles_at(k::Exl3Tile* t, int rows, hipStream_t st, int* cached = 
 }
 
 void set_dense_tiles(const Hy4Scratch& s, int rows, hipStream_t st) {
-  set_dense_tiles_at(s.at<k::Exl3Tile>(kBufDenseTiles), rows, st, &s.dense_tile_rows);
+  set_dense_tiles_at(s.at<k::MoeTile>(kBufDenseTiles), rows, st, &s.dense_tile_rows);
 }
 
 // addend (optional, laid out as out): out = bf16(out + addend) (hy4_add), in the GEMV's epilogue when it runs.
@@ -286,8 +286,8 @@ void moe(const Hy4Config& c, const Hy4LayerWeights& w, const Hy4Scratch& s, cons
   if (!small) k::glm_route(logits, w.router_bias.p<float>(), sel, rw, T, E, K, c.route_scale, st);
 
   auto* plan = s.at<k::MoePlan>(kBufMoePlan);
-  auto* lt = s.at<k::Exl3Tile>(kBufMoeLTiles);
-  auto* rtl = s.at<k::Exl3Tile>(kBufMoeRTiles);
+  auto* lt = s.at<k::MoeTile>(kBufMoeLTiles);
+  auto* rtl = s.at<k::MoeTile>(kBufMoeRTiles);
   int32_t* eidx = s.at<int32_t>(kBufEIdx);
   float* ewt = s.at<float>(kBufEWt);
   int32_t* row_expert = s.at<int32_t>(kBufRowExpert);
@@ -393,7 +393,7 @@ void hy4_embed(const Hy4Config& c, const Hy4HeadWeights& h, const int32_t* ids, 
 }
 
 void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_t* xa, const float* rw,
-                     const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev, int P, uint16_t* gu,
+                     const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev, int P, uint16_t* gu,
                      uint16_t* eh, uint16_t* out, hipStream_t st, const int* row0_dev, const int* row1_dev) {
   const int E = c.n_experts, I = c.moe_inter, Lt = c.latent;
   max_tiles = std::min(max_tiles, P);
@@ -462,7 +462,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
   }
   if (w.mx) {  // the mx_moe kernels on bf16 rows (no activation quantization), gate and up in one launch
     const bool gemv = k::mx_use_gemv(P / c.n_active);
-    const int rows = std::min(P / c.n_active, k::kExl3TileRows);
+    const int rows = std::min(P / c.n_active, k::kMoeTileRows);
     uint16_t* g = gu;
     uint16_t* u = gu + size_t(P) * I;
     if (gemv) {
@@ -571,7 +571,7 @@ std::vector<size_t> dfly_sizes(const Hy4Config& c, int Rm) {
       kHy4DraftTokens * R * 4, R * 4,                                        // row selections, hidden rows
       R * D * 2, R * D * 2, R * D * 2, R * D * 2, R * 2 * D * 2, R * D * 2, R * D * 2, R * D * 2, R * D * 2,
       size_t(kHy4DraftTokens) * R * c.vocab * 4, size_t(kHy4DraftTokens) * R * 4,  // logits [5R][V], conf [5][R]
-      2 * (N / k::kHy4GemvRows + N / k::kHy4TileRows + 2) * sizeof(k::Exl3Tile), R * 4,  // N rows, R rows
+      2 * (N / k::kHy4GemvRows + N / k::kHy4TileRows + 2) * sizeof(k::MoeTile), R * 4,  // N rows, R rows
       k::hy4_attn_split_bytes(c.heads_sparse), kHy4DraftTokens * R * size_t(k::kHy4ArgmaxSlices) * 3 * 4,
       // the shortlisted head: the uncorrected rows, their top-K, top-k work, log-sum-exp, argmax outputs
       kHy4DraftTokens * R * D * 2, kHy4DraftTokens * R * size_t(kDraftShortlist) * 4,
@@ -674,7 +674,7 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
   // Embeddings; row 0 of each block fused with the target's hidden state.
   bf16* x = bb(dX);
   // fp8 linears run on tile lists of their row count: the block rows (N) and one row per request (R)
-  auto* tN = static_cast<k::Exl3Tile*>(buf(dTiles));
+  auto* tN = static_cast<k::MoeTile*>(buf(dTiles));
   auto* tR = tN + (N + k::kHy4GemvRows - 1) / k::kHy4GemvRows + (N + k::kHy4TileRows - 1) / k::kHy4TileRows;
   set_dense_tiles_at(tR, R, st, &s.tile_rows[1]);
   k::gather_rows(w.embed.p<bf16>(), ib(dIds), x, N, D, st);

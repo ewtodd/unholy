@@ -14,7 +14,8 @@
 #include <vector>
 
 #include "gufo/json.hpp"
-#include "model/dsv4.hpp"
+#include "model/loader.hpp"
+#include "model/types.hpp"
 #include "model/safetensors.hpp"
 #include "rt/hip.hpp"
 

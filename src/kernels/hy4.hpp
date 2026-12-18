@@ -169,7 +169,7 @@ void hy4_moe_sum(const bf16* pair_out, const int32_t* pidx, const int* remote0, 
                  const float* remote, bf16* out, int T, int K, int dim, hipStream_t st,
                  const int32_t* row_expert = nullptr, const uint8_t* mine = nullptr);
 // TP2: tiles[0, *n) keeps the tiles whose expert keep marks, in order (one block); *n becomes their count.
-void hy4_keep_tiles(Exl3Tile* tiles, int* n, const uint8_t* keep, hipStream_t st);
+void hy4_keep_tiles(MoeTile* tiles, int* n, const uint8_t* keep, hipStream_t st);
 // The remote side's pair rows from its compact token rows: xa[p] = in[p2u[p]] for p in [plan->remote0, plan->P)
 // (grid sized for max_rows).
 void hy4_gather_remote(const bf16* in, const int32_t* p2u, const MoePlan* plan, bf16* xa, int dim, int max_rows,
@@ -202,7 +202,7 @@ void hy4_bias_bf16(const float* x, const bf16* bias, bf16* out, int rows, int co
 // each tile (<= kHy4TileRows rows of one expert; tiles [0, *ntiles_dev) or [0, ntiles)). w_tab [E] -> e4m3 [N][K],
 // s_tab [E] -> bf16 [N / 128][K / 128], null where the expert is not on this device. K, N % 128 == 0. gfx11 + gfx12.
 constexpr int kHy4TileRows = 64;
-void hy4_fp8_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void hy4_fp8_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                           const bf16* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                           const int* ntiles_dev = nullptr);
 
@@ -228,16 +228,16 @@ bool hy4_heads_gemv(const bf16* a, int lda, int a_head, int K, const bf16* w, in
 // The same products for tiles of <= kHy4GemvRows rows (decode): a wave per 4 output columns, K split over its lanes in
 // 16-input chunks (K % 512 == 0); each weight dequantized to bf16(w * s) as above, fp32 sums. ldi: the rows' stride.
 constexpr int kHy4GemvRows = 8;
-void hy4_fp8_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+void hy4_fp8_grouped_gemv(const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                           const uint8_t* const* w_tab, const bf16* const* s_tab, bf16* out, int ldo, int N,
                           hipStream_t st, const int* ntiles_dev = nullptr);
 // The same GEMM / GEMV for NVFP4 experts (ggml's NVFP4 as AngelSlim's SPARK-4Bit GGUF has them: e2m1 values with an
 // unsigned-e4m3 scale per 16 inputs, value = e2m1 * scale, exact in bf16): codes [N][K / 2] (in each group of 16, byte j
 // holds values j and j + 8), scales [N][K / 16] (hy4_nvfp4_split from the GGUF blocks).
-void hy4_nvfp4_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void hy4_nvfp4_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                             const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                             const int* ntiles_dev = nullptr);
-void hy4_nvfp4_grouped_gemv(const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+void hy4_nvfp4_grouped_gemv(const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                             const uint8_t* const* w_tab, const uint8_t* const* s_tab, bf16* out, int ldo, int N,
                             hipStream_t st, const int* ntiles_dev = nullptr);
 // Few-row GEMV on WMMA (gfx12): tiles of up to 16 rows, a block per 32 output columns, its 8 waves splitting K and
@@ -264,7 +264,7 @@ struct Hy4GemvEpilogue {
   int up_rows = 0;
   float limit = 0.0f;
 };
-bool hy4_wmma_gemv(int fmt, const bf16* xa, int ldi, int K, const Exl3Tile* tiles, int ntiles,
+bool hy4_wmma_gemv(int fmt, const bf16* xa, int ldi, int K, const MoeTile* tiles, int ntiles,
                    const uint8_t* const* w_tab, const void* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                    const int* ntiles_dev = nullptr, const void* w_direct = nullptr, int step_rows = 1,
                    const Hy4GemvEpilogue* ep = nullptr);
@@ -276,7 +276,7 @@ void hy4_plan_stats(const MoePlan* plan, unsigned long long* stats, hipStream_t 
 // GGUF NVFP4 blocks of an [N][K] matrix -> codes [N][K / 2], scales [N][K / 16].
 void hy4_nvfp4_split(const uint8_t* blocks, int N, int K, uint8_t* codes, uint8_t* scales, hipStream_t st);
 // Tiles of one matrix (expert 0) over `rows` rows: ceil(rows / tile_rows) tiles of <= tile_rows rows, on the stream.
-void hy4_dense_tiles(Exl3Tile* tiles, int rows, int tile_rows, hipStream_t st);
+void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st);
 
 // fp8 e4m3 [N][K] x bf16 128x128 scales -> bf16(w * s) [N][K] (the oracle's dequantization of the dense weights).
 void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, hipStream_t st);

@@ -33,7 +33,7 @@ size_t Hy4ApuExperts::work_bytes(const model::Hy4Config& c, size_t cap) {
 size_t Hy4ApuExperts::staging_bytes(const model::Hy4Config& c, size_t cap) {
   const size_t tokens = cap / size_t(c.n_active), Lt = c.latent;
   return tokens * Lt * (2 + 4) + cap * 4 * 4 + sizeof(k::MoePlan) +
-         size_t(model::hy4_max_tiles(c, int(tokens))) * sizeof(k::Exl3Tile);
+         size_t(model::hy4_max_tiles(c, int(tokens))) * sizeof(k::MoeTile);
 }
 
 Hy4ApuExperts::Hy4ApuExperts(const model::Hy4Config& c, int dev, size_t capacity_rows, std::shared_ptr<Layers> layers)
@@ -54,7 +54,7 @@ Hy4ApuExperts::Hy4ApuExperts(const model::Hy4Config& c, int dev, size_t capacity
   pinned(&p2u_host, &p2u_dev_, cap * 4);
   pinned(&u2p_host, &u2p_dev_, cap * 4);
   pinned(&plan_host, &plan_dev_, sizeof(k::MoePlan));
-  pinned(&tiles_host, &tiles_dev_, size_t(max_tiles) * sizeof(k::Exl3Tile));
+  pinned(&tiles_host, &tiles_dev_, size_t(max_tiles) * sizeof(k::MoeTile));
   UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&req_flag_), 64, flags | hipHostMallocCoherent));
   UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&done_flag_), 64, flags | hipHostMallocCoherent));
   *req_flag_ = 0;

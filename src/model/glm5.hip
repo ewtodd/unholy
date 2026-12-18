@@ -421,7 +421,7 @@ std::vector<size_t> scratch_sizes(const Glm5Config& c, int max_tokens, int max_s
   const size_t wide_out = std::max({3 * W, H * c.nope_dim, size_t(c.inter), D});
   const size_t HR = size_t(head_rows(max_tokens));
   const size_t ffn = std::max(P * c.moe_inter, T * c.inter);
-  const size_t E = c.n_experts, max_tiles = P / k::kExl3TileRows + E + 1;
+  const size_t E = c.n_experts, max_tiles = P / k::kMoeTileRows + E + 1;
   std::vector<size_t> sizes = {
       T * D * 2,                                  // h
       T * D * 2,                                  // hn
@@ -465,14 +465,14 @@ std::vector<size_t> scratch_sizes(const Glm5Config& c, int max_tokens, int max_s
       T * wide_in * (fast_only ? 2 : 4),          // EXL3 x side (fp16 on the fast path, fp32 on the reference)
       fast_only ? 0 : std::max(T * wide_out, HR * c.vocab) * 4,  // EXL3 y side (reference)
       HR * c.vocab * 2,                           // head bf16 logits
-      (T / k::kExl3TileRows + 2) * sizeof(k::Exl3Tile),  // dense tiles
+      (T / k::kMoeTileRows + 2) * sizeof(k::MoeTile),  // dense tiles
       std::max(P, T) * 4,                         // zero rows (row_expert of a dense linear)
       std::min<size_t>(T, k::kHcSmallMaxTokens) * 32 * 25 * 4,  // hc_pre_small partial sums
       T * W * 4, T * W * 4, T * W * 4,            // KDA: normalized q, k, exp(forget gate)
       E * 4, E * 4, E * 4,                        // MoE count, offsets, fill
       2 * sizeof(k::MoePlan),                     // MoE plans (glm5_layers_fast's two parts)
-      (max_tiles + E + 1) * sizeof(k::Exl3Tile),  // local tiles (room for two parts' lists)
-      (max_tiles + E + 1) * sizeof(k::Exl3Tile),  // remote tiles
+      (max_tiles + E + 1) * sizeof(k::MoeTile),  // local tiles (room for two parts' lists)
+      (max_tiles + E + 1) * sizeof(k::MoeTile),  // remote tiles
       P * 4, P * 4, P * 4,                        // pair -> token, weight, expert
       P * D * 2, P * D * 2,                       // fp16 expert inputs (gate, up)
       std::max(P * c.moe_inter, T * c.inter) * 2,  // fp16 down inputs

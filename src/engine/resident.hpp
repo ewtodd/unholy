@@ -60,7 +60,7 @@ class ApuExperts final : public model::RemoteExperts {
   const model::Exl3MoeScratch* xs_ = &xscratch_;
   int32_t* e_dev_ = nullptr;
   kernels::MoePlan* plan_dev_ = nullptr;   // device views of plan_host / tiles_host
-  kernels::Exl3Tile* tiles_dev_ = nullptr;
+  kernels::MoeTile* tiles_dev_ = nullptr;
   uint32_t* req_flag_ = nullptr;           // pinned, coherent: card -> APU
   uint32_t* done_flag_ = nullptr;          // APU -> card
   uint32_t seq_ = 0;

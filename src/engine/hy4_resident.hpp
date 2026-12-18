@@ -63,7 +63,7 @@ class Hy4ApuExperts final : public model::RemoteExperts {
   std::shared_ptr<Layers> layers_;
   rt::DeviceBuffer xa_, gu_, eh_, pout_;
   kernels::MoePlan* plan_dev_ = nullptr;
-  kernels::Exl3Tile* tiles_dev_ = nullptr;
+  kernels::MoeTile* tiles_dev_ = nullptr;
   uint16_t* in_dev_ = nullptr;
   uint16_t* out_dev_ = nullptr;
   float* w_dev_ = nullptr;

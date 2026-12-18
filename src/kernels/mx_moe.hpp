@@ -40,16 +40,16 @@ void mx_xform_in_q(const uint8_t* q, const uint8_t* s, const int32_t* p2u, const
                    const int32_t* row_expert, const uint8_t* const* s_tab, bf16* xa, int P, int K, hipStream_t st);
 void mx_swiglu(const bf16* g, const bf16* u, const float* w, const int32_t* row_expert, const uint8_t* const* s_tab,
                bf16* hh, int P, int I, float limit, hipStream_t st);
-// out[r] = xa[r] @ W[e]^T for the rows of each tile (<= kExl3TileRows); K % 64 == 0, N % 128 == 0.
+// out[r] = xa[r] @ W[e]^T for the rows of each tile (<= kMoeTileRows); K % 64 == 0, N % 128 == 0.
 // With w_tab2 / s_tab2 / out2: a second projection of the same rows (w1 and w3) in the same launch.
 // max_rows: the most rows a tile can have (a step's token count; it picks the kernel, any tile is computed
 // right): <= 64 takes waves that work alone on 16 outputs each, with the same arithmetic per output
 // (bit-identical; UNHOLY_MX_SKINNY=0: the 128-row tiles regardless). Not on gfx11, where the register-B
 // tiles below are faster at every size.
-void mx_grouped_gemm(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void mx_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                      const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                      const int* ntiles_dev = nullptr, const uint8_t* const* w_tab2 = nullptr,
-                     const uint8_t* const* s_tab2 = nullptr, bf16* out2 = nullptr, int max_rows = kExl3TileRows);
+                     const uint8_t* const* s_tab2 = nullptr, bf16* out2 = nullptr, int max_rows = kMoeTileRows);
 bool mx_skinny_enabled();
 // gfx11: the 128-row tiles keep the weights in registers (each lane dequantizes half a slab with v_perm table
 // lookups, no LDS, and swaps with its partner lane) and double-buffer A (one barrier per slab); bit-identical
@@ -94,10 +94,10 @@ struct MxSums {
   bf16* dst = nullptr;
   uint32_t* counters = nullptr;
 };
-void mx_grouped_gemm_glu(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w1_tab,
+void mx_grouped_gemm_glu(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w1_tab,
                          const uint8_t* const* s1_tab, const uint8_t* const* w3_tab, const uint8_t* const* s3_tab, int N,
                          const MxGlu& glu, hipStream_t st, const int* ntiles_dev = nullptr);
-void mx_grouped_gemv(const bf16* xa, int K, const Exl3Tile* tiles, int ntiles, const uint8_t* const* w_tab,
+void mx_grouped_gemv(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w_tab,
                      const uint8_t* const* s_tab, bf16* out, int ldo, int N, hipStream_t st,
                      const int* ntiles_dev = nullptr, const uint8_t* const* w_tab2 = nullptr,
                      const uint8_t* const* s_tab2 = nullptr, bf16* out2 = nullptr, int max_rows = kMxGemvTileRows,

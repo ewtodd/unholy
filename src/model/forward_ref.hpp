@@ -22,16 +22,9 @@
 #include "kernels/exl3_moe.hpp"
 #include "kernels/moe_dispatch.hpp"
 #include "model/dsv4.hpp"
+#include "model/types.hpp"
 
 namespace unholy::model {
-
-constexpr int kPageTokens = 256;
-
-struct CacheGeometry {
-  int max_slots = 0;          // concurrent sequences
-  int max_pages_per_seq = 0;  // block-table width
-  int num_pages = 0;          // physical pages per pool
-};
 
 struct LayerCache {
   int layer = 0, ratio = 0;
@@ -130,12 +123,12 @@ Exl3MoeScratch make_exl3_moe_scratch(const Dsv4Config& c, int dev, int rows, boo
 // out rows of the tiles are written; other rows are untouched. Disabled by UNHOLY_REF_EXL3=1.
 bool exl3_fast_enabled();
 void exl3_moe_forward(const Dsv4Config& c, const LayerWeights& w, const uint16_t* in, const float* rw,
-                      const int32_t* row_expert, const std::vector<kernels::Exl3Tile>& tiles, int P,
+                      const int32_t* row_expert, const std::vector<kernels::MoeTile>& tiles, int P,
                       const Exl3MoeScratch& s, uint16_t* out, hipStream_t st);
 // Same with the tile list on the device: the grid is sized for max_tiles, *ntiles_dev tiles run.
 // in_rows (native experts only): `in` is the token rows, pair row r takes row in_rows[r].
 void exl3_moe_forward_dev(const Dsv4Config& c, const LayerWeights& w, const uint16_t* in, const float* rw,
-                          const int32_t* row_expert, const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev,
+                          const int32_t* row_expert, const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev,
                           int P, const Exl3MoeScratch& s, uint16_t* out, hipStream_t st,
                           const int32_t* in_rows = nullptr);
 // Native MXFP4 experts on compact fp8 inputs (kernels::quant_remote_tokens): rows [plan->remote0,
@@ -144,10 +137,10 @@ void exl3_moe_forward_dev(const Dsv4Config& c, const LayerWeights& w, const uint
 // (kernels::remote_combine).
 void mx_moe_forward_dev_q(const Dsv4Config& c, const LayerWeights& w, const uint8_t* q, const uint8_t* s,
                           const int32_t* p2u, const kernels::MoePlan* plan, const float* rw, const int32_t* row_expert,
-                          const kernels::Exl3Tile* tiles, int max_tiles, const int* ntiles_dev, int P,
+                          const kernels::MoeTile* tiles, int max_tiles, const int* ntiles_dev, int P,
                           const Exl3MoeScratch& sc, uint16_t* out, hipStream_t st, const int32_t* u2p = nullptr);
 // Tiles of <= 64 rows for each (expert, row0, cnt) run.
-std::vector<kernels::Exl3Tile> exl3_tiles(const std::vector<std::array<int, 3>>& runs);
+std::vector<kernels::MoeTile> exl3_tiles(const std::vector<std::array<int, 3>>& runs);
 
 // Scratch for batches of up to max_tokens tokens whose sequences are at most max_seq long.
 // Device-side MoE dispatch state (kernels/moe_dispatch.hpp).
@@ -188,48 +181,6 @@ size_t layer_cache_bytes(const Dsv4Config& c, int ratio, bool indexer, const Cac
 void expert_forward(const Dsv4Config& c, const LayerWeights& w, int e, uint16_t* in, const float* rw, int cnt,
                     uint16_t* out, const ExpertScratch& s, hipStream_t st);
 
-// Routed experts of a layer that live on another device. The MoE half writes the inputs of all
-// (token, expert) pairs, expert-major in ascending expert order, to `in_host` (row = pair index) and
-// their routing weights to `w_host`; run() computes the listed jobs into `out_host` at the same rows.
-// The buffers are pinned host memory owned by the implementation (src/engine).
-class RemoteExperts {
- public:
-  struct Job {
-    int expert, row0, cnt;
-  };
-  virtual ~RemoteExperts() = default;
-  virtual void run(int layer, const std::vector<Job>& jobs) = 0;
-  // Device-dispatch mode. Before enqueue() the card's stream has written plan_host, tiles_host (remote
-  // tiles), in_host / w_host / e_host. enqueue() orders the remote computation after the card stream's
-  // preceding work; join() orders the card stream's following work after it. No host waits.
-  virtual bool can_enqueue() const { return false; }
-  virtual void enqueue(int layer, hipStream_t card_st, int P) { throw std::runtime_error("enqueue unsupported"); }
-  // enqueue() for when a card kernel already stored next_req() to req_flag() (system scope, after its writes),
-  // instead of the card stream's write. Null req_flag(): unsupported.
-  virtual uint32_t* req_flag() { return nullptr; }
-  virtual uint32_t next_req() const { return 0; }
-  virtual void enqueue_flagged(int layer, hipStream_t card_st, int P) { throw std::runtime_error("enqueue unsupported"); }
-  virtual void join(hipStream_t card_st) { throw std::runtime_error("join unsupported"); }
-  kernels::MoePlan* plan_host = nullptr;
-  kernels::Exl3Tile* tiles_host = nullptr;
-  int max_tiles = 0;
-  uint16_t* in_host = nullptr;
-  float* w_host = nullptr;
-  uint16_t* out_host = nullptr;
-  int32_t* e_host = nullptr;  // expert of each pair row
-  size_t capacity_rows = 0;
-  // Compact fp8 inputs instead of in_host (native MXFP4 experts, when quant_in()): codes [tokens, dim]
-  // and e8m0 scale exponents [tokens, dim / 128] of the tokens with remote pairs, and each remote pair
-  // row's index into them (p2u_host [capacity_rows]).
-  virtual bool quant_in() const { return false; }
-  // Combined outputs (with quant_in()): one bf16 row per token with remote pairs in out_host (the
-  // remote pairs' sum, kernels::remote_combine), u2p_host [tokens, K] says which pair rows to sum.
-  virtual bool combine_out() const { return false; }
-  int32_t* u2p_host = nullptr;
-  uint8_t* inq_host = nullptr;
-  uint8_t* ins_host = nullptr;
-  int32_t* p2u_host = nullptr;
-};
 
 // Optional per-layer routing histogram ([layer][expert] counts), filled when set.
 void set_expert_histogram(std::vector<std::vector<uint64_t>>* hist);
