@@ -36,6 +36,16 @@ The reference's numerics, reproduced here (activations are fp32 tensors holding 
   e4m3 (ue8m0 scale up), k = LayerNorm(bf16 wk x) e4m3 per token (ue8m0 up), score = sum_h w_h q_scale 128^-0.5
   4^-0.5 relu(q_h . k); top 2048 of the causal positions; softmax(q . k 256^-0.5) over them.
 
+Images (--images CASE, made by tools/ref/nemochonk_vision_case.py): the Pixtral encoder as vLLM runs it
+(model_executor/models/pixtral.py with the NemoChonk wrapper's settings): patches [3 x 14 x 14] in raster order through
+the patch conv (a bf16 linear), RMSNorm (eps 1e-5, vLLM's order: bf16(bf16(x rstd) w)); 30 blocks of
+x + wo(attn(RoPE-2D(q), RoPE-2D(k), v)) over the norm, then x + w2(bf16(silu(w1 h) w3 h)) over the norm; attention over
+the whole image, 16 heads of 128, softmax(q k^T / sqrt(128)) in fp32; RoPE-2D on interleaved pairs, pair i turned by
+row * f[2i] (i < 32) or col * f[2(i - 32) + 1], f[j] = 10000^(-2j / 128), the complex product in fp32 then bf16. Then
+RMSNorm (the text norm_eps), the 2 x 2 patch merger (unfold channel-major, a bf16 linear 8192 -> 2048) and the adapter
+(w_out(gelu_tanh(w_in x)), no biases). The rows replace the [IMG] tokens' embeddings in order (all three streams);
+image_rows.bin (f32 [rows, 3072]) keeps them.
+
 --fp32: the same with no bf16 rounding anywhere (quantization points kept): the twin whose distance from the plain
 run is the oracle's own noise floor.
 
@@ -417,6 +427,72 @@ class Model:
                           self.w(subs, f"{fconn}.writer.discount.retention_logit"))
 
 
+class Vision:
+    """The Pixtral encoder + patch merger + adapter (see the module docstring)."""
+
+    def __init__(self, ck, params, num):
+        self.ck, self.num = ck, num
+        v = params["vision_encoder"]
+        self.dim, self.heads, self.layers = v["hidden_size"], v["num_attention_heads"], v["num_hidden_layers"]
+        self.patch, self.merge, self.theta = v["patch_size"], v["spatial_merge_size"], v["rope_theta"]
+        self.head_dim = self.dim // self.heads
+        self.text_eps = params["norm_eps"]
+        hd = self.head_dim
+        self.freqs = 1.0 / (self.theta ** (torch.arange(0, hd, 2).float() / hd))  # [64] fp32, as torch
+
+    def rmsnorm(self, x, w, eps):
+        var = (x * x).mean(-1, keepdim=True)
+        return self.num.rb(self.num.rb(x * torch.rsqrt(var + eps)) * w)
+
+    def lin(self, x, name):
+        return self.num.rb(x @ self.ck.f32(name).T)
+
+    def rope(self, x, cos, sin):  # x [N, H, 128]: pairs (2i, 2i + 1)
+        a, b = x[..., 0::2], x[..., 1::2]
+        out = torch.stack((a * cos - b * sin, a * sin + b * cos), -1).flatten(-2)
+        return self.num.rb(out)
+
+    def encode(self, img):
+        """img: float32 [3, H, W] (the processor's output) -> rows [H / 28 * W / 28, 3072]."""
+        num, P, D, H = self.num, self.patch, self.dim, self.heads
+        _, h, w = img.shape
+        gh, gw = h // P, w // P
+        x = img.reshape(3, gh, P, gw, P).permute(1, 3, 0, 2, 4).reshape(gh * gw, 3 * P * P)
+        x = num.rb(x)
+        wc = self.ck.f32("vision_encoder.patch_conv.weight").reshape(D, -1)
+        x = num.rb(x @ wc.T)
+        x = self.rmsnorm(x, self.ck.f32("vision_encoder.ln_pre.weight"), 1e-5)
+        rows = torch.arange(gh).repeat_interleave(gw).float()
+        cols = torch.arange(gw).repeat(gh).float()
+        ang = torch.cat([torch.outer(rows, self.freqs[0::2]), torch.outer(cols, self.freqs[1::2])], -1)  # [N, 64]
+        cos, sin = torch.cos(ang)[:, None, :], torch.sin(ang)[:, None, :]
+        scale = self.head_dim ** -0.5
+        for i in range(self.layers):
+            pre = f"vision_encoder.transformer.layers.{i}."
+            hn = self.rmsnorm(x, self.ck.f32(pre + "attention_norm.weight"), 1e-5)
+            q = self.lin(hn, pre + "attention.wq.weight").reshape(-1, H, self.head_dim)
+            k = self.lin(hn, pre + "attention.wk.weight").reshape(-1, H, self.head_dim)
+            v = self.lin(hn, pre + "attention.wv.weight").reshape(-1, H, self.head_dim)
+            q, k = self.rope(q, cos, sin), self.rope(k, cos, sin)
+            att = torch.empty_like(q)
+            for hh in range(H):
+                s = (q[:, hh] @ k[:, hh].T) * scale
+                att[:, hh] = torch.softmax(s, -1) @ v[:, hh]
+            att = num.rb(att.reshape(-1, D))
+            x = num.rb(x + self.lin(att, pre + "attention.wo.weight"))
+            hn = self.rmsnorm(x, self.ck.f32(pre + "ffn_norm.weight"), 1e-5)
+            g, u = self.lin(hn, pre + "feed_forward.w1.weight"), self.lin(hn, pre + "feed_forward.w3.weight")
+            a = num.rb(F.silu(g) * u)
+            x = num.rb(x + self.lin(a, pre + "feed_forward.w2.weight"))
+        y = self.rmsnorm(x, self.ck.f32("pre_mm_projector_norm.weight"), self.text_eps)
+        m = self.merge
+        y = y.reshape(gh // m, m, gw // m, m, D).permute(0, 2, 4, 1, 3).reshape(-1, D * m * m)
+        z = self.lin(y, "patch_merger.merging_layer.weight")
+        t = self.lin(z, "vision_language_adapter.w_in.weight")
+        t = num.rb(F.gelu(t, approximate="tanh"))
+        return self.lin(t, "vision_language_adapter.w_out.weight")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
@@ -429,6 +505,7 @@ def main():
     ap.add_argument("--blocks", type=int, default=0, help="run only the first N blocks (debugging; no logits)")
     ap.add_argument("--index-topk", type=int, default=0,
                     help="override the indexer's top-k (e.g. 1000000: dense attention, to check the selection)")
+    ap.add_argument("--images", default="", help="a case directory of tools/ref/nemochonk_vision_case.py (images.json)")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
@@ -448,6 +525,22 @@ def main():
     emb = ck.get("tok_embeddings.weight")
     X = emb[ids].float().unsqueeze(1).repeat(1, m.streams, 1)  # [S, 3, 3072]
     del emb
+    if args.images:
+        spec = json.load(open(os.path.join(args.images, "images.json")))
+        vis = Vision(ck, params, num)
+        rows = []
+        for im in spec["images"]:
+            pix = np.fromfile(os.path.join(args.images, im["file"]), dtype=np.float32).reshape(3, im["height"], im["width"])
+            tv = time.time()
+            rows.append(vis.encode(torch.from_numpy(pix)))
+            print(f"image {im['file']}: {im['width']}x{im['height']} -> {rows[-1].shape[0]} rows, "
+                  f"{time.time() - tv:.1f} s", flush=True)
+        rows = torch.cat(rows)
+        where = (ids == spec["image_token"]).nonzero()[:, 0]
+        if where.numel() != rows.shape[0]:
+            raise SystemExit(f"{where.numel()} image tokens in the first {S} ids but {rows.shape[0]} image rows")
+        X[where] = rows.unsqueeze(1).repeat(1, m.streams, 1)
+        rows.numpy().astype(np.float32).tofile(os.path.join(args.out, "image_rows.bin"))
     stats, routing = {}, []
     n_blocks = args.blocks or len(m.blocks)
     for b in range(n_blocks):
@@ -460,7 +553,7 @@ def main():
             os.makedirs(os.path.join(args.out, "blocks"), exist_ok=True)
             X.numpy().astype(np.float32).tofile(os.path.join(args.out, "blocks", f"h_{b:03d}.bin"))
     meta = {"S": S, "fp32": args.fp32, "blocks_run": n_blocks, "ids": args.ids, "ckpt": args.ckpt,
-            "index_topk": m.index_topk, "sparse_rows": stats.get("sparse_rows", 0)}
+            "index_topk": m.index_topk, "sparse_rows": stats.get("sparse_rows", 0), "images": args.images}
     if n_blocks == len(m.blocks):
         f = num.rb(torch.sigmoid(ck.f32("wide_residual_readout.read_logit")))
         mix = f[0] * X[:, 0]
