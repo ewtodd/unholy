@@ -873,6 +873,25 @@ __global__ void moe_gather_fq_kernel(const bf16* x, int ldx, const int32_t* eidx
   xa[size_t(p) * K + b * 32 + lane] = f32_to_bf16(mx_fq(v));
 }
 
+__global__ __launch_bounds__(256) void moe_gather_fq_vec_kernel(const bf16* x, int ldx, const int32_t* eidx, bf16* xa,
+                                                                int P, int K) {
+  const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;  // a lane per 8 values; 4 lanes a 32-block
+  const int per = K / 8;
+  const bool ok = g < size_t(P) * per;
+  const int p = ok ? int(g / per) : 0, c8 = ok ? int(g % per) * 8 : 0;
+  float v[8];
+  unpack8(ok ? *reinterpret_cast<const uint4*>(x + size_t(eidx[p]) * ldx + c8) : uint4{0, 0, 0, 0}, v);
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+  amax = fmaxf(amax, xor_lane<1>(amax));
+  amax = fmaxf(amax, xor_lane<2>(amax));
+  const uint32_t e8 = mxfp8_scale_e8(amax);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = mxfp8_fq(v[i], e8);
+  if (ok) *reinterpret_cast<uint4*>(xa + size_t(p) * K + c8) = pack8(v);
+}
+
 __global__ void moe_combine_kernel(const bf16* y, const int32_t* pidx, const float* ewt, bf16* out, int K, int dim) {
   const int t = blockIdx.x;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -1317,6 +1336,7 @@ void nc_layernorm(const bf16* x, int ldx, const bf16* w, const bf16* b, float ep
 void nc_gdp_conv(const bf16* x, int ldx, bf16* state, const bf16* w, bf16* y, const NcBatch& b, int C, hipStream_t st,
                  const NcBackup& bak) {
   if (b.n <= 0) return;
+  // (8 channels a thread was slower: the tokens run in order, so channels are the only parallelism.)
   gdp_conv_kernel<<<dim3(cdiv(size_t(C), 256), b.n), 256, 0, st>>>(x, ldx, state, w, y, b, C, bak);
   UH_CHECK_LAUNCH();
 }
@@ -1439,7 +1459,10 @@ void nc_sparse_attn(const bf16* q, int ldq, const int32_t* row_slot, const int32
 void nc_moe_gather_fq(const bf16* x, int ldx, const int32_t* eidx, bf16* xa, int P, int K, hipStream_t st) {
   const size_t waves = size_t(P) * (K / 32);
   if (!waves) return;
-  moe_gather_fq_kernel<<<cdiv(waves * 32, 256), 256, 0, st>>>(x, ldx, eidx, xa, P, K);
+  if (K % 32 == 0 && ldx % 8 == 0)
+    moe_gather_fq_vec_kernel<<<cdiv(size_t(P) * (K / 8), 256), 256, 0, st>>>(x, ldx, eidx, xa, P, K);
+  else
+    moe_gather_fq_kernel<<<cdiv(waves * 32, 256), 256, 0, st>>>(x, ldx, eidx, xa, P, K);
   UH_CHECK_LAUNCH();
 }
 
