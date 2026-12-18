@@ -699,6 +699,8 @@ int serve(int argc, char** argv, bool plan_only) {
       return serve_glm5(o, std::move(ck), plan_only, sigs);
     case model::Family::Hy4Flash:
       return serve_hy4(o, std::move(ck), plan_only, sigs);
+    case model::Family::NemoChonk:
+      throw std::runtime_error("NemoChonk Nano: serving is not wired up yet (unholy-nemochonk-test runs the forward)");
   }
   return 1;
 }

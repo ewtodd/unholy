@@ -36,6 +36,7 @@ add_library(unholy_host STATIC
   src/hw/pci.cpp
   src/model/safetensors.cpp
   src/model/family.cpp
+  src/model/nemochonk.cpp
   src/model/exl3.cpp
   src/model/native.cpp
   src/model/expert_pack.cpp
@@ -185,6 +186,17 @@ add_executable(unholy-hy4-engram-bench tools/hy4_engram_bench/main.cpp)
 target_link_libraries(unholy-hy4-engram-bench PRIVATE unholy_hy4)
 add_executable(unholy-hy4-resident-test tools/hy4_resident_test/main.cpp)
 target_link_libraries(unholy-hy4-resident-test PRIVATE unholy_engine)
+
+# NemoChonk Nano on one device (docs/PLAN-nemochonk-nano.md).
+add_library(unholy_nemochonk STATIC
+  src/kernels/nemochonk.hip
+  src/engine/nemochonk_model.hip
+)
+target_include_directories(unholy_nemochonk PUBLIC src third_party)
+target_link_libraries(unholy_nemochonk PUBLIC unholy_glm)
+add_executable(unholy-nemochonk-test tools/nemochonk_test/main.cpp)
+set_source_files_properties(tools/nemochonk_test/main.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(unholy-nemochonk-test PRIVATE unholy_nemochonk)
 
 # The server: OpenAI-compatible HTTP frontend + the `unholy` binary.
 add_library(unholy_server STATIC src/server/openai.cpp)

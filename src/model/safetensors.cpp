@@ -66,12 +66,18 @@ std::unique_ptr<Checkpoint> Checkpoint::open(const std::string& dir, const std::
   ck->dir_ = dir;
   const fs::path root(dir);
   if (fs::exists(root / "config.json")) ck->config_ = gufo::json::parse(read_file(root / "config.json"));
+  else if (fs::exists(root / "params.json"))  // Mistral's consolidated format
+    ck->config_ = gufo::json::parse(read_file(root / "params.json"));
   if (fs::exists(root / "quantization_config.json"))
     ck->quant_config_ = gufo::json::parse(read_file(root / "quantization_config.json"));
 
   std::vector<std::string> shards;
-  if (fs::exists(root / "model.safetensors.index.json")) {
-    const auto index = gufo::json::parse(read_file(root / "model.safetensors.index.json"));
+  const char* index_name = fs::exists(root / "model.safetensors.index.json") ? "model.safetensors.index.json"
+                           : fs::exists(root / "consolidated.safetensors.index.json")
+                               ? "consolidated.safetensors.index.json"
+                               : nullptr;
+  if (index_name) {
+    const auto index = gufo::json::parse(read_file(root / index_name));
     const auto* wm = index.find("weight_map");
     if (!wm || !wm->is_object()) throw std::runtime_error(dir + ": index has no weight_map");
     std::set<std::string> uniq;
@@ -80,7 +86,7 @@ std::unique_ptr<Checkpoint> Checkpoint::open(const std::string& dir, const std::
   } else if (fs::exists(root / "model.safetensors")) {
     shards.push_back("model.safetensors");
   } else {
-    throw std::runtime_error(dir + ": no model.safetensors(.index.json)");
+    throw std::runtime_error(dir + ": no model.safetensors(.index.json) or consolidated.safetensors.index.json");
   }
   for (const auto& s : shards) ck->add_shard((root / s).string());
   for (const auto& s : extra)  // side files outside the index (exllamav3's mtp.safetensors), when present
