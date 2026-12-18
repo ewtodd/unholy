@@ -201,6 +201,7 @@ struct Options {
   std::string routing_log;   // Hy4: --routing-log FILE (served routing counts, mixed into the placement)
   server::ServerConfig scfg;
   int max_slots = 8, max_seq = 65536, num_pages = 0, max_batch = 2048;
+  bool max_batch_set = false;
   long long kv_tokens = 0;
   int prefix_snapshots = -1;  // -1: the model's default (DSV4 128, GLM 32)
   int expert_cache = 0;       // Hy4: --expert-cache N spare fp8 slots per card for the per-conversation expert cache
@@ -476,6 +477,8 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   const auto tok = text::Tokenizer::load_tekken(o.model_dir + "/tekken.json");
   const auto c = model::NemoChonkConfig::from_params(ck->config());
   if (!o.model_name_set) o.scfg.model_name = "nemochonk-nano";
+  // Prefill steps of 4096 tokens: twice the rows per routed expert (16k prompt: 1211 -> 1321 tok/s against 2048).
+  if (!o.max_batch_set) o.max_batch = 4096;
   if (o.prefix_snapshots < 0) o.prefix_snapshots = 32;
   // MTP drafts: the checkpoint's one layer applied up to 3 deep (--spec-drafts N verifies up to N of them).
   const bool mtp = o.spec_drafts > 0 && ck->find("mtp_linear.weight") != nullptr;
@@ -701,7 +704,7 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--vision") o.vision = v != "0" && v != "off" && v != "false";
     else if (a == "--spec-min-conf") o.spec_min_conf = std::stof(v), o.spec_min_conf_set = true;
     else if (a == "--num-pages") o.num_pages = std::stoi(v);
-    else if (a == "--max-batch-tokens") o.max_batch = std::stoi(v);
+    else if (a == "--max-batch-tokens") o.max_batch = std::stoi(v), o.max_batch_set = true;
     else if (a == "--card-margin-gb") o.card_margin_gb = std::stod(v);
     else if (a == "--log-interval") o.log_interval = std::stod(v);
     else if (a == "--prefill-order") {

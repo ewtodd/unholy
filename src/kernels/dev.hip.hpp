@@ -170,6 +170,32 @@ __device__ __forceinline__ uint8_t pow2_ceil_e8m0(float v) {
   return uint8_t(e + 127);
 }
 
+// tanh to a few ulp: 1 - 2 / (1 + e^2u), its odd series for |u| < 1/16 (where the subtraction would cancel).
+__device__ __forceinline__ float fast_tanh(float u) {
+  const float a = fabsf(u);
+  if (a < 0.0625f) {
+    const float u2 = u * u;
+    return u * fmaf(u2, fmaf(u2, 0.133333333f, -0.333333333f), 1.0f);
+  }
+  const float t = 1.0f - 2.0f / (1.0f + __expf(2.0f * a));
+  return u < 0.0f ? -t : t;
+}
+
+// The dynamic MXFP8 scale of a 32-value block with absolute maximum amax: amax / 448 rounded up to a power of two
+// (e8m0; NemoChonk's reference quantizer, subnormal rule included). Returns the biased exponent (0: all zero).
+__device__ __forceinline__ uint32_t mxfp8_scale_e8(float amax) {
+  const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+  const uint32_t e = (bits >> 23) & 0xffu, m = bits & 0x7fffffu;
+  const uint32_t up = (m != 0u && (e != 0u || m > 0x400000u)) ? 1u : 0u;
+  return min(e + up, 254u);
+}
+// v fake-quantized with that scale (e4m3 round-to-nearest-even of v / scale, times scale).
+__device__ __forceinline__ float mxfp8_fq(float v, uint32_t e8) {
+  if (e8 == 0u) return 0.0f;
+  const float q = fminf(fmaxf(v * __uint_as_float((254u - e8) << 23), -448.0f), 448.0f);
+  return e4m3_to_f32(f32_to_e4m3(q)) * __uint_as_float(e8 << 23);
+}
+
 // x of lane ^ O (O in 1, 2, 4, 8, 16), __shfl_xor(x, O, 32) with every lane active: DPP within 16-lane rows,
 // v_permlanex16 across them (__shfl_xor becomes ds_bpermute, an LDS round trip per step).
 template <int O>

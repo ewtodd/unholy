@@ -817,11 +817,15 @@ void NemoChonkModel::moe(const Block& b, int T) {
   // w1 (K = 768, below the GEMV's K % 512) always through the GEMM; its tiles are the plan's either way.
   k::mx_grouped_gemm(ptr<bf16>(xa_), Lt, ptr<k::Exl3Tile>(tiles_), nt, tab, tab + E, ptr<bf16>(eh_), I, I, st_,
                      tiles_count(plan));
-  k::nc_relu2(ptr<bf16>(eh_), I, P, I, c_.clamp, true, true, st_);
-  if (gv) k::mx_grouped_gemv(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E,
-                             ptr<bf16>(ey_), Lt, Lt, st_, tiles_count(plan));
-  else k::mx_grouped_gemm(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_),
-                          Lt, Lt, st_, tiles_count(plan));
+  if (gv) {
+    k::nc_relu2(ptr<bf16>(eh_), I, P, I, c_.clamp, true, true, st_);
+    k::mx_grouped_gemv(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
+                       Lt, st_, tiles_count(plan));
+  } else {  // (fused into w2's input tiles it was slower: w2's 6 column blocks each redo the activation)
+    k::nc_relu2(ptr<bf16>(eh_), I, P, I, c_.clamp, true, true, st_);
+    k::mx_grouped_gemm(ptr<bf16>(eh_), I, ptr<k::Exl3Tile>(tiles_), nt, tab + 2 * E, tab + 3 * E, ptr<bf16>(ey_), Lt,
+                       Lt, st_, tiles_count(plan));
+  }
   k::nc_moe_combine(ptr<bf16>(ey_), ptr<int32_t>(pidx_), ptr<float>(ewt_), ptr<bf16>(racc_), T, K, Lt, st_);
   k::rmsnorm(ptr<bf16>(racc_), Lt, ptr<bf16>(b.routed_norm), ptr<bf16>(rn_), Lt, T, Lt, c_.eps, st_);
   lin(ptr<bf16>(rn_), Lt, ptr<bf16>(b.up), ptr<bf16>(routed_), D, T, D, Lt, st_);
