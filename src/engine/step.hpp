@@ -79,9 +79,10 @@ struct DraftReq {
 };
 
 // Images: an image block's embedding rows replace its tokens' embeddings (rows [n][dim] bf16 in host memory
-// that outlives the step, for batch rows [t0, t0 + n)). Models with whole_image_blocks() (DSV4) get whole blocks
-// and their spans: within [start, end] (IMAGE_START .. IMAGE_END positions of the slot's sequence) tokens see each
-// other both ways. Otherwise (GLM) image tokens are causal like text: a step may hold any part of a block, no spans.
+// that outlives the step, for batch rows [t0, t0 + n)). Models with whole_image_blocks() (DeepSeek-V4-Flash's
+// vision; Hy4 flash and NemoChonk Nano are not) get whole blocks and their spans: within [start, end] (IMAGE_START ..
+// IMAGE_END positions of the slot's sequence) tokens see each other both ways. Otherwise image tokens are causal like
+// text: a step may hold any part of a block, no spans.
 struct ImageRows {
   int t0 = 0, n = 0;
   const uint16_t* rows = nullptr;

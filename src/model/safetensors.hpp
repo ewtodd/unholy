@@ -1,9 +1,9 @@
 // A sharded safetensors checkpoint: config, tensor index, and mmap'd payloads.
 //
-// Both checkpoints this engine reads are plain sharded safetensors with a
-// `model.safetensors.index.json`: the native DeepSeek release (fp8/MXFP4/bf16) and exllamav3's EXL3
-// output (trellis/suh/svh/mul1 per linear). Format-specific views (EXL3 linears, fp8 block-scaled
-// weights, MXFP4 experts) sit on top of this in their own files.
+// The checkpoints this engine reads are plain sharded safetensors: a `model.safetensors.index.json` with
+// config.json (Hy4 flash's FP8 release), or Mistral's consolidated format, `consolidated.safetensors.index.json`
+// with params.json (NemoChonk Nano). Format-specific views (fp8 block-scaled weights, MXFP4 experts) sit on top
+// of this in their own files.
 #pragma once
 
 #include <cstddef>

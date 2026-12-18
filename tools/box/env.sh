@@ -5,28 +5,22 @@
 : "${BOX_TREE:=/work/unholy-perf}"       # the checkout tools/box/sync.sh copies and builds
 : "${BOX_DATA:=/work/data}"              # inputs made once: token ids, oracle, request sets, baselines
 : "${BOX_RUNS:=/work/runs}"              # one directory per run: <date>-<label>
-: "${MODEL:=/scratch/dsv4-ve}"
-: "${PROFILE:=$BOX_TREE/data/expert_profile_unholy_mixed.txt}"
-: "${IDS:=$BOX_DATA/ids_code32768.bin}"
-: "${ORACLE:=$BOX_DATA/oracle/code1024}"
 : "${REF_PY:=/work/env/py}"              # python with ROCm torch (tools/box/setup.sh makes it)
-: "${CHECK_SOURCE:=github:ewtodd/check-source/38c265876c47d25c288851c6bc6838caff81a118}"
-# GLM-5.3-Flash (docs/PLAN-glm-dsv41.md, G2): FP8 release, its token ids, the transformers oracle and its venv
-: "${GLM_MODEL:=/scratch/models/glm53-flash-fp8}"
-: "${GLM_IDS:=$BOX_DATA/glm/ids_code32768.bin}"
-: "${GLM_ORACLE:=$BOX_DATA/glm/oracle/code1024}"
-: "${GLM_PY:=/work/env/glm/bin/python}"
-: "${TRANSFORMERS_REV:=50e35cc0ca18ec19b80653690de553e6decf74f5}"   # transformers main with glm5_next
-# Hy4 flash (docs/PLAN-hy4-flash.md): FP8 release (tencent/Hy4-flash-FP8 @ bd0e136), its token ids, the oracle's venv
+# Hy4 flash (DESIGN.md, "Hy4 flash"): FP8 release (tencent/Hy4-flash-FP8 @ bd0e136), its token ids, the oracle's venv
 : "${HY4_MODEL:=/scratch/models/hy4-flash-fp8}"
 : "${HY4_IDS:=$BOX_DATA/hy4/ids_code32768.bin}"
 : "${HY4_ORACLE:=$BOX_DATA/hy4/oracle/code1024}"
 : "${HY4_PY:=/work/env/hy4/bin/python}"
 : "${HY4_TRANSFORMERS:=ManaEstras/transformers/tar.gz/b865850d05326cf20e306b31f14b0027de802da3}"  # PR #50903 head
+# The scripts' model defaults: Hy4 flash, its token ids and its routing profile (ab.sh, curve.sh, serve.sh).
+: "${MODEL:=$HY4_MODEL}"
+: "${IDS:=$HY4_IDS}"
+: "${PROFILE:=$BOX_TREE/data/expert_profile_hy4_mixed.txt}"
 : "${BUILD:=$BOX_TREE/build}"  # another tree's build: BUILD=/work/<tree>/build
 
-# The production server's flags (the NixOS module's, without host / port / name).
-SERVE_FLAGS=(--kv-tokens 1572864 --max-model-len 786432 --max-num-seqs 8 --max-batch-tokens 4096
+# The hy4 instance's flags (e-workstation /etc/nixos, without host / port / name / snapshot directory).
+SERVE_FLAGS=(--apu-experts-gguf /scratch/models/hy4-flash-angelslim/Hy4-flash-SPARK-4Bit.gguf --expert-cache 32
+             --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048
              --prefix-snapshots 64 --spec-drafts 5)
 
 # run_dir LABEL: a fresh directory for one run's outputs.
@@ -54,13 +48,9 @@ stop_server() {
   return 1
 }
 
-# llm_units: the llm-mode services this host has (unholy-<instance> for each unholy instance, radiance, gufo-strix;
-# unholy.service before the instance split).
+# llm_units: the llm-mode services this host has (unholy-<instance>, radiance-<instance>, gufo-<instance>).
 llm_units() {
-  local u
-  for u in unholy unholy-ds4 unholy-glm radiance gufo-strix; do
-    [ "$(systemctl show -p LoadState --value "$u.service")" = loaded ] && echo "$u.service"
-  done
+  systemctl list-unit-files --type=service --no-legend 'unholy-*' 'radiance-*' 'gufo-*' | awk '{print $1}'
 }
 
 # with_gpus CMD...: stop every llm-mode service, run CMD, then restore the mode that was serving, also
@@ -81,7 +71,7 @@ with_gpus() {
     return
   fi
   local mode rc=0
-  mode=$(cat /var/lib/llm-mode/mode 2>/dev/null || echo ds4)
+  mode=$(cat /var/lib/llm-mode/mode 2>/dev/null || echo dual)
   trap 'llm-mode "'"$mode"'" >/dev/null' EXIT
   trap 'exit 130' INT TERM
   # A refused stop (polkit denies it from a non-interactive ssh session) must not run CMD next to the live service,

@@ -1,11 +1,11 @@
 """Token ids for the oracle, the benches and the curves: code text through the model's own tokenizer.
 
-    $REF_PY tools/box/mkids.py --tokenizer /scratch/dsv4-ve/tokenizer.json --src /work/unholy-perf \
-        --corpus /work/data/code-corpus.txt --out /work/data/ids_code32768.bin
+    $REF_PY tools/box/mkids.py --tokenizer /scratch/models/hy4-flash-fp8/tokenizer.json --src /work/unholy-perf \
+        --corpus /work/data/code-corpus.txt --out /work/data/hy4/ids_code32768.bin --bos 120000
 
 The corpus is the tree's C++/HIP sources in sorted path order. It is written next to the ids and reused
 when it exists, so the ids can be regenerated exactly after the tree has changed. Output: uint32, BOS first
-(DSV4); for GLM pass --bos -1 --prefix '[gMASK]<sop>', the start its chat template uses. For a Mistral tekken
+(--bos; -1: none, --prefix: text before the corpus, as a chat template starts). For a Mistral tekken
 tokenizer (NemoChonk) pass --tekken FILE instead of --tokenizer, and --bos 1 (needs mistral-common, e.g.
 /work/env/nemochonk/bin/python).
 """

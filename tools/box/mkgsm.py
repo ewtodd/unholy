@@ -1,7 +1,7 @@
-"""Request set for unholy-engine-batch: GSM8K test questions as chat requests with a fixed 5-shot prompt.
+"""Request set for served-concurrency.py: GSM8K test questions as chat requests with a fixed 5-shot prompt.
 
     python3 tools/box/mkgsm.py --out /work/data/gsm48.jsonl [--count 48]
-    python3 tools/box/mkgsm.py --out /work/data/glm/gsm-train96.jsonl --split train --offset 100 --count 96
+    python3 tools/box/mkgsm.py --out /work/data/gsm-train96.jsonl --split train --offset 100 --count 96
 
 The prompt is lm-eval's GSM8K format ("Question: ...\nAnswer: ...", the first five train items as shots) in
 one user turn, thinking on, sampled with a per-request seed. Rows come from the Hugging Face datasets-server

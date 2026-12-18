@@ -5,10 +5,10 @@
 // each --probe depth it drains the pipeline and times --decode-steps teacher-forced decode steps that
 // continue the sequence, then resumes the prefill. Token ids cycle through --ids (raw int32 file).
 //
-//   unholy-curve --model DIR [--exl3 DIR] --profile FILE --ids FILE [--ctx 524288] [--chunk 4096]
+//   unholy-curve --model DIR --profile FILE --ids FILE [--ctx 524288] [--chunk 4096]
 //                [--probes 4096,32768,131072,524288] [--decode-steps 8] [--every 8] [--out FILE]
 //                [--decode-tokens 1,2,4,8]
-//   Hy4 flash also: [--engram DIR] [--experts-gguf F | --apu-experts-gguf F [--expert-cache N]] [--routing-log F]
+//   Hy4 flash: [--engram DIR] [--experts-gguf F | --apu-experts-gguf F [--expert-cache N]] [--routing-log F]
 //                   [--card-margin-gb G] [--tp2 0|1]
 //
 // --out FILE: every decode step's logits (fp32, in order), for comparing builds.
@@ -29,13 +29,9 @@
 #include <string>
 #include <vector>
 
-#include "engine/glm5_resident.hpp"
 #include "engine/hy4_resident.hpp"
 #include "engine/plan.hpp"
-#include "engine/resident.hpp"
-#include "model/dsv4.hpp"
 #include "model/family.hpp"
-#include "model/glm5.hpp"
 #include "model/hy4.hpp"
 #include "model/safetensors.hpp"
 
@@ -43,7 +39,7 @@ using namespace unholy;
 using clk = std::chrono::steady_clock;
 
 int main(int argc, char** argv) {
-  std::string model_dir = "/scratch/dsv4-ve", exl3_dir, profile, ids_path, out_path;
+  std::string model_dir = "/scratch/models/hy4-flash-fp8", profile, ids_path, out_path;
   std::string engram_dir, experts_gguf, apu_experts_gguf, routing_log;  // Hy4 flash
   int expert_cache = 0;
   double card_margin_gb = 2.0;
@@ -53,7 +49,6 @@ int main(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i], v = argv[i + 1];
     if (a == "--model") model_dir = v;
-    else if (a == "--exl3") exl3_dir = v;
     else if (a == "--profile") profile = v;
     else if (a == "--ids") ids_path = v;
     else if (a == "--ctx") ctx = std::stoi(v);
@@ -80,23 +75,20 @@ int main(int argc, char** argv) {
   }
   try {
     auto ck = model::Checkpoint::open(model_dir);
-    std::unique_ptr<model::Checkpoint> xck;
-    if (!exl3_dir.empty()) xck = model::Checkpoint::open(exl3_dir);
     int per_probe = 0;
     for (const int k : step_tokens) per_probe += k * dsteps;
     const int extra = int(probes.size()) * per_probe + 16;
     const int max_seq = (ctx + extra + model::kPageTokens - 1) / model::kPageTokens * model::kPageTokens;
     model::CacheGeometry geo{1, max_seq / model::kPageTokens, max_seq / model::kPageTokens};
-    // The model by checkpoint family (configs outlive the model: it keeps a reference).
-    std::unique_ptr<model::Dsv4Config> dc;
-    std::unique_ptr<model::Glm5Config> gc;
+    // Hy4 flash (its config outlives the model: it keeps a reference).
     std::unique_ptr<model::Hy4Config> hc;
     std::unique_ptr<model::Checkpoint> gguf;
     engine::Hy4ResidentModel* hy4 = nullptr;  // owned by model_ptr
     std::unique_ptr<engine::StepModel> model_ptr;
     const auto t_load = clk::now();
-    const model::Family family = model::detect_family(ck->config());
-    if (family == model::Family::Hy4Flash) {
+    if (model::detect_family(ck->config()) != model::Family::Hy4Flash)
+      throw std::runtime_error("unholy-curve runs Hy4 flash (NemoChonk: unholy-nemochonk-test --bench)");
+    {
       hc = std::make_unique<model::Hy4Config>(model::Hy4Config::from_hf(ck->config()));
       if (!experts_gguf.empty() && !apu_experts_gguf.empty())
         throw std::runtime_error("--experts-gguf or --apu-experts-gguf, not both");
@@ -137,39 +129,10 @@ int main(int argc, char** argv) {
       std::printf("Hy4 flash: experts %s%s\n",
                   !gguf ? "fp8" : apu_only ? "fp8 on the cards, NVFP4 on the APU" : "NVFP4",
                   expert_cache > 0 ? ", expert cache on" : "");
-    } else if (family == model::Family::Glm5Next) {
-      gc = std::make_unique<model::Glm5Config>(model::Glm5Config::from_hf(ck->config()));
-      engine::Glm5PlanInput pin;
-      pin.cfg = gc.get();
-      pin.ck = ck.get();
-      pin.usage = engine::load_usage_profile(profile, gc->n_layers, gc->n_experts);
-      pin.geo = geo;
-      pin.max_tokens = chunk;
-      pin.max_seq = max_seq;
-      pin.max_logit_rows = 8;
-      const auto plan = engine::make_glm5_plan(pin);
-      std::printf("%s", plan.summary().c_str());
-      model_ptr = std::make_unique<engine::Glm5ResidentModel>(*gc, *ck, plan, geo, chunk, max_seq, 8);
-    } else {
-      dc = std::make_unique<model::Dsv4Config>(model::Dsv4Config::from_hf(ck->config()));
-      const auto& c = *dc;
-      engine::PlanInput pin;
-      pin.cfg = &c;
-      pin.dense = ck.get();
-      pin.exl3 = xck.get();
-      pin.usage = engine::load_usage_profile(profile, c.n_layers, c.n_experts);
-      pin.geo = geo;
-      pin.max_tokens = chunk;
-      pin.max_seq = max_seq;
-      pin.max_logit_rows = 8;
-      const auto plan = engine::make_plan(pin);
-      std::printf("%s", plan.summary().c_str());
-      model_ptr = std::make_unique<engine::ResidentModel>(c, *ck, xck.get(), plan, geo, chunk, max_seq, 8);
     }
     engine::StepModel& m = *model_ptr;
-    std::printf("experts %s; loaded in %.1f s; in-flight depth %d\n",
-                hy4 ? "as above" : gc || xck ? "EXL3" : "native MXFP4",
-                std::chrono::duration<double>(clk::now() - t_load).count(), m.max_inflight());
+    std::printf("loaded in %.1f s; in-flight depth %d\n", std::chrono::duration<double>(clk::now() - t_load).count(),
+                m.max_inflight());
     std::fflush(stdout);
     std::vector<int32_t> tables(static_cast<size_t>(geo.max_pages_per_seq));
     for (size_t i = 0; i < tables.size(); ++i) tables[i] = int32_t(i);

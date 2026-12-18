@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "gufo/json.hpp"
-#include "kernels/exl3_moe.hpp"
+#include "kernels/moe_dispatch.hpp"
 #include "kernels/hy4.hpp"
 #include "kernels/tp.hpp"
 #include "kernels/moe_dispatch.hpp"

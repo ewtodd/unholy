@@ -15,7 +15,7 @@
 
 #include "engine/step.hpp"
 #include "vision/image.hpp"
-#include "kernels/exl3_moe.hpp"
+#include "kernels/moe_dispatch.hpp"
 #include "kernels/moe_dispatch.hpp"
 #include "kernels/nemochonk.hpp"
 #include "model/nemochonk.hpp"

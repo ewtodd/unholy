@@ -1638,11 +1638,6 @@ bool current_gfx11() {
   return g11;
 }
 
-__global__ void bf16_to_f32_kernel(const bf16* x, float* y, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = bf16_to_f32(x[i]);
-}
-
 __global__ void map_ids_kernel(const int32_t* idx, const int32_t* map, int32_t* out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = map[idx[i]];
@@ -1894,12 +1889,6 @@ void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ld
   if (!current_gfx11()) return gemm_bf16_f32out_wmma(a, lda, w, c, ldc, M, N, K, st);
   const int cfg = gemm_cfg_for(M, K);
   launch_gemm<float>(cfg, a, lda, w, c, ldc, M, N, K, gemm_group(M, N, K, gemm_tm(cfg)), st);
-  UH_CHECK_LAUNCH();
-}
-
-void nc_bf16_to_f32(const bf16* x, float* y, int n, hipStream_t st) {
-  if (n <= 0) return;
-  bf16_to_f32_kernel<<<cdiv(size_t(n), 256), 256, 0, st>>>(x, y, n);
   UH_CHECK_LAUNCH();
 }
 

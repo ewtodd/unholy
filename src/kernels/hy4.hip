@@ -794,15 +794,6 @@ __global__ void gather_remote_kernel(const bf16* in, const int32_t* p2u, const M
   }
 }
 
-__global__ void ring_backup_kernel(const bf16* ring, bf16* bak, int s0, int n) {
-  const size_t total = size_t(n) * (R / 8);
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < total; i += size_t(gridDim.x) * blockDim.x) {
-    const int r = int(i / (R / 8)), d0 = int(i % (R / 8)) * 8;
-    *reinterpret_cast<uint4*>(bak + size_t(r) * R + d0) =
-        *reinterpret_cast<const uint4*>(ring + size_t((s0 + r) % kHy4Window) * R + d0);
-  }
-}
-
 __global__ void ring_restore_kernel(bf16* ring, const bf16* bak, int s0, int from, int to) {
   const size_t total = size_t(to - from) * (R / 8);
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < total; i += size_t(gridDim.x) * blockDim.x) {
@@ -1000,12 +991,6 @@ __global__ void concat2_kernel(const bf16* a, const bf16* b, bf16* out, int rows
 __global__ void add_kernel(const bf16* a, const bf16* b, bf16* out, size_t n) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     out[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
-}
-
-__global__ void bias_kernel(const float* x, const bf16* bias, bf16* out, int rows, int cols) {
-  const size_t n = size_t(rows) * cols;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    out[i] = f32_to_bf16(x[i] + bf16_to_f32(bias[i % cols]));
 }
 
 // ---- fp8 experts -----------------------------------------------------------------------------------------------
@@ -1540,11 +1525,6 @@ __global__ void dequant_fp8_kernel(const uint8_t* w, const bf16* s, bf16* out, i
   }
 }
 
-__global__ void bf16_f32_kernel(const bf16* x, float* y, size_t n) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    y[i] = bf16_to_f32(x[i]);
-}
-
 int grid1d(size_t n) { return int(std::min<size_t>((n + 255) / 256, 8192)); }
 
 }  // namespace
@@ -1739,12 +1719,6 @@ void hy4_gather_remote(const bf16* in, const int32_t* p2u, const MoePlan* plan, 
   UH_CHECK_LAUNCH();
 }
 
-void hy4_ring_backup(const bf16* ring, bf16* bak, int s0, int n, hipStream_t st) {
-  if (n <= 0) return;
-  ring_backup_kernel<<<grid1d(size_t(n) * (R / 8)), 256, 0, st>>>(ring, bak, s0, n);
-  UH_CHECK_LAUNCH();
-}
-
 void hy4_ring_restore(bf16* ring, const bf16* bak, int s0, int from, int to, hipStream_t st) {
   if (to <= from) return;
   ring_restore_kernel<<<grid1d(size_t(to - from) * (R / 8)), 256, 0, st>>>(ring, bak, s0, from, to);
@@ -1807,12 +1781,6 @@ void hy4_concat2(const bf16* a, const bf16* b, bf16* out, int rows, int dim, hip
 void hy4_add(const bf16* a, const bf16* b, bf16* out, size_t n, hipStream_t st) {
   if (!n) return;
   add_kernel<<<grid1d(n), 256, 0, st>>>(a, b, out, n);
-  UH_CHECK_LAUNCH();
-}
-
-void hy4_bias_bf16(const float* x, const bf16* bias, bf16* out, int rows, int cols, hipStream_t st) {
-  if (rows <= 0) return;
-  bias_kernel<<<grid1d(size_t(rows) * cols), 256, 0, st>>>(x, bias, out, rows, cols);
   UH_CHECK_LAUNCH();
 }
 
@@ -2033,12 +2001,6 @@ void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st) {
 
 void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, hipStream_t st) {
   dequant_fp8_kernel<<<grid1d(size_t(N) * K), 256, 0, st>>>(w, s, out, N, K);
-  UH_CHECK_LAUNCH();
-}
-
-void hy4_bf16_to_f32(const bf16* x, float* y, size_t n, hipStream_t st) {
-  if (!n) return;
-  bf16_f32_kernel<<<grid1d(n), 256, 0, st>>>(x, y, n);
   UH_CHECK_LAUNCH();
 }
 

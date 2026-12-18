@@ -12,7 +12,6 @@
 #include <string>
 #include <thread>
 
-#include "kernels/elem_fast.hpp"
 #include "kernels/glm_fast.hpp"
 #include "kernels/ref.hpp"
 #include "model/loader.hpp"

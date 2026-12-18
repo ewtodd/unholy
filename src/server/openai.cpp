@@ -719,45 +719,8 @@ struct OpenAIServer::Impl {
         g.rows = std::move(rows);
         job->images.push_back(std::move(g));
       }
-    } else if (!r.images.empty() && cfg.encode_glm_image) {
-      std::vector<vision::GlmImageInput> imgs;
-      try {
-        imgs = vision::glm_expand_images(job->prompt, cfg.image_token, r.images, cfg.glm_vision);
-      } catch (const vision::ImageError& e) {
-        throw HttpError(400, std::string("image: ") + e.what());
-      }
-      for (const auto& im : imgs) {
-        auto rows = std::make_shared<std::vector<uint16_t>>();
-        cfg.encode_glm_image(im.patches, *rows);
-        engine::GenImage g;
-        g.start = im.start;
-        g.len = im.tokens;
-        g.span_start = g.span_end = -1;  // causal
-        g.hash = im.hash;
-        g.rows = std::move(rows);
-        job->images.push_back(std::move(g));
-      }
     } else if (!r.images.empty()) {
-      if (!cfg.encode_image) throw HttpError(400, "this server has no vision tower; images are not supported");
-      std::vector<vision::ImageInput> imgs;
-      try {
-        imgs = vision::expand_images(job->prompt, cfg.image_token, cfg.vocab, r.images, cfg.vision);
-      } catch (const vision::ImageError& e) {
-        throw HttpError(400, std::string("image: ") + e.what());
-      }
-      for (const auto& im : imgs) {
-        auto rows = std::make_shared<std::vector<uint16_t>>();
-        cfg.encode_image(im.patches, im.block, *rows);
-        engine::GenImage g;
-        g.start = im.start;
-        g.len = int(im.block.types.size());
-        const auto st = std::find(im.block.types.begin(), im.block.types.end(), int32_t(vision::kImageStart));
-        g.span_start = im.start + int(st - im.block.types.begin());
-        g.span_end = im.start + g.len - 1;  // the block ends with kImageEnd
-        g.hash = im.hash;
-        g.rows = std::move(rows);
-        job->images.push_back(std::move(g));
-      }
+      throw HttpError(400, "this server has no vision encoder; images are not supported");
     }
     job->id = "chatcmpl-" + random_hex(32);
     job->created = unix_now();

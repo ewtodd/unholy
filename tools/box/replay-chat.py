@@ -84,7 +84,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("conversation")
     ap.add_argument("--url", default="http://localhost:8300")
-    ap.add_argument("--model", default="dsv4-flash")
+    ap.add_argument("--model", default="hy4-flash")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--max-context", type=int, default=0, help="stop before a turn above this many tokens (0: no cap)")
     ap.add_argument("--max-turns", type=int, default=0)

@@ -1,5 +1,4 @@
-// Hy4 flash resident across the two cards and the APU (DESIGN.md, "Hy4 flash"): the Hy4 counterpart of
-// Glm5ResidentModel, on model/hy4.hpp.
+// Hy4 flash resident across the two cards and the APU (DESIGN.md, "Hy4 flash"), on model/hy4.hpp.
 //
 // card 0: the embedding and its layers; card 1: its layers and the head; each layer's dense weights (fp8), its
 // paged attention rows / window rings, and its hot routed experts on its card; the cold experts on the APU

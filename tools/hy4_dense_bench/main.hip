@@ -20,8 +20,9 @@
 #include <string>
 #include <vector>
 
-#include "kernels/exl3_moe.hpp"
+#include "kernels/moe_dispatch.hpp"
 #include "kernels/gemv.hpp"
+#include "kernels/gemm_wmma.hpp"
 #include "kernels/glm_fast.hpp"
 #include "kernels/ref_glm.hpp"
 #include "kernels/hy4.hpp"

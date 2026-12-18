@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Depth curve: unholy-curve, one sequence to 512k in 4096-token chunks with two in flight, decode probes at
-# 4k / 32k / 128k / 512k (compare with docs/bench/curve-*).
+# 4k / 32k / 128k / 512k, Hy4 flash by default (env.sh).
 #   tools/box/curve.sh LABEL [unholy-curve flags]
 set -euo pipefail
 . "$(dirname "$0")/env.sh"

@@ -5,7 +5,7 @@ on one GPU, teacher-forced.
         --ids ids.bin --prompt 1024 --decode 8 --out DIR
 
 The checkpoint (287 GB, 127 GB of it the Engram tables in bf16) does not fit one card, so the text model runs one
-decoder layer at a time, as tools/ref/glm_oracle does for GLM: build the layer on the meta device, load its weights
+decoder layer at a time, as the retired GLM oracle did: build the layer on the meta device, load its weights
 (fp8 block-scaled ones dequantized to bf16(w * s)), push every position through it (the prompt in calls of
 --prefill-chunk tokens, then the teacher-forced continuation one token at a time), free it, next layer. An Engram
 layer's table stays in host memory (memory-mapped, as transformers' `_no_placement_params` leaves it when a GPU

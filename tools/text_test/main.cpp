@@ -1,13 +1,8 @@
-// unholy-text-test: drives the tokenizer and the chat format for comparison against the Python
-// references (tools/ref/tok_compare.py, tools/ref/chat_compare.py).
+// unholy-text-test: drives the tokenizer and the chat formats for comparison against the Python
+// references (tools/ref/tok_compare.py, tools/ref/hy4_chat_compare.py, tools/ref/nemochonk_chat_compare.py).
 //
 //   unholy-text-test tokenize <tokenizer.json> <strings.json>   JSON array of strings -> array of id arrays
 //   unholy-text-test decode <tokenizer.json> <ids.json>         array of id arrays -> array of strings
-//   unholy-text-test chat <cases.json>                          array of encode cases -> array of prompts
-//   unholy-text-test request <requests.json>                    array of OpenAI requests -> array of prompts
-//   unholy-text-test parse <cases.json>                         array of {text, thinking, chunk} -> parsed
-//   unholy-text-test glm-request <requests.json>                GLM-5.3-Flash: OpenAI requests -> prompts
-//   unholy-text-test glm-parse <cases.json>                     GLM-5.3-Flash: {text, chunk, tools} -> parsed
 //   unholy-text-test hy4-request <requests.json>                Hy4-flash: OpenAI requests -> {prompt, thinking, images}
 //   unholy-text-test hy4-parse <cases.json>                     Hy4-flash: {text, chunk, tools, thinking} -> parsed
 //   unholy-text-test nemochonk-request <requests.json>          NemoChonk Nano: OpenAI requests -> prompts
@@ -21,8 +16,6 @@
 #include <memory>
 #include <sstream>
 
-#include "text/chat.hpp"
-#include "text/glm_chat.hpp"
 #include "text/hy4_chat.hpp"
 #include "text/nemochonk_chat.hpp"
 #include "text/json.hpp"
@@ -89,52 +82,15 @@ int main(int argc, char** argv) {
         if (streamed != text::sanitize_utf8(tok.decode(ids))) throw std::runtime_error("streamed decode differs");
         out.push_back(Value(streamed));
       }
-    } else if (cmd == "chat" && argc == 3) {
-      const Value in = json::parse(slurp(argv[2]));
-      for (const Value& c : in.items()) {
-        try {
-          text::EncodeOptions opt;
-          opt.thinking = c.get_str("thinking_mode", "chat") == "thinking";
-          if (const Value* e = c.find("reasoning_effort"); e && e->is_string()) opt.reasoning_effort = e->str();
-          if (const Value* d = c.find("drop_thinking")) opt.drop_thinking = d->truthy();
-          if (const Value* b = c.find("add_bos")) opt.add_bos = b->truthy();
-          const Value* ctx = c.find("context");
-          std::vector<std::string> images;
-          const std::string prompt = text::encode_messages(c.at("messages"), opt, ctx && !ctx->is_null() ? ctx : nullptr, &images);
-          if (images.empty()) {
-            out.push_back(Value(prompt));
-          } else {  // with images: {"prompt", "images": [url, ...]}
-            Value r = Value::object();
-            r.set("prompt", Value(prompt));
-            Value urls = Value::array();
-            for (auto& u : images) urls.push_back(Value(std::move(u)));
-            r.set("images", std::move(urls));
-            out.push_back(std::move(r));
-          }
-        } catch (const std::exception& e) {
-          out.push_back(error_value(e));
-        }
-      }
-    } else if (cmd == "request" && argc == 3) {
-      const Value in = json::parse(slurp(argv[2]));
-      for (const Value& r : in.items()) {
-        try {
-          out.push_back(Value(text::render_request(r).prompt));
-        } catch (const std::exception& e) {
-          out.push_back(error_value(e));
-        }
-      }
-    } else if ((cmd == "parse" || cmd == "glm-parse" || cmd == "hy4-parse" || cmd == "nemochonk-parse") && argc == 3) {
+    } else if ((cmd == "hy4-parse" || cmd == "nemochonk-parse") && argc == 3) {
       const Value in = json::parse(slurp(argv[2]));
       for (const Value& c : in.items()) {
         const std::string& t = c.at("text").str();
         const auto chunk = size_t(std::max<long long>(1, c.contains("chunk") ? c.at("chunk").as_int() : 1 << 30));
         const Value* tools = c.find("tools");
         std::unique_ptr<text::ChatParser> p;
-        if (cmd == "parse") p = std::make_unique<text::OutputParser>(c.at("thinking").truthy(), tools);
-        else if (cmd == "hy4-parse") p = std::make_unique<text::Hy4OutputParser>(!c.contains("thinking") || c.at("thinking").truthy(), tools);
-        else if (cmd == "nemochonk-parse") p = std::make_unique<text::NemoChonkOutputParser>();
-        else p = std::make_unique<text::Glm5OutputParser>(tools);
+        if (cmd == "hy4-parse") p = std::make_unique<text::Hy4OutputParser>(!c.contains("thinking") || c.at("thinking").truthy(), tools);
+        else p = std::make_unique<text::NemoChonkOutputParser>();
         text::ParsedDelta d;
         for (size_t i = 0; i < t.size(); i += chunk) p->feed(std::string_view(t).substr(i, chunk), d);
         p->finish(d);
@@ -150,15 +106,6 @@ int main(int argc, char** argv) {
         }
         r.set("tool_calls", std::move(calls));
         out.push_back(std::move(r));
-      }
-    } else if (cmd == "glm-request" && argc == 3) {
-      const Value in = json::parse(slurp(argv[2]));
-      for (const Value& r : in.items()) {
-        try {
-          out.push_back(Value(text::glm5_render_request(r).prompt));
-        } catch (const std::exception& e) {
-          out.push_back(error_value(e));
-        }
       }
     } else if (cmd == "hy4-request" && argc == 3) {
       const Value in = json::parse(slurp(argv[2]));

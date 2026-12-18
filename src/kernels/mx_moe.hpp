@@ -5,8 +5,8 @@
 // summing each 32-block exactly and scaling it. Both operands dequantize exactly to bf16 (an e4m3 or
 // e2m1 value times a power of two), so these kernels fake-quantize the activations to bf16, dequantize
 // each weight slice in the wave that consumes it and use bf16 WMMA with fp32 accumulation: the same
-// products, summed in a different fp32 order. Tile lists and pointer tables as the EXL3 path
-// (exl3_moe.hpp): tables [w1, w3, w2] x [weights, scales] x E, null where an expert is not resident.
+// products, summed in a different fp32 order. Tile lists from the MoE dispatch (moe_dispatch.hpp) and pointer tables
+// [w1, w3, w2] x [weights, scales] x E, null where an expert is not resident.
 //
 // Weights are repacked at load into a tile-major layout (lossless): for each 64-input slab kt and
 // 16-output tile nt, chunk (kt * N/16 + nt) holds 512 bytes of codes — output n's 32 bytes (inputs
@@ -18,26 +18,17 @@
 
 #include <cstdint>
 
-#include "kernels/exl3_moe.hpp"
 #include "kernels/moe_dispatch.hpp"
 
 namespace unholy::kernels {
 
 // [N, K/2] codes + [N, K/32] scales -> the tile-major layout, in place (tmp: N*K/2 + N*K/32 bytes).
 void mx_repack(uint8_t* w, uint8_t* s, int N, int K, uint8_t* tmp, hipStream_t st);
-// The same permutation from a separate source (w, s) into (tw, ts), no copy back (staged reads of the expert store).
-void mx_repack_to(const uint8_t* w, const uint8_t* s, uint8_t* tw, uint8_t* ts, int N, int K, hipStream_t st);
 
 // xa[r] = bf16(fq8_128(x[r])) for rows whose expert is resident (scale table entry non-null).
 // x_rows: pair row r's input is x row x_rows[r] (the token) instead of row r (gathered pair rows).
 void mx_xform_in(const bf16* x, int ldx, const int32_t* row_expert, const uint8_t* const* s_tab, bf16* xa, int P,
                  int K, hipStream_t st, const int32_t* x_rows = nullptr);
-// hh[r] = bf16(fq8_128(bf16(silu(min(g, lim)) * clamp(u, +-lim) * w[r]))).
-// The same xa rows rebuilt from compact fp8 inputs (quant_remote_tokens): row r in [plan->remote0,
-// plan->P) whose expert is resident takes token p2u[r]'s codes and scale exponents. Bit-identical to
-// mx_xform_in on the pair rows those tokens would have been gathered into.
-void mx_xform_in_q(const uint8_t* q, const uint8_t* s, const int32_t* p2u, const MoePlan* plan,
-                   const int32_t* row_expert, const uint8_t* const* s_tab, bf16* xa, int P, int K, hipStream_t st);
 void mx_swiglu(const bf16* g, const bf16* u, const float* w, const int32_t* row_expert, const uint8_t* const* s_tab,
                bf16* hh, int P, int I, float limit, hipStream_t st);
 // out[r] = xa[r] @ W[e]^T for the rows of each tile (<= kMoeTileRows); K % 64 == 0, N % 128 == 0.
@@ -79,12 +70,6 @@ struct MxGlu {
   float limit = 0.0f;
   uint32_t* counters = nullptr;
 };
-// gfx11 (register-B tiles, N % 128 == 0): w1 and w3 in one block per (tile, 128 columns) -- A staged once, 16 waves --
-// with mx_swiglu in the epilogue: hh (ldo N) is bit-identical to mx_grouped_gemm with out2 + mx_swiglu. glu.hh, w,
-// row_expert, s_tab and limit are used (counters are not). On by default on gfx11 (UNHOLY_MX_GLU=0: the GEMM with out2
-// + mx_swiglu); mx_gemm_force_glu: 1 / 0 forces it on / off, -1 restores the default.
-bool mx_gemm_glu();
-void mx_gemm_force_glu(int on);
 // remote_combine in the w2 GEMV's launch: each 128-output segment's last tile (of *ntiles_dev) sums every remote
 // token's pair rows over it into dst (counters [N / 128]: zero, left zero).
 struct MxSums {

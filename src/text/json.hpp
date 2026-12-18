@@ -1,9 +1,9 @@
 // Ordered JSON for the serving layer.
 //
-// Two things the vendored gufo JSON does not do and the DSV4 chat format needs: numbers keep their
-// source text (tool arguments are re-serialized, and Python's json round trip prints ints as ints and
-// floats as repr(float)), and dump_py() reproduces json.dumps(v, ensure_ascii=False) byte for byte
-// (", " and ": " separators), which is what encoding_dsv4.py embeds in prompts.
+// Two things the vendored gufo JSON does not do and the chat formats need: numbers keep their source text
+// (tool arguments are re-serialized, and Python's json round trip prints ints as ints and floats as
+// repr(float)), and dump_py() reproduces json.dumps(v, ensure_ascii=False) byte for byte (", " and ": "
+// separators), which is what Python chat templates embed in prompts.
 #pragma once
 
 #include <cstdint>

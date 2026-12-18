@@ -29,15 +29,8 @@ struct ServerConfig {
   int default_max_tokens = 0;  // when a request gives none; 0 = until the context limit
   // Sampling for the fields a request leaves out: the checkpoint's generation_config_defaults().
   engine::SamplingParams sampling;
-  // Images in chat messages: the vision tower (encode one image's block rows; null: images are refused),
-  // the placeholder token, the model's vocabulary size (image tokens are vocab + type) and preprocessing.
-  std::function<void(const vision::Patches&, const vision::ImageBlock&, std::vector<uint16_t>&)> encode_image;
-  int32_t image_token = -1, vocab = 0;
-  vision::VisionConfig vision;
-  // GLM-5.3-Flash instead (set: encode_image unused): one image's token rows from its patches; each image_token of
-  // the prompt becomes the image's token count of copies.
-  std::function<void(const vision::GlmPatches&, std::vector<uint16_t>&)> encode_glm_image;
-  vision::GlmVisionConfig glm_vision;
+  // Images in chat messages: each model's encoder (null: images are refused) and its image token.
+  int32_t image_token = -1;
   // Hy4 flash: its processor's layout (<image_start>, one pad per row of the image, <image_end>; image_token is the
   // pad), the tower's rows, M-RoPE positions from the block's rows x cols.
   std::function<void(const vision::Hy4Patches&, std::vector<uint16_t>&)> encode_hy4_image;

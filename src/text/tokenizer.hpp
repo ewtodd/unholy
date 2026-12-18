@@ -1,4 +1,5 @@
-// Byte-level BPE tokenizer reproducing HF `tokenizers` for the DSV4 and GLM-5.3-Flash tokenizer.json.
+// Byte-level BPE tokenizer reproducing HF `tokenizers` for a tokenizer.json (Hy4 flash), and Mistral's tekken.json
+// (NemoChonk Nano, load_tekken).
 //
 // Pipeline (as HF runs it with split_special_tokens off): added tokens are cut out first, special and
 // non-normalized ones in one leftmost-longest pass, normalized ones in a second pass over what is left

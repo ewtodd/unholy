@@ -1,8 +1,6 @@
-// Image preprocessing for DSV4's vision encoder, bit-exact with the reference (inference/
-// image_processor.py: PIL decode + convert("RGB"), resize / ImageOps.pad with PIL's bicubic
-// resampling, [-1, 1] normalisation to bf16, 14-pixel patches) and its token layout
-// (build_image_block: the N-layout grid that puts each 2 x 2 patch square into one 4-token
-// compression block).
+// Image loading and preprocessing for the vision encoders, bit-exact with each model's reference processor: Hy4
+// flash's (transformers HYV4VLImageProcessor) and NemoChonk Nano's (vLLM's image loading + mistral-common's
+// ImageEncoder), and their token layouts.
 #pragma once
 
 #include <cstdint>
@@ -14,10 +12,6 @@
 
 namespace unholy::vision {
 
-struct VisionConfig {
-  int patch = 14, downsample = 3, max_tokens = 384, min_pixels = 147456, max_wh_ratio = 8;
-};
-
 struct ImageError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -28,71 +22,10 @@ struct RgbImage {
   std::vector<uint8_t> px;  // [h][w][3]
 };
 
-// JPEG (libjpeg-turbo, the decoder settings PIL uses), PNG (16-bit channels keep their high byte),
-// WebP and GIF (first frame) -> RGB the way PIL's convert("RGB") does it (alpha dropped, palette and
-// grey expanded). Throws ImageError on anything else.
+// JPEG (libjpeg-turbo, the decoder settings PIL uses), PNG (16-bit channels keep their high byte) and WebP -> RGB
+// the way PIL's convert("RGB") does it (alpha dropped, palette and grey expanded). Throws ImageError on anything
+// else.
 RgbImage decode_image(std::span<const uint8_t> bytes);
-
-// PIL Image.resize(size) for an RGB image: the default BICUBIC filter (a = -0.5), support scaled by
-// the reduction factor, coefficients in 22-bit fixed point, horizontal pass then vertical.
-RgbImage resize_bicubic(const RgbImage& in, int w, int h);
-
-// The encoder's input for one image: patches [n_vit_h * n_vit_w][3][patch][patch] bf16 (as uint16) and
-// the grid sizes (load_image).
-struct Patches {
-  int n_vit_h = 0, n_vit_w = 0, n_llm_h = 0, n_llm_w = 0;
-  std::vector<uint16_t> data;
-};
-Patches preprocess(const RgbImage& img, const VisionConfig& cfg);
-
-// Token types of an image block (build_image_block); the block's token ids are vocab + type.
-enum ImageToken { kImageStart = 0, kImagePad = 1, kImage = 2, kImageNewLine = 3, kImageEnd = 4 };
-struct ImageBlock {
-  std::vector<int32_t> types;  // the block in sequence order, starting with its alignment padding
-  std::vector<int32_t> perm;   // for each kImage slot in order: the aligner row (row-major grid index)
-};
-// `start_pos`: the sequence position where the block begins (it pads itself to a 4-token boundary).
-ImageBlock build_image_block(int n_llm_h, int n_llm_w, int start_pos);
-
-// One image of a request: its block's place in the token sequence, the encoder input and a hash of
-// the image bytes (prefix caching tells different images with the same layout apart by it).
-struct ImageInput {
-  int start = 0;  // position of the block's first token (its alignment padding)
-  Patches patches;
-  ImageBlock block;
-  uint64_t hash = 0;
-};
-// prepare_vl_inputs: replaces each `placeholder` token of `ids` with the block of the next image (ids
-// vocab + type), decoding and preprocessing the images. Throws ImageError when the counts differ.
-std::vector<ImageInput> expand_images(std::vector<int32_t>& ids, int32_t placeholder, int32_t vocab,
-                                      const std::vector<std::string>& urls, const VisionConfig& cfg);
-
-// GLM-5.3-Flash's image processor (transformers Glm5NextImageProcessorPil): a canvas aligned to patch * merge
-// pixels within the token budget (smart_resize, the frame counted twice for the temporal patch); the image resized
-// into it with PIL's bicubic filter, aspect kept and never enlarged unless under the token minimum, and zero-padded
-// right and bottom; x / 255 (float64, then float32) normalised with the CLIP mean and std in float32, as numpy does;
-// patches in 2 x 2 merge-group order, each [3][temporal][patch][patch] with the frame repeated, rounded to bf16 as
-// the model casts its input.
-struct GlmVisionConfig {
-  int patch = 14, merge = 2, temporal = 2, min_tokens = 16, max_tokens = 8000;
-};
-struct GlmPatches {
-  int grid_h = 0, grid_w = 0;  // patches
-  std::vector<uint16_t> data;  // [grid_h * grid_w][3 * temporal * patch * patch] bf16
-};
-GlmPatches glm_preprocess(const RgbImage& img, const GlmVisionConfig& cfg);
-
-// One image of a GLM request: `tokens` copies of the image token from position `start` (one per 2 x 2 merge group),
-// the encoder input, a hash of the image bytes (prefix caching tells images apart by it).
-struct GlmImageInput {
-  int start = 0, tokens = 0;
-  GlmPatches patches;
-  uint64_t hash = 0;
-};
-// Glm5NextProcessor's expansion: each `image_token` of ids (the chat template writes one per image) becomes its
-// image's token count of copies, the images decoded and preprocessed. Throws ImageError when the counts differ.
-std::vector<GlmImageInput> glm_expand_images(std::vector<int32_t>& ids, int32_t image_token,
-                                             const std::vector<std::string>& urls, const GlmVisionConfig& cfg);
 
 // Hunyuan Hy4-flash's image processor (transformers HYV4VLImageProcessor, torchvision backend, as configured by the
 // checkpoint's processor_config.json): a size aligned to patch * merge pixels within [min_pixels, max_pixels]

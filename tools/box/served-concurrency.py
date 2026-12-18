@@ -1,6 +1,6 @@
-"""Aggregate decode throughput of a running server under concurrency: every request of an engine-batch request set
-(jsonl, one chat request body per line; /work/data/gsm48.jsonl is the GSM8K set the engine-batch sweeps use), CONC at
-a time, for each CONC in turn; completion tokens over wall time, as unholy-engine-batch reports it.
+"""Aggregate decode throughput of a running server under concurrency: every request of a request set
+(jsonl, one chat request body per line; /work/data/gsm48.jsonl is the GSM8K set, mkgsm.py), CONC at a time, for
+each CONC in turn; completion tokens over wall time.
 
     /work/env/py tools/box/served-concurrency.py [--url http://127.0.0.1:8270] [--requests /work/data/gsm48.jsonl]
         [--concurrency 1,2,4,8] [--extra '{"reasoning_effort": "high"}']

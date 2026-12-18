@@ -7,7 +7,6 @@
 
 #include <cstdint>
 
-#include "kernels/exl3_moe.hpp"
 #include "kernels/moe_dispatch.hpp"
 
 namespace unholy::kernels {
@@ -100,10 +99,6 @@ void hy4_ring_store(const bf16* rows, bf16* ring, int s0, int n, hipStream_t st,
 // A sparse layer's rows [n][576] of positions s0 .. into the slot's pages.
 void hy4_page_store(const bf16* rows, bf16* pages, const int32_t* table, int s0, int n, hipStream_t st);
 
-// ---- Speculative decoding: per-slot state of verify chunks -------------------------------------------------------
-// Window ring rows of positions s0 .. s0 + n - 1 (ring row p % 512) into bak [n][576] before a verify chunk overwrites
-// them; ring_restore puts back the rows of positions [from, to) (rejected drafts).
-void hy4_ring_backup(const bf16* ring, bf16* bak, int s0, int n, hipStream_t st);
 void hy4_ring_restore(bf16* ring, const bf16* bak, int s0, int from, int to, hipStream_t st);
 // An indexer tail after a partly rejected verify chunk at s0: the tail as it was before the chunk (bak [4][128]) with the
 // accepted positions s0 .. from - 1 (their token keys vk [*][128], row q - s0) applied.
@@ -195,8 +190,6 @@ void hy4_gated_add(bf16* x, int ldx, const bf16* g, const bf16* f, int rows, int
 void hy4_concat2(const bf16* a, const bf16* b, bf16* out, int rows, int dim, hipStream_t st);
 // out = bf16(a + b) elementwise.
 void hy4_add(const bf16* a, const bf16* b, bf16* out, size_t n, hipStream_t st);
-// out[r][c] = bf16(x[r][c] + bias[c]) from an fp32 GEMM result.
-void hy4_bias_bf16(const float* x, const bf16* bias, bf16* out, int rows, int cols, hipStream_t st);
 
 // Routed experts with e4m3 weights and bf16 128x128 block scales: out[r] = xa[r] @ (bf16(w * s))^T for the rows of
 // each tile (<= kHy4TileRows rows of one expert; tiles [0, *ntiles_dev) or [0, ntiles)). w_tab [E] -> e4m3 [N][K],
@@ -280,7 +273,5 @@ void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st);
 
 // fp8 e4m3 [N][K] x bf16 128x128 scales -> bf16(w * s) [N][K] (the oracle's dequantization of the dense weights).
 void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, hipStream_t st);
-// bf16 [n] -> f32 [n].
-void hy4_bf16_to_f32(const bf16* x, float* y, size_t n, hipStream_t st);
 
 }  // namespace unholy::kernels

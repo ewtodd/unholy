@@ -2,7 +2,7 @@
 standard library snippets (a file's first --lines lines, files in sorted path order from --skip), each with a request
 to rewrite it with type hints and docstrings. Thinking on, sampled with a per-request seed.
 
-    python3 tools/box/mkcodegen.py --out /work/data/glm/codegen48.jsonl [--count 48]
+    python3 tools/box/mkcodegen.py --out /work/data/codegen48.jsonl [--count 48]
 """
 import argparse
 import glob

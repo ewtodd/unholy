@@ -7,8 +7,8 @@ layers past the backbone, vision). A tensor's bytes are the distance to the next
 
     e.g. unsloth/DeepSeek-V4.1-Flash-1017-GGUF UD-Q2_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL 7 --skip-last
 
---skip-last leaves out the last shard (the builds that carry their Engram tables as the last shard). Used for
-docs/dsv41-flash-quant.md.
+--skip-last leaves out the last shard (the builds that carry their Engram tables as the last shard). Used for the
+DeepSeek-V4.1 quant study (docs/dsv41-flash-quant.md at the tag deepseek-glm-final).
 """
 import collections
 import json

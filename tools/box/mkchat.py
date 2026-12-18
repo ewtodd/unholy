@@ -1,11 +1,11 @@
 """Token ids of a multi-turn math chat for the oracles: GSM8K test questions as user turns and their worked
 answers as assistant turns, rendered by the model's own chat template, cut to --count tokens.
 
-    $GLM_PY tools/box/mkchat.py --model /scratch/models/glm53-flash-fp8 --out /work/data/glm/ids_chat2048.bin
+    $HY4_PY tools/box/mkchat.py --model /scratch/models/hy4-flash-fp8 --out /work/data/hy4/ids_chat2048.bin
 
 A second kind of text next to the code corpus (mkids.py), for KL against the oracle on prose, arithmetic and chat
 markup. The answers are GSM8K's own, with the calculator annotations (<<48/2=24>>) removed. Rows come from the
-Hugging Face datasets-server API; the template through transformers (the GLM venv has it).
+Hugging Face datasets-server API; the template through transformers (the Hy4 venv has it).
 """
 import argparse
 import json

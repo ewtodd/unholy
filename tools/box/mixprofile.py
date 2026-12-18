@@ -1,7 +1,7 @@
 """A routing profile mixed from several (usage-profile format, "L<layer> c0 c1 ..."): each source normalized per
 layer, then weighted and summed, so every source counts the same per layer however many tokens it saw.
 
-    python3 tools/box/mixprofile.py --out data/expert_profile_glm53_broad.txt \
+    python3 tools/box/mixprofile.py --out data/expert_profile_hy4_mixed.txt \
         --sum RUN_PILE/profile_16384.txt,RUN_PILE/profile_32768.txt,...:1 OLD_PROFILE.txt:0.5
 
 A positional FILE[:WEIGHT] is one source (weight 1 by default); --sum FILE,FILE,...[:WEIGHT] sums several files

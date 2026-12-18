@@ -10,11 +10,11 @@
 //
 // Prefix caching (when the model keeps snapshots): every full page is named by a hash chained over the
 // tokens up to its end, and a finished request's pages stay in the pool, unreferenced, until they are
-// needed (least recently used first, the tail of a sequence before its head). DSV4 also keeps unpaged
-// per-slot state (the attention window, compressor rings), so a prefix is reusable only up to a page
-// boundary where that state was saved: prefill chunks that end on a page boundary save it (every
-// chunk up to 64k tokens, then sparser), the last full page of the prompt always does, and decoding
-// saves at every page it completes (each superseding the last). A new request takes the deepest
+// needed (least recently used first, the tail of a sequence before its head). The models also keep unpaged
+// per-slot state (Hy4's attention window and indexer rings, NemoChonk's recurrent state), so a prefix is
+// reusable only up to a page boundary where that state was saved: prefill chunks that end on a page
+// boundary save it (every chunk up to 64k tokens, then sparser), the last full page of the prompt always
+// does, and decoding saves at every page it completes (each superseding the last). A new request takes the deepest
 // boundary its tokens match, restores the snapshot into its slot and computes the rest.
 //
 // Snapshots can spill to disk (cfg.snapshot_dir, disk_snapshots): when fewer than a couple are free in
@@ -106,7 +106,7 @@ struct EngineConfig {
   int max_batch_tokens = 2048;  // rows per step (<= the model's max_tokens)
   int max_running = 0;          // concurrent sequences (<= the model's slots); 0 = all slots
   int eos_id = 1;
-  std::vector<int32_t> eos_ids;  // more end-of-sequence tokens (GLM: <|user|>, <|observation|>)
+  std::vector<int32_t> eos_ids;  // more end-of-sequence tokens
   int max_context = 0;          // positions per sequence; 0 = the block table's reach
   uint64_t seed = 0;            // base for requests without a seed
   bool prefix_cache = true;      // when the model keeps snapshots

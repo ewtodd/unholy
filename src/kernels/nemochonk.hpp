@@ -146,9 +146,6 @@ void nc_gemm_bf16(const bf16* a, int lda, const bf16* w, bf16* c, int ldc, int M
 void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ldc, int M, int N, int K,
                          hipStream_t st);
 
-// ---- misc ---------------------------------------------------------------------------------------------------------
-// bf16 -> f32 (small parameter vectors at load).
-void nc_bf16_to_f32(const bf16* x, float* y, int n, hipStream_t st);
 // out[i] = map[idx[i]] (a shortlist's positions to token ids).
 void nc_map_ids(const int32_t* idx, const int32_t* map, int32_t* out, int n, hipStream_t st);
 // rows[i] = x[sel[i]] (dim values).

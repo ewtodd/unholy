@@ -1,6 +1,6 @@
 // A model family's chat format as the OpenAI server uses it: an OpenAI chat-completions request rendered
 // to prompt text, and a streaming parser that splits the completion into reasoning, content and tool calls.
-// Each family implements it next to its template (DeepSeek-V4: text/chat.hpp).
+// Each family implements it next to its template (text/hy4_chat.hpp, text/nemochonk_chat.hpp).
 #pragma once
 #include <memory>
 #include <stdexcept>

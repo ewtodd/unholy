@@ -906,12 +906,6 @@ void mx_repack(uint8_t* w, uint8_t* s, int N, int K, uint8_t* tmp, hipStream_t s
   UH_CHECK(hipMemcpyAsync(s, tmp + wb, sb, hipMemcpyDeviceToDevice, st));
 }
 
-void mx_repack_to(const uint8_t* w, const uint8_t* s, uint8_t* tw, uint8_t* ts, int N, int K, hipStream_t st) {
-  if (N % 16 || K % 64) throw std::runtime_error("mx_repack_to: N % 16 or K % 64");
-  mx_repack_kernel<<<int((size_t(N) * K / 2 + 255) / 256), 256, 0, st>>>(w, s, tw, ts, N, K);
-  UH_CHECK_LAUNCH();
-}
-
 void mx_xform_in(const bf16* x, int ldx, const int32_t* row_expert, const uint8_t* const* s_tab, bf16* xa, int P,
                  int K, hipStream_t st, const int32_t* x_rows) {
   if (P <= 0) return;
@@ -923,14 +917,6 @@ void mx_xform_in(const bf16* x, int ldx, const int32_t* row_expert, const uint8_
     return;
   }
   mx_xform_in_kernel<<<dim3(K / 128, P), 128, 0, st>>>(x, ldx, row_expert, s_tab, xa, K, x_rows);
-  UH_CHECK_LAUNCH();
-}
-
-void mx_xform_in_q(const uint8_t* q, const uint8_t* s, const int32_t* p2u, const MoePlan* plan,
-                   const int32_t* row_expert, const uint8_t* const* s_tab, bf16* xa, int P, int K, hipStream_t st) {
-  if (P <= 0) return;
-  mx_transform_wave_kernel<1><<<mx_wave_blocks(P, K), 256, 0, st>>>(nullptr, 0, nullptr, q, s, p2u, plan, nullptr,
-                                                                    nullptr, 0.0f, row_expert, s_tab, xa, K, P);
   UH_CHECK_LAUNCH();
 }
 
@@ -962,7 +948,7 @@ int mx_gemm_cols(int N) {
 }
 
 namespace {
-int g_rb = -1, g_rb_db = -1, g_glu = -1;
+int g_rb = -1, g_rb_db = -1;
 // gfx11 on the current device.
 bool dev_gfx11() {
   static int by_dev[64] = {};
@@ -1067,15 +1053,6 @@ void mx_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntiles, co
                                                                               ntiles_dev, w_tab2, s_tab2, out2);
   }
   UH_CHECK_LAUNCH();
-}
-
-void mx_gemm_force_glu(int on) { g_glu = on; }
-bool mx_gemm_glu() {
-  static const bool env = [] {
-    const char* v = std::getenv("UNHOLY_MX_GLU");
-    return !v || std::string(v) != "0";
-  }();
-  return mx_gemm_rb() && (g_glu < 0 ? env : g_glu > 0);
 }
 
 void mx_grouped_gemm_glu(const bf16* xa, int K, const MoeTile* tiles, int ntiles, const uint8_t* const* w1_tab,

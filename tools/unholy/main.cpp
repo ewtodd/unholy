@@ -1,40 +1,37 @@
-// unholy: the serving binary.
+// unholy: the serving binary (Hy4 flash across both R9700s and the iGPU, NemoChonk Nano on the iGPU alone; the model
+// comes from the checkpoint).
 //
-//   unholy plan  ...the same options: print the placement for the geometry without loading anything
-//   unholy serve --model DIR [--exl3 DIR] [--profile FILE] [--host H] [--port P]
+//   unholy plan  ...the same options: print Hy4 flash's placement for the geometry without loading anything
+//   unholy serve --model DIR [--profile FILE] [--host H] [--port P]
 //                [--served-model-name NAME] [--max-num-seqs N] [--max-model-len N] [--kv-tokens N]
 //                [--max-batch-tokens N] [--api-key KEY] [--http-threads N] [--max-tokens-default N]
 //                [--snapshot-dir DIR --disk-snapshots N]
 //
 // The KV cache is one pool of --kv-tokens positions (pages of 256) shared by all requests, as in vLLM:
 // a request takes pages as it grows, up to --max-model-len; --max-num-seqs caps the requests running at
-// once (each holds ~17 MB of fixed state: the attention window and compressor rings). When the pool
-// runs dry the newest request is preempted and recomputed later. Default pool: 2 x --max-model-len.
-// (--max-slots, --max-seq and --num-pages are the older names of the same three settings.)
+// once. When the pool runs dry the newest request is preempted and recomputed later. Default pool:
+// 2 x --max-model-len. (--max-slots, --max-seq and --num-pages are the older names of the same three settings.)
 //
 // Prefix caching keeps finished requests' pages in the pool until they are needed and --prefix-snapshots
-// (default 128, ~7 MB of pinned host memory each; GLM: 32 of ~148 MB, as many as fit beside the APU's experts;
-// 0 turns prefix caching off) slot-state snapshots at page boundaries, so a request that repeats an earlier
-// one's prefix (the next turn of a chat, a shared system prompt) starts from the deepest matching boundary
-// instead of position 0.
+// slot-state snapshots at page boundaries (Hy4 flash: 64 of ~18 MB of pinned host memory by default, NemoChonk: 32
+// of ~28 MB; 0 turns prefix caching off), so a request that repeats an earlier one's prefix (the next turn of a chat,
+// a shared system prompt) starts from the deepest matching boundary instead of position 0.
 //
-// --snapshot-dir DIR --disk-snapshots N (both or neither; off by default) add a disk tier for those snapshots: a
-// preallocated file DIR/snapshots.bin of N snapshot slots (O_DIRECT; use the SATA array, not the NVMe; created and
-// truncated at start, removed at exit). When fewer than two RAM snapshots are free the least recently used ones are
-// written there and their RAM slots freed, so --prefix-snapshots can be small (the pinned RAM) and N large; a request
-// whose deepest match is on disk reads it back (a few hundred ms for GLM's 148 MB) while the others keep running. An
-// I/O error logs once and turns the tier off.
+// --snapshot-dir DIR --disk-snapshots N (both or neither; off by default; Hy4 flash) add a disk tier for those
+// snapshots: a preallocated file DIR/snapshots.bin of N snapshot slots (O_DIRECT; use the SATA array, not the NVMe;
+// created and truncated at start, removed at exit). When fewer than two RAM snapshots are free the least recently
+// used ones are written there and their RAM slots freed, so --prefix-snapshots can be small (the pinned RAM) and N
+// large; a request whose deepest match is on disk reads it back while the others keep running. An I/O error logs once
+// and turns the tier off.
 //
-// --spec-drafts N (default 0: off) turns on speculative decoding with the checkpoint's DSpark drafter
-// (its mtp.* stages: dense parts on card 1, ~10 GB of routed experts on the APU): each decode step
-// verifies up to N drafted tokens (N <= 5) and keeps the ones the model would have produced.
-// --spec-min-conf C: verify only the leading drafts whose confidence-head score is >= C (default 0.5: on
-// short-context code and prose, 5 drafts at 0.5 gave 33.6 / 23.9 tok/s vs 30.0 / 19.1 verifying all).
-// Hy4 flash: its DFly2 drafter (5 tokens per step; card 1); a draft's confidence is the product of the drafter's
-// probabilities of it and the drafts before it, default 0.2 with NVFP4 experts and 0.4 with fp8 ones on the cards
-// (2026-11-20, averaged over code, prose and reasoning prompts; NVFP4: product >= 0.15 / 0.3 / 0.4 45.7 / 45.6 / 43.1
-// tok/s, each draft's own probability >= 0.7 / 0.5 / 0.3 / 0 ~44 / 42.7 / 42.6 / 42.4; fp8: product >= 0.2 / 0.4
-// 31.6 / 34.9; 2026-12-02, fp8 on the cards and NVFP4 on the APU: 0.2 / 0.3 / 0.4 45.2 / 45.5 / 47.6).
+// --spec-drafts N (default 0: off) turns on speculative decoding with the checkpoint's drafter: each decode step
+// verifies up to N drafted tokens and keeps the ones the model would have produced. Hy4 flash: its DFly2 drafter (5
+// tokens per step; card 1); a draft's confidence is the product of the drafter's probabilities of it and the drafts
+// before it, default 0.2 with NVFP4 experts and 0.4 with fp8 ones on the cards (2026-11-20, averaged over code, prose
+// and reasoning prompts; NVFP4: product >= 0.15 / 0.3 / 0.4 45.7 / 45.6 / 43.1 tok/s, each draft's own probability
+// >= 0.7 / 0.5 / 0.3 / 0 ~44 / 42.7 / 42.6 / 42.4; fp8: product >= 0.2 / 0.4 31.6 / 34.9; 2026-12-02, fp8 on the
+// cards and NVFP4 on the APU: 0.2 / 0.3 / 0.4 45.2 / 45.5 / 47.6). NemoChonk: its MTP layer up to 3 deep, 0.3.
+// --spec-min-conf C overrides the threshold.
 //
 // Prefill scheduling: decodes always go first; prefill chunks fill the rest of the step's token budget
 // (--max-batch-tokens) in --prefill-order: `shortest` (default) packs the least remaining prompt first,
@@ -42,16 +39,9 @@
 // prefill keeps a quarter of each step); `fcfs` is arrival order, vLLM's default.
 // --long-prefill-token-threshold N / --long-prefill-token-threshold-adaptive 1: vLLM's per-request cap
 // (when more than one request is running or waiting; adaptive: never below budget / requests). Off.
-// --decode-split 1: decoding requests go in two alternating steps, so the two cards work on different
-// halves at once (default 0: every decoder in every step, as the 2026-10-12 build forms its steps; the
-// split changes which rows share a step and with it their values).
-// --exact 1: the 2026-10-12 build's outputs for the same steps (bit for bit). By default serve trades that
-// for speed, with changes at the noise level (DECISIONS 2026-10-15): --reclaim-scratch 1 (plan the hot
-// experts with the scratch this build allocates, ~0.9 GB more per card for experts, instead of that build's
-// count), UNHOLY_MX_GEMV_TOKENS=64 (the experts' GEMVs for steps of up to 64 tokens: verify steps of several
-// streams) and UNHOLY_DSPARK_WMMA_ATTN=1 (the drafter's attention on the WMMA kernel). Each can be set on its
-// own (--reclaim-scratch 0, UNHOLY_MX_GEMV_TOKENS=8, UNHOLY_DSPARK_WMMA_ATTN=0). Other options with the same
-// trade, off: --decode-split 1, UNHOLY_GEMV_ROWS=16 (slower than this build's GEMMs at 9-16 rows).
+// --decode-split 1: decoding requests go in two alternating steps (default 0: every decoder in every step).
+// The routed experts' GEMVs serve steps of up to 64 tokens (verify steps of several streams; UNHOLY_MX_GEMV_TOKENS
+// overrides it).
 //
 // Logging (stdout, so journald under systemd): a line per finished request (its tokens, queue time, time
 // to first token, prefill and decode tok/s, draft acceptance) and, every --log-interval seconds (default
@@ -59,12 +49,11 @@
 // and draft acceptance (rate, mean tokens per verify step, by draft position) over the interval.
 //
 // Sampling: a request's temperature / top_p / top_k / min_p / repetition_penalty, and for the ones it leaves out
-// the --model directory's generation_config.json values, as vLLM's default --generation-config auto does (GLM-5.3-Flash:
-// top_p 0.95; DSV4: temperature 1, top_p 1, the same as no file). Logged once at start.
+// the --model directory's generation_config.json values, as vLLM's default --generation-config auto does. Logged
+// once at start.
 //
-// --model is the native checkpoint directory (config, tokenizer, dense weights); --exl3 the EXL3
-// quant whose routed experts are used instead of the native MXFP4 ones. Placement comes from the
-// planner (src/engine/plan.hpp) for the requested cache geometry.
+// DeepSeek-V4-Flash and GLM-5.3-Flash were retired from this build: tools/retired.sh builds the tag
+// deepseek-glm-final, which serves them.
 #include <chrono>
 #include <fstream>
 #include <condition_variable>
@@ -82,18 +71,13 @@
 #include <thread>
 
 #include "engine/engine.hpp"
-#include "engine/glm5_resident.hpp"
 #include "engine/hy4_resident.hpp"
 #include "engine/nemochonk_model.hpp"
 #include "engine/plan.hpp"
-#include "engine/resident.hpp"
-#include "model/dsv4.hpp"
 #include "model/family.hpp"
 #include "model/nemochonk.hpp"
 #include "model/safetensors.hpp"
 #include "server/openai.hpp"
-#include "text/chat.hpp"
-#include "text/glm_chat.hpp"
 #include "text/hy4_chat.hpp"
 #include "text/nemochonk_chat.hpp"
 #include "text/tokenizer.hpp"
@@ -108,7 +92,7 @@ namespace {
 
 int usage() {
   std::fprintf(stderr,
-               "usage: unholy serve --model DIR [--exl3 DIR] [--profile FILE] [--host H] [--port P]\n"
+               "usage: unholy serve --model DIR [--profile FILE] [--host H] [--port P]\n"
                "                    [--served-model-name NAME] [--max-num-seqs N] [--max-model-len N] [--kv-tokens N]\n"
                "                    [--max-batch-tokens N] [--api-key KEY] [--http-threads N]\n"
                "                    [--max-tokens-default N] [--card-margin-gb G] [--prefix-snapshots N]\n"
@@ -116,7 +100,7 @@ int usage() {
                "                    [--spec-drafts N] [--spec-min-conf C] [--log-interval S]\n"
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
-               "                    [--reclaim-scratch 0|1] [--exact 0|1] [--engram DIR]\n"
+               "                    [--vision 0|1] [--engram DIR]\n"
                "                    [--experts-gguf FILE | --apu-experts-gguf FILE [--expert-cache N]] [--tp2 0|1]\n");
   return 2;
 }
@@ -195,15 +179,15 @@ std::string engine_line(const engine::EngineStats& a, const engine::EngineStats&
 
 // Everything the command line sets.
 struct Options {
-  std::string model_dir, exl3_dir, engram_dir, experts_gguf, apu_experts_gguf;
-  std::string profile = std::string(UNHOLY_DATA_DIR) + "/expert_profile_unholy_mixed.txt";
+  std::string model_dir, engram_dir, experts_gguf, apu_experts_gguf;
+  std::string profile;
   bool profile_set = false;  // --profile given (otherwise each family has its default)
   std::string routing_log;   // Hy4: --routing-log FILE (served routing counts, mixed into the placement)
   server::ServerConfig scfg;
   int max_slots = 8, max_seq = 65536, num_pages = 0, max_batch = 2048;
   bool max_batch_set = false;
   long long kv_tokens = 0;
-  int prefix_snapshots = -1;  // -1: the model's default (DSV4 128, GLM 32)
+  int prefix_snapshots = -1;  // -1: the model's default (Hy4 flash 64, NemoChonk 32)
   int expert_cache = 0;       // Hy4: --expert-cache N spare fp8 slots per card for the per-conversation expert cache
   bool tp2 = false;           // Hy4: --tp2 1, both cards on every layer (docs/PLAN-hy4-tp2.md)
   std::string snapshot_dir;
@@ -218,8 +202,6 @@ struct Options {
   int long_prefill_threshold = 0;
   bool long_prefill_adaptive = false;
   bool decode_split = false;
-  int reclaim_scratch = -1;  // -1: !exact
-  bool exact = false;
 };
 
 // The serving loop every model family shares: the engine over `model`, the periodic stats line, the OpenAI
@@ -286,177 +268,6 @@ int run_server(engine::StepModel& model, const text::Tokenizer& tok, const text:
   std::fflush(stdout);
   srv.run();
   return 0;
-}
-
-// DeepSeek-V4: the planner places the layers and experts, ResidentModel runs them, text::dsv4_chat_format().
-int serve_dsv4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
-  const auto tok = text::Tokenizer::load(o.model_dir + "/tokenizer.json");
-  std::unique_ptr<model::Checkpoint> xck;
-  if (!o.exl3_dir.empty()) xck = model::Checkpoint::open(o.exl3_dir);
-  const auto c = model::Dsv4Config::from_hf(ck->config());
-
-  const int max_seq = (o.max_seq + model::kPageTokens - 1) / model::kPageTokens * model::kPageTokens;
-  model::CacheGeometry geo;
-  geo.max_slots = o.max_slots;
-  geo.max_pages_per_seq = max_seq / model::kPageTokens;
-  long long kv_tokens = o.kv_tokens;
-  if (kv_tokens <= 0) kv_tokens = o.num_pages > 0 ? (long long)(o.num_pages) * model::kPageTokens : 2LL * max_seq;
-  geo.num_pages = int((kv_tokens + model::kPageTokens - 1) / model::kPageTokens);
-
-  engine::PlanInput pin;
-  pin.cfg = &c;
-  pin.dense = ck.get();
-  pin.exl3 = xck.get();
-  pin.usage = engine::load_usage_profile(o.profile, c.n_layers, c.n_experts);
-  pin.geo = geo;
-  pin.max_tokens = o.max_batch;
-  pin.max_seq = max_seq;
-  pin.dspark = o.spec_drafts > 0;
-  const bool vision = o.vision && c.vision_layers > 0;
-  pin.vision = vision;
-  pin.reclaim_scratch = o.reclaim_scratch < 0 ? !o.exact : o.reclaim_scratch > 0;
-  // A verify chunk wants logits for its token and every draft.
-  pin.max_logit_rows = std::max(o.max_slots * (o.spec_drafts > 0 ? c.dspark_block + 1 : 1), 8);
-  // VRAM left free on each card for the HIP runtime (kernel scratch, kernarg pools, staging). 2 GB: the
-  // faults once blamed on headroom were c7 under the 230 W power cap (DECISIONS 2026-10-12); 2 GB moves
-  // ~2 GB of experts off the APU, which three 512k requests + DSpark + the vision tower need.
-  pin.card_margin = size_t(o.card_margin_gb * double(1ull << 30));
-  if (plan_only) {
-    std::printf("geometry: kv pool %lld tokens (%d pages), up to %d tokens per request, %d requests at once; step %d "
-                "tokens; experts %s\n",
-                (long long)(geo.num_pages) * model::kPageTokens, geo.num_pages, max_seq, o.max_slots, o.max_batch,
-                xck ? "EXL3" : "native (MXFP4)");
-    try {
-      std::printf("%s", engine::make_plan(pin).summary().c_str());
-    } catch (const std::exception& e) {
-      std::printf("does not fit: %s\n", e.what());
-      return 1;
-    }
-    return 0;
-  }
-  const auto plan = engine::make_plan(pin);
-  std::printf("%s", plan.summary().c_str());
-  std::fflush(stdout);
-
-  const auto t0 = std::chrono::steady_clock::now();
-  engine::ResidentModel model(c, *ck, xck.get(), plan, geo, o.max_batch, max_seq, pin.max_logit_rows,
-                              o.prefix_snapshots < 0 ? 128 : o.prefix_snapshots, o.spec_drafts > 0, vision);
-  std::printf("loaded in %.1f s; kv pool %lld tokens, up to %d per request, %d requests at once\n",
-              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-              (long long)(geo.num_pages) * model::kPageTokens, max_seq, o.max_slots);
-
-  return run_server(model, tok, text::dsv4_chat_format(), o, max_seq, sigs, [&](server::ServerConfig& scfg) {
-    if (model.has_vision()) {
-      scfg.encode_image = [&model](const vision::Patches& p, const vision::ImageBlock& b, std::vector<uint16_t>& rows) {
-        model.encode_image(p, b, rows);
-      };
-      scfg.image_token = tok.token_id("<｜deepseek_image｜>");
-      scfg.vocab = c.vocab;
-      scfg.vision = vision::VisionConfig{c.vision_patch, c.vision_downsample, c.vision_max_tokens, c.vision_min_pixels,
-                                         c.vision_max_wh_ratio};
-      if (scfg.image_token < 0) throw std::runtime_error("the tokenizer has no image placeholder token");
-    }
-    // Routing histogram of the traffic served so far, in the --profile format (for re-planning).
-    scfg.extra_get.emplace_back("/unholy/routing_profile",
-                                [&model] { return engine::format_usage_profile(model.routing_histogram()); });
-    scfg.extra_post.emplace_back("/unholy/routing_profile/reset", [&model] {
-      model.reset_routing_histogram();
-      return std::string("ok\n");
-    });
-  });
-}
-
-// GLM-5.3-Flash, an EXL3 quant (build B, docs/PLAN-glm-dsv41.md): make_glm5_plan places the layers and experts,
-// Glm5ResidentModel runs them, text::glm5_chat_format(). Prefix snapshots hold a slot's KDA states (~148 MB each,
-// pinned host memory beside the APU's experts: as many of --prefix-snapshots as fit, default 32). Images when the
-// checkpoint has its vision tower (vision.safetensors beside the quant) and --vision is on: up to the processor's
-// 8000 tokens each.
-int serve_glm5(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
-  const auto tok = text::Tokenizer::load(o.model_dir + "/tokenizer.json");
-  const auto c = model::Glm5Config::from_hf(ck->config());
-  // MTP drafting proposes one token per step (--spec-drafts > 0: 1).
-  const bool mtp = o.spec_drafts > 0 && c.n_mtp > 0;
-  o.spec_drafts = mtp ? 1 : 0;
-  if (o.prefix_snapshots < 0) o.prefix_snapshots = 32;
-  if (!o.profile_set) o.profile = std::string(UNHOLY_DATA_DIR) + "/expert_profile_glm53_broad.txt";
-  const auto vc = model::Glm5VisionConfig::from_hf(ck->config());
-  const bool has_tower = ck->find("vision.patch_embed.proj.weight") != nullptr;
-  if (o.vision && vc.depth > 0 && !has_tower)
-    std::printf("no vision.safetensors beside the quant (tools/box/extract-glm-vision.py): images are refused\n");
-  const int vision_tokens = o.vision && vc.depth > 0 && has_tower ? vision::GlmVisionConfig{}.max_tokens : 0;
-
-  const int max_seq = (o.max_seq + model::kPageTokens - 1) / model::kPageTokens * model::kPageTokens;
-  model::CacheGeometry geo;
-  geo.max_slots = o.max_slots;
-  geo.max_pages_per_seq = max_seq / model::kPageTokens;
-  long long kv_tokens = o.kv_tokens;
-  if (kv_tokens <= 0) kv_tokens = o.num_pages > 0 ? (long long)(o.num_pages) * model::kPageTokens : 2LL * max_seq;
-  geo.num_pages = int((kv_tokens + model::kPageTokens - 1) / model::kPageTokens);
-
-  engine::Glm5PlanInput pin;
-  pin.cfg = &c;
-  pin.ck = ck.get();
-  pin.usage = engine::load_usage_profile(o.profile, c.n_layers, c.n_experts);
-  pin.geo = geo;
-  pin.max_tokens = o.max_batch;
-  pin.max_seq = max_seq;
-  pin.max_logit_rows = std::max(o.max_slots * (mtp ? 2 : 1), 8);  // a verify chunk wants its token's and its draft's
-  pin.card_margin = size_t(o.card_margin_gb * double(1ull << 30));
-  pin.mtp = mtp;
-  pin.snapshots = o.prefix_snapshots;
-  pin.vision = &vc;
-  pin.vision_tokens = vision_tokens;
-  if (plan_only) {
-    std::printf("geometry: kv pool %lld tokens (%d pages), up to %d tokens per request, %d requests at once; step %d "
-                "tokens; GLM-5.3-Flash EXL3%s%s\n",
-                (long long)(geo.num_pages) * model::kPageTokens, geo.num_pages, max_seq, o.max_slots, o.max_batch,
-                mtp ? ", MTP drafts" : "", vision_tokens > 0 ? ", vision" : "");
-    try {
-      std::printf("%s", engine::make_glm5_plan(pin).summary().c_str());
-    } catch (const std::exception& e) {
-      std::printf("does not fit: %s\n", e.what());
-      return 1;
-    }
-    return 0;
-  }
-  const auto plan = engine::make_glm5_plan(pin);
-  std::printf("%s", plan.summary().c_str());
-  if (plan.snapshots < o.prefix_snapshots)
-    std::printf("prefix snapshots: %d of %d fit beside the APU's experts\n", plan.snapshots,
-                o.prefix_snapshots);
-  std::fflush(stdout);
-  const auto t0 = std::chrono::steady_clock::now();
-  engine::Glm5ResidentModel model(c, *ck, plan, geo, o.max_batch, max_seq, pin.max_logit_rows, mtp, plan.snapshots,
-                                  vision_tokens);
-  std::printf("loaded in %.1f s; kv pool %lld tokens, up to %d per request, %d requests at once\n",
-              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-              (long long)(geo.num_pages) * model::kPageTokens, max_seq, o.max_slots);
-  std::vector<int32_t> eos;
-  for (const char* t : {"<|endoftext|>", "<|user|>", "<|observation|>"}) {
-    const int32_t id = tok.token_id(t);
-    if (id < 0) throw std::runtime_error(std::string("GLM tokenizer: no ") + t);
-    eos.push_back(id);
-  }
-  return run_server(
-      model, tok, text::glm5_chat_format(), o, max_seq, sigs,
-      [&](server::ServerConfig& scfg) {
-        scfg.extra_get.emplace_back("/unholy/routing_profile",
-                                    [&model] { return engine::format_usage_profile(model.routing_histogram()); });
-        scfg.extra_get.emplace_back("/unholy/routing_share", [&model] { return model.routing_share(); });
-        if (model.has_vision()) {
-          scfg.encode_glm_image = [&model](const vision::GlmPatches& p, std::vector<uint16_t>& rows) {
-            model.encode_image(p, rows);
-          };
-          scfg.image_token = tok.token_id("<|image|>");
-          if (scfg.image_token < 0) throw std::runtime_error("GLM tokenizer: no <|image|>");
-          scfg.glm_vision = model.vision_config().preprocess(model.vision_tokens());
-        }
-        scfg.extra_post.emplace_back("/unholy/routing_profile/reset", [&model] {
-          model.reset_routing_histogram();
-          return std::string("ok\n");
-        });
-      },
-      eos);
 }
 
 // Hy4 flash, the FP8 release (DESIGN.md, "Hy4 flash"): make_hy4_plan places the layers and experts, Hy4ResidentModel
@@ -695,7 +506,6 @@ int serve(int argc, char** argv, bool plan_only) {
     if (i + 1 >= argc) return usage();
     const std::string v = argv[++i];
     if (a == "--model") o.model_dir = v;
-    else if (a == "--exl3") o.exl3_dir = v;
     else if (a == "--engram") o.engram_dir = v;
     else if (a == "--experts-gguf") o.experts_gguf = v;
     else if (a == "--apu-experts-gguf") o.apu_experts_gguf = v;
@@ -729,17 +539,12 @@ int serve(int argc, char** argv, bool plan_only) {
     } else if (a == "--long-prefill-token-threshold") o.long_prefill_threshold = std::stoi(v);
     else if (a == "--long-prefill-token-threshold-adaptive") o.long_prefill_adaptive = v != "0" && v != "off" && v != "false";
     else if (a == "--decode-split") o.decode_split = v != "0" && v != "off" && v != "false";
-    else if (a == "--reclaim-scratch") o.reclaim_scratch = v != "0" && v != "off" && v != "false";
-    else if (a == "--exact") o.exact = v != "0" && v != "off" && v != "false";
     else return usage();
   }
   if (o.model_dir.empty() || o.snapshot_dir.empty() != (o.disk_snapshots <= 0)) return usage();
-  // The kernel options of the default (not --exact) trade; an explicit environment setting wins. Before
-  // anything reads them (they are read once).
-  if (!o.exact) {
-    setenv("UNHOLY_MX_GEMV_TOKENS", "64", 0);
-    setenv("UNHOLY_DSPARK_WMMA_ATTN", "1", 0);
-  }
+  // The routed experts' GEMVs for steps of up to 64 tokens (an explicit environment setting wins). Before anything
+  // reads it (it is read once).
+  setenv("UNHOLY_MX_GEMV_TOKENS", "64", 0);
   if (o.scfg.api_key.empty())
     if (const char* k = std::getenv("UNHOLY_API_KEY")) o.scfg.api_key = k;
 
@@ -750,9 +555,7 @@ int serve(int argc, char** argv, bool plan_only) {
   sigaddset(&sigs, SIGTERM);
   pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
 
-  // Side files of GLM quants: exllamav3 keeps the MTP layer in mtp.safetensors; vision.safetensors holds the release's
-  // bf16 vision tower (tools/box/extract-glm-vision.py).
-  auto ck = model::Checkpoint::open(o.model_dir, {"mtp.safetensors", "vision.safetensors"});
+  auto ck = model::Checkpoint::open(o.model_dir);
   if (!plan_only) {
     std::string taken;
     o.scfg.sampling = server::generation_config_defaults(o.model_dir, taken);
@@ -761,10 +564,6 @@ int serve(int argc, char** argv, bool plan_only) {
                               : (taken + " (generation_config.json)").c_str());
   }
   switch (model::detect_family(ck->config())) {
-    case model::Family::Dsv4:
-      return serve_dsv4(o, std::move(ck), plan_only, sigs);
-    case model::Family::Glm5Next:
-      return serve_glm5(o, std::move(ck), plan_only, sigs);
     case model::Family::Hy4Flash:
       return serve_hy4(o, std::move(ck), plan_only, sigs);
     case model::Family::NemoChonk:

@@ -1,5 +1,5 @@
 {
-  description = "unholy: a vertical DeepSeek-V4-Flash serving engine for 2x R9700 (gfx1201) + Strix Halo (gfx1151)";
+  description = "unholy: a vertical serving engine for Hy4 flash and NemoChonk Nano on 2x R9700 (gfx1201) + Strix Halo (gfx1151)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

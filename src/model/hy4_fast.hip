@@ -7,7 +7,6 @@
 #include <string>
 #include <vector>
 
-#include "kernels/elem_fast.hpp"
 #include "kernels/gemm_wmma.hpp"
 #include "kernels/gemv.hpp"
 #include "kernels/glm_fast.hpp"

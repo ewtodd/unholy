@@ -1,10 +1,13 @@
 # unholy — design
 
-A vertical serving engine for three models on one machine, `son-of-anton`: DeepSeek-V4-Flash-VE
-(**DeepSeek-V4-Flash**, llm-mode `ds4`), **GLM-5.3-Flash** (llm-mode `glm`) and **Hy4 flash**
-(llm-mode `hy4`). One llm-mode serves at a time. The machine has two Radeon AI PRO R9700
-(gfx1201, 32 GB each) and the Strix Halo iGPU (gfx1151, ~124 GB GTT carved from the 128 GB
-LPDDR5X the host also runs from). C++20 + HIP, no Python at runtime, packaged with nix on
+A vertical serving engine for a few models on one machine, `son-of-anton`. It was designed for
+DeepSeek-V4-Flash-VE (**DeepSeek-V4-Flash**) and later served **GLM-5.3-Flash** too; both were retired from main
+on 2026-12-18 (the tag `deepseek-glm-final` keeps them, `tools/retired.sh`). It now serves **Hy4 flash** (llm-mode
+`hy4`, across both cards and the iGPU, below) and **NemoChonk Nano** (on the iGPU alone, beside another server
+on the cards; `docs/PLAN-nemochonk-nano.md`). The sections on the DeepSeek-V4-Flash design are kept as the
+engine's history: its topology probe, transport, cache manager, scheduler and kernels are what Hy4 flash runs
+on. The machine has two Radeon AI PRO R9700 (gfx1201, 32 GB each) and the Strix Halo iGPU (gfx1151, ~124 GB GTT
+carved from the 128 GB LPDDR5X the host also runs from). C++20 + HIP, no Python at runtime, packaged with nix on
 the TheRock ROCm 10 SDK.
 
 `STATUS.md` holds the live state and measured numbers; `DECISIONS.md` holds dated decisions

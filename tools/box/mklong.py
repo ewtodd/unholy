@@ -1,8 +1,8 @@
 """Long distinct text for routing and prefill measurements at depth, and the character offsets where it reaches
 given token depths (through the model's own tokenizer).
 
-    $GLM_PY tools/box/mklong.py --kind pile --tokenizer /scratch/models/glm53-flash-exl3-4.05bpw/tokenizer.json \
-        --out /work/data/glm/long-pile.txt
+    $HY4_PY tools/box/mklong.py --kind pile --tokenizer /scratch/models/hy4-flash-fp8/tokenizer.json \
+        --out /work/data/hy4/long-pile.txt
 
 Kinds: pile (the Pile validation documents in order, from the Hugging Face cache; web, books, papers, code, mail),
 pycode (the Python standard library's .py files in sorted path order, each under a "# file:" line), repeat (--src's
@@ -24,7 +24,7 @@ ap.add_argument("--depths", default="16384,32768,65536,131072,262144,524288")
 ap.add_argument("--skip", type=int, default=0, help="documents / files left out first (held-out text)")
 args = ap.parse_args()
 depths = [int(d) for d in args.depths.split(",")]
-want_chars = depths[-1] * 6  # text gathered: GLM averages 3-4.5 characters per token
+want_chars = depths[-1] * 6  # text gathered: tokenizers average 3-4.5 characters per token
 
 
 def pieces():
