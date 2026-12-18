@@ -58,6 +58,7 @@ add_library(unholy_text STATIC
   src/text/chat.cpp
   src/text/glm_chat.cpp
   src/text/hy4_chat.cpp
+  src/text/nemochonk_chat.cpp
 )
 target_include_directories(unholy_text PUBLIC src)
 target_link_libraries(unholy_text PUBLIC PkgConfig::PCRE2)
