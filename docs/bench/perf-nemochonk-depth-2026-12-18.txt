@@ -39,3 +39,11 @@ Drafted at 131072 (--spec 96, shortlist head; the tiled corpus repeats, so 3.88 
 84 ms a step (drafting 8 ms), 46.0 tok/s; plain 17.6 tok/s; the continuations agree on 96 of 96 tokens.
 Against the oracle (code4096, 4096-token steps): mean KL 5.10e-3, top-1 98.07% (before: 5.3-6.4e-3 run to run).
 unholy-nemochonk-test --roundtrip 2048 on code4096: 0 of 536870912 logits differ (before: KL ~5e-3).
+
+== MXFP8 linears in fp8 for decode (bit-identical; UNHOLY_NC_BF16_LINEARS=1 for the bf16 copies), at 32k ==
+bf16: decode 54.2 ms/token; drafted 35.6 tok/s (22 steps, 2.91 tokens a step); 57.9 GB of weights
+fp8:  decode 48.4 ms/token; drafted 38.8 tok/s (the same steps and acceptances);  59.2 GB of weights
+Oracle code4096: KL 5.098e-03, p99 5.474e-02, top-1 98.07% with either.
+A drafted step before (trace, 32k): 83.0 ms against 56.5 plain: bf16 GEMVs 42.3 -> 56.8 ms (+30 launches: the draft
+passes), MXFP4 expert GEMV / GEMM 6.0 -> 15.2, attention + scores +0.8, draft argmax 0.16.
+

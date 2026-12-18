@@ -35,6 +35,10 @@ void nc_fq32(const bf16* x, int ld, bf16* out, int ldo, int rows, int cols, hipS
 // A bf16 master weight [rows][cols] rounded to MXFP8 with its shipped power-of-two scales qs [rows][cols / 32]
 // (f32), in place: bf16(e4m3(clamp(w / s, +-448)) * s) (exact).
 void nc_mxfp8_round_weight(bf16* w, const float* qs, int rows, int cols, hipStream_t st);
+// Rounded MXFP8 weights (nc_mxfp8_round_weight) for kernels::gemv_mxfp8: codes [rows][cols] e4m3, scales
+// [rows][cols / 32] the qs' f32 exponent bytes; *bad += the weights not exactly code x scale (0 expected). cols % 512.
+void nc_mxfp8_pack(const bf16* w, const float* qs, int rows, int cols, uint8_t* codes, uint8_t* scales, unsigned* bad,
+                   hipStream_t st);
 // Clamped squared ReLU, in place on rows [rows][cols] (stride ld): moe: bf16(relu(bf16(c * tanh(x / c)))^2) (the
 // routed experts'); dense: bf16(relu(c * tanh(x / c))^2) (MLPs, shared experts). fq: then nc_fq32's quant.
 void nc_relu2(bf16* x, int ld, int rows, int cols, float clamp, bool moe, bool fq, hipStream_t st);

@@ -29,6 +29,26 @@ __device__ __forceinline__ void load16_bf16(const bf16* p, float* v) {
   }
 }
 
+// Weight loaders for bf16_cols: the 16 weights of column n from k (k % 16 == 0) as f32.
+struct Bf16Weights {
+  const bf16* w;
+  __device__ __forceinline__ void load(int n, int k, int K, float* v) const { load16_bf16(w + size_t(n) * K + k, v); }
+};
+// MXFP8: e4m3 codes [N][K] and per 32 of a row a power-of-two scale as its f32 exponent byte [N][K / 32]. A lane's 16
+// weights are inside one 32-block; each is code x 2^(e - 127), exactly the bf16 weight it was packed from.
+struct Mxfp8Weights {
+  const uint8_t* codes;
+  const uint8_t* scales;
+  __device__ __forceinline__ void load(int n, int k, int K, float* v) const {
+    const uint4 q = *reinterpret_cast<const uint4*>(codes + size_t(n) * K + k);
+    const float s = __uint_as_float(uint32_t(scales[(size_t(n) * K + k) / 32]) << 23);
+    e4m3x4_scaled(q.x, s, v);
+    e4m3x4_scaled(q.y, s, v + 4);
+    e4m3x4_scaled(q.z, s, v + 8);
+    e4m3x4_scaled(q.w, s, v + 12);
+  }
+};
+
 template <typename TOut>
 __device__ __forceinline__ void store(TOut* c, size_t i, float v) {
   if constexpr (sizeof(TOut) == 2) c[i] = f32_to_bf16(v);
@@ -77,8 +97,9 @@ struct Bf16Stage {
 
 // kLds (M >= 2, R <= 16; every wave of the block calls it, valid: the wave has columns): the activations through
 // Bf16Stage. The same values and arithmetic.
-template <int C, int R, typename TOut, bool kLds = false>
-__device__ __forceinline__ void bf16_cols(const bf16* a, int lda, const bf16* w, TOut* c, int ldc, int M, int N, int K,
+// WL: the weights' loader (Bf16Weights, Mxfp8Weights): the same arithmetic on the values it gives.
+template <int C, int R, typename TOut, bool kLds = false, typename WL = Bf16Weights>
+__device__ __forceinline__ void bf16_cols(const bf16* a, int lda, WL wl, TOut* c, int ldc, int M, int N, int K,
                                           int n0, int lane, float scale = 0.0f, bool valid = true) {
   const int nc = valid ? min(C, N - n0) : 0;
   Bf16Stage<R> sg;
@@ -95,7 +116,7 @@ __device__ __forceinline__ void bf16_cols(const bf16* a, int lda, const bf16* w,
     float wv[C][16];
 #pragma unroll
     for (int j = 0; j < C; ++j)
-      if (j < nc) load16_bf16(w + size_t(n0 + j) * K + k, wv[j]);
+      if (j < nc) wl.load(n0 + j, k, K, wv[j]);
     if constexpr (kLds) {
       if (k0 + 512 < K) sg.prefetch(a, lda, M, k0 + 512);
     }
@@ -133,18 +154,18 @@ __device__ __forceinline__ void bf16_cols(const bf16* a, int lda, const bf16* w,
       store(c, size_t(m) * ldc + n0 + j, v);
     }
 }
-template <int C, int R, typename TOut>
-__global__ __launch_bounds__(NT) void gemv_bf16_kernel(const bf16* a, int lda, const bf16* w, TOut* c, int ldc, int M,
-                                                       int N, int K, float scale) {
+template <int C, int R, typename TOut, typename WL = Bf16Weights>
+__global__ __launch_bounds__(NT) void gemv_bf16_kernel(const bf16* a, int lda, WL w, TOut* c, int ldc, int M, int N,
+                                                       int K, float scale) {
   const int n0 = (blockIdx.x * WAVES + (threadIdx.x >> 5)) * C;
   if constexpr (R <= 16) {
     if (M >= 2 && N <= 65536) {  // not the LM head: its waves' activation reads hit in L1 already (5% slower staged)
       if (int(blockIdx.x) * WAVES * C < N)  // blocks with a column: all their waves take the staging's barriers
-        bf16_cols<C, R, TOut, true>(a, lda, w, c, ldc, M, N, K, n0, threadIdx.x & 31, scale, n0 < N);
+        bf16_cols<C, R, TOut, true, WL>(a, lda, w, c, ldc, M, N, K, n0, threadIdx.x & 31, scale, n0 < N);
       return;
     }
   }
-  if (n0 < N) bf16_cols<C, R, TOut>(a, lda, w, c, ldc, M, N, K, n0, threadIdx.x & 31, scale);
+  if (n0 < N) bf16_cols<C, R, TOut, false, WL>(a, lda, w, c, ldc, M, N, K, n0, threadIdx.x & 31, scale);
 }
 // K < 512 (K % 64 == 0): a wave per 8 columns, 4 lanes per column, each lane K / 4 consecutive values of it (the
 // per-512 layout above would leave most lanes idle).
@@ -217,6 +238,7 @@ void gemv_force_cols(int c) { g_force_cols = c == 1 || c == 2 || c == 4 ? c : 0;
 template <typename TOut>
 void gemv_bf16_any(const bf16* a, int lda, const bf16* w, TOut* c, int ldc, int M, int N, int K, hipStream_t st,
                    float scale = 0.0f) {
+  const Bf16Weights wl{w};
   if (M <= MAXM && K < 512 && K % 64 == 0) {
     if (scale != 0.0f) throw std::runtime_error("gemv_bf16: scale needs K >= 512");
     by_rows(M, [&](auto r) {
@@ -230,9 +252,9 @@ void gemv_bf16_any(const bf16* a, int lda, const bf16* w, TOut* c, int ldc, int 
   const auto go = [&](auto r) {
     constexpr int R = decltype(r)::value;
     switch (cols_per_wave(N)) {
-      case 4: gemv_bf16_kernel<4, R, TOut><<<blocks_for(N, 4), NT, 0, st>>>(a, lda, w, c, ldc, M, N, K, scale); break;
-      case 2: gemv_bf16_kernel<2, R, TOut><<<blocks_for(N, 2), NT, 0, st>>>(a, lda, w, c, ldc, M, N, K, scale); break;
-      default: gemv_bf16_kernel<1, R, TOut><<<blocks_for(N, 1), NT, 0, st>>>(a, lda, w, c, ldc, M, N, K, scale);
+      case 4: gemv_bf16_kernel<4, R, TOut><<<blocks_for(N, 4), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, scale); break;
+      case 2: gemv_bf16_kernel<2, R, TOut><<<blocks_for(N, 2), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, scale); break;
+      default: gemv_bf16_kernel<1, R, TOut><<<blocks_for(N, 1), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, scale);
     }
   };
   by_rows(M, go);
@@ -244,5 +266,19 @@ void gemv_bf16(const bf16* a, int lda, const bf16* w, bf16* c, int ldc, int M, i
 }
 void gemv_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ldc, int M, int N, int K, hipStream_t st) {
   gemv_bf16_any(a, lda, w, c, ldc, M, N, K, st);
+}
+void gemv_mxfp8(const bf16* a, int lda, const uint8_t* codes, const uint8_t* scales, bf16* c, int ldc, int M, int N,
+                int K, hipStream_t st) {
+  if (M > MAXM || K % 512) throw std::runtime_error("gemv_mxfp8: M > 32 or K % 512");
+  const Mxfp8Weights wl{codes, scales};
+  by_rows(M, [&](auto r) {
+    constexpr int R = decltype(r)::value;
+    switch (cols_per_wave(N)) {
+      case 4: gemv_bf16_kernel<4, R, bf16, Mxfp8Weights><<<blocks_for(N, 4), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, 0.0f); break;
+      case 2: gemv_bf16_kernel<2, R, bf16, Mxfp8Weights><<<blocks_for(N, 2), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, 0.0f); break;
+      default: gemv_bf16_kernel<1, R, bf16, Mxfp8Weights><<<blocks_for(N, 1), NT, 0, st>>>(a, lda, wl, c, ldc, M, N, K, 0.0f);
+    }
+  });
+  UH_CHECK_LAUNCH();
 }
 }  // namespace unholy::kernels

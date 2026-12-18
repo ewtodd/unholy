@@ -81,6 +81,7 @@ struct Loader {
     uint16_t* w;
     rt::DeviceBuffer qs;
     int rows, cols;
+    rt::DeviceBuffer *codes = nullptr, *scales = nullptr;  // then packed to these (gemv_mxfp8's layout), if set
   };
   std::vector<Round> rounds;
   struct Repack {  // MXFP4 experts to the tile-major layout after the upload
@@ -129,8 +130,10 @@ struct Loader {
     UH_CHECK(hipStreamSynchronize(st));
     return b;
   }
-  // MXFP8 linears stacked row-wise: each bf16 master with its f32 qscale [rows][cols / 32], rounded after upload.
-  rt::DeviceBuffer mxfp8(const std::vector<std::pair<const TensorInfo*, const TensorInfo*>>& ws) {
+  // MXFP8 linears stacked row-wise: each bf16 master with its f32 qscale [rows][cols / 32], rounded after upload;
+  // codes / scales: also packed as e4m3 codes and scale exponents there (unless UNHOLY_NC_BF16_LINEARS=1).
+  rt::DeviceBuffer mxfp8(const std::vector<std::pair<const TensorInfo*, const TensorInfo*>>& ws,
+                         rt::DeviceBuffer* codes = nullptr, rt::DeviceBuffer* scales = nullptr) {
     std::vector<const TensorInfo*> w;
     size_t qbytes = 0;
     for (const auto& [t, s] : ws) {
@@ -142,7 +145,9 @@ struct Loader {
     }
     int rows = 0;
     rt::DeviceBuffer b = stack(w, &rows);
+    static const bool bf16_only = std::getenv("UNHOLY_NC_BF16_LINEARS") != nullptr;
     Round r{b.as<uint16_t>(), rt::DeviceBuffer(dev, qbytes), rows, int(ws.front().first->shape[1])};
+    if (!bf16_only && r.cols % 512 == 0) r.codes = codes, r.scales = scales;
     size_t off = 0;
     for (const auto& [t, s] : ws) {
       items.push_back({s, r.qs.as<uint8_t>() + off});
@@ -156,6 +161,19 @@ struct Loader {
     up.sync();
     items.clear();
     for (auto& r : rounds) k::nc_mxfp8_round_weight(r.w, r.qs.as<float>(), r.rows, r.cols, st);
+    rt::DeviceBuffer bad(dev, sizeof(unsigned));
+    UH_CHECK(hipMemsetAsync(bad.data(), 0, sizeof(unsigned), st));
+    for (auto& r : rounds) {
+      if (!r.codes) continue;
+      *r.codes = alloc(size_t(r.rows) * r.cols);
+      *r.scales = alloc(size_t(r.rows) * r.cols / 32);
+      k::nc_mxfp8_pack(r.w, r.qs.as<float>(), r.rows, r.cols, r.codes->as<uint8_t>(), r.scales->as<uint8_t>(),
+                       bad.as<unsigned>(), st);
+    }
+    unsigned nbad = 0;
+    UH_CHECK(hipMemcpyAsync(&nbad, bad.data(), sizeof nbad, hipMemcpyDeviceToHost, st));
+    UH_CHECK(hipStreamSynchronize(st));
+    if (nbad) throw std::runtime_error("NemoChonk: " + std::to_string(nbad) + " MXFP8 weights not exact as e4m3 codes");
     if (!repacks.empty()) {
       size_t tmp_bytes = 0;
       for (const auto& r : repacks) tmp_bytes = std::max(tmp_bytes, size_t(r.N) * r.K / 2 + size_t(r.N) * r.K / 32);
@@ -191,6 +209,14 @@ bool gemv_fits(int M, int K) { return M <= k::gemv_max_rows() && (K % 512 == 0 |
 void lin(const uint16_t* a, int lda, const uint16_t* w, uint16_t* c, int ldc, int M, int N, int K, hipStream_t st) {
   if (gemv_fits(M, K)) k::gemv_bf16(a, lda, w, c, ldc, M, N, K, st);
   else k::nc_gemm_bf16(a, lda, w, c, ldc, M, N, K, st);
+}
+// An MXFP8 linear: its fp8 copy for GEMV-sized steps (bit-identical to the bf16 GEMV, half the bytes), else bf16.
+void lin_mx(const uint16_t* a, int lda, const rt::DeviceBuffer& w, const rt::DeviceBuffer& codes,
+            const rt::DeviceBuffer& scales, uint16_t* c, int ldc, int M, int N, int K, hipStream_t st) {
+  if (codes.data() && gemv_fits(M, K) && K % 512 == 0)
+    k::gemv_mxfp8(a, lda, codes.as<uint8_t>(), scales.as<uint8_t>(), c, ldc, M, N, K, st);
+  else
+    lin(a, lda, w.as<uint16_t>(), c, ldc, M, N, K, st);
 }
 void lin_f32(const uint16_t* a, int lda, const uint16_t* w, float* c, int ldc, int M, int N, int K, hipStream_t st) {
   if (gemv_fits(M, K)) k::gemv_bf16_f32out(a, lda, w, c, ldc, M, N, K, st);
@@ -397,11 +423,12 @@ void NemoChonkModel::load(const Checkpoint& ck) {
       b.o_norm = ld.one(nm.at("attention.o_norm.weight"));
       b.wo = ld.one(nm.at("attention.wo.weight"));
     } else {
-      b.qkv = ld.mxfp8({nm.mx("attention.wq"), nm.mx("attention.wk"), nm.mx("attention.wv")});
-      b.attn_o = ld.mxfp8({nm.mx("attention.wo")});
+      b.qkv = ld.mxfp8({nm.mx("attention.wq"), nm.mx("attention.wk"), nm.mx("attention.wv")}, &b.qkv_fp8.codes,
+                       &b.qkv_fp8.scales);
+      b.attn_o = ld.mxfp8({nm.mx("attention.wo")}, &b.attn_o_fp8.codes, &b.attn_o_fp8.scales);
       b.q_in_w = ld.one(nm.at("attention.indexer.q_input_norm.weight"));
       b.q_in_b = ld.one(nm.at("attention.indexer.q_input_norm.bias"));
-      b.wq_b = ld.mxfp8({nm.mx("attention.indexer.wq_b")});
+      b.wq_b = ld.mxfp8({nm.mx("attention.indexer.wq_b")}, &b.wq_b_fp8.codes, &b.wq_b_fp8.scales);
       b.kw = ld.stack({&nm.at("attention.indexer.wk.weight"), &nm.at("attention.indexer.weights_proj.weight")});
       b.k_norm_w = ld.one(nm.at("attention.indexer.k_norm.weight"));
       b.k_norm_b = ld.one(nm.at("attention.indexer.k_norm.bias"));
@@ -411,8 +438,8 @@ void NemoChonkModel::load(const Checkpoint& ck) {
       b.ffn_norm = ld.one(nm.at("ffn_norm.weight"));
     }
     if (ffn == 1) {
-      b.w1 = ld.mxfp8({nm.mx("ffn.ffn.w1")});
-      b.w2 = ld.mxfp8({nm.mx("ffn.ffn.w2")});
+      b.w1 = ld.mxfp8({nm.mx("ffn.ffn.w1")}, &b.w1_fp8.codes, &b.w1_fp8.scales);
+      b.w2 = ld.mxfp8({nm.mx("ffn.ffn.w2")}, &b.w2_fp8.codes, &b.w2_fp8.scales);
     } else if (ffn == 2) {
       if (wide) {
         float r[3];
@@ -425,8 +452,8 @@ void NemoChonkModel::load(const Checkpoint& ck) {
       b.down = ld.one(nm.at("routed_expert_down_proj.weight"));
       b.routed_norm = ld.one(nm.at("routed_expert_norm.weight"));
       b.up = ld.one(nm.at("routed_expert_up_proj.weight"));
-      b.w1 = ld.mxfp8({nm.mx("shared_experts.w1")});
-      b.w2 = ld.mxfp8({nm.mx("shared_experts.w2")});
+      b.w1 = ld.mxfp8({nm.mx("shared_experts.w1")}, &b.w1_fp8.codes, &b.w1_fp8.scales);
+      b.w2 = ld.mxfp8({nm.mx("shared_experts.w2")}, &b.w2_fp8.codes, &b.w2_fp8.scales);
       // routed experts: [w1 codes E][w1 scales E][w2 codes E][w2 scales E]
       const size_t I = size_t(c_.moe_inter), Lt = size_t(c_.latent);
       const size_t w1c = I * Lt / 2, w1s = I * Lt / 32, w2c = Lt * I / 2, w2s = Lt * I / 32;
@@ -466,7 +493,8 @@ void NemoChonkModel::load(const Checkpoint& ck) {
   }
   if (g_.mtp_drafts > 0) {
     load_block(Names{ck, {"mtp_layers.0."}}, mtp_, true, 2, false);
-    mtp_linear_ = ld.mxfp8({{&ck.at("mtp_linear.weight"), &ck.at("mtp_linear.qscale_weight")}});
+    mtp_linear_ = ld.mxfp8({{&ck.at("mtp_linear.weight"), &ck.at("mtp_linear.qscale_weight")}},
+                           &mtp_linear_fp8_.codes, &mtp_linear_fp8_.scales);
     mtp_norm_ = ld.one(ck.at("mtp_norm.weight"));
     mtp_norm_e_ = ld.one(ck.at("mtp_norm_e.weight"));
     mtp_norm_h_ = ld.one(ck.at("mtp_norm_h.weight"));
@@ -844,7 +872,7 @@ void NemoChonkModel::mtp_rows(int M, int max_pos, const int32_t* ids, const int3
   k::rmsnorm(x, D, ptr<bf16>(mtp_norm_e_), cat, 2 * D, M, D, eps, st_);
   k::rmsnorm(h, D, ptr<bf16>(mtp_norm_h_), cat + D, 2 * D, M, D, eps, st_);
   k::nc_fq32(cat, 2 * D, cat, 2 * D, M, 2 * D, st_);
-  lin(cat, 2 * D, ptr<bf16>(mtp_linear_), x, D, M, D, 2 * D, st_);
+  lin_mx(cat, 2 * D, mtp_linear_, mtp_linear_fp8_.codes, mtp_linear_fp8_.scales, x, D, M, D, 2 * D, st_);
   // the block: pre-norm sparse MQA, then the latent MoE (routed on the block input, shared on the post-attention norm)
   k::rmsnorm(x, D, ptr<bf16>(mtp_.attn_norm), ptr<bf16>(xn_), D, M, D, eps, st_);
   k::nc_fq32(ptr<bf16>(xn_), D, ptr<bf16>(xq_), D, M, D, st_);
@@ -976,7 +1004,7 @@ void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcB
 void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, const kernels::NcPaged& ix, bool bf16_kv,
                                 int T, int max_pos, const int32_t* rslot, const int32_t* rpos, bool fq8_kv) {
   const int D = c_.dim, Q = c_.attn_qkv(), KW = c_.idx_dim + c_.idx_heads;
-  lin(ptr<bf16>(xq_), D, ptr<bf16>(b.qkv), ptr<bf16>(qkv_), Q, T, Q, D, st_);
+  lin_mx(ptr<bf16>(xq_), D, b.qkv, b.qkv_fp8.codes, b.qkv_fp8.scales, ptr<bf16>(qkv_), Q, T, Q, D, st_);
   const int koff = c_.heads * c_.head_dim, voff = koff + c_.head_dim;
   k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, rslot, rpos, kv, T, st_, bf16_kv, fq8_kv);
   // indexer keys (every row), queries and selection (rows past the top-k only)
@@ -988,7 +1016,7 @@ void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, cons
                     st_);
     k::nc_fq32(ptr<bf16>(ln_), D, ptr<bf16>(ln_), D, T, D, st_);
     const int QI = c_.idx_heads * c_.idx_dim;
-    lin(ptr<bf16>(ln_), D, ptr<bf16>(b.wq_b), ptr<bf16>(qi_), QI, T, QI, D, st_);
+    lin_mx(ptr<bf16>(ln_), D, b.wq_b, b.wq_b_fp8.codes, b.wq_b_fp8.scales, ptr<bf16>(qi_), QI, T, QI, D, st_);
     const int H = c_.idx_heads, K = c_.idx_topk;
     k::nc_idx_q(ptr<bf16>(qi_), ptr<bf16>(kwo_), KW, ptr<float>(qf_), ptr<float>(wf_), T, H, st_);
     // scores [rows][ld] for as many rows at a time as the buffer holds (ld: the step's keys, rounded up)
@@ -1005,14 +1033,14 @@ void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, cons
                     ptr<float>(apart_), bf16_kv);
   const int AO = c_.heads * c_.head_dim;
   k::nc_fq32(ptr<bf16>(ao_), AO, ptr<bf16>(ao_), AO, T, AO, st_);
-  lin(ptr<bf16>(ao_), AO, ptr<bf16>(b.attn_o), ptr<bf16>(y_), D, T, D, AO, st_);
+  lin_mx(ptr<bf16>(ao_), AO, b.attn_o, b.attn_o_fp8.codes, b.attn_o_fp8.scales, ptr<bf16>(y_), D, T, D, AO, st_);
 }
 
 void NemoChonkModel::dense_mlp(const Block& b, int T) {
   const int D = c_.dim, I = c_.inter;
-  lin(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(dh_), I, T, I, D, st_);
+  lin_mx(ptr<bf16>(fq_), D, b.w1, b.w1_fp8.codes, b.w1_fp8.scales, ptr<bf16>(dh_), I, T, I, D, st_);
   k::nc_relu2(ptr<bf16>(dh_), I, T, I, c_.clamp, false, true, st_);
-  lin(ptr<bf16>(dh_), I, ptr<bf16>(b.w2), ptr<bf16>(y_), D, T, D, I, st_);
+  lin_mx(ptr<bf16>(dh_), I, b.w2, b.w2_fp8.codes, b.w2_fp8.scales, ptr<bf16>(y_), D, T, D, I, st_);
 }
 
 void NemoChonkModel::moe(const Block& b, int T) {
@@ -1051,9 +1079,9 @@ void NemoChonkModel::moe(const Block& b, int T) {
   k::rmsnorm(ptr<bf16>(racc_), Lt, ptr<bf16>(b.routed_norm), ptr<bf16>(rn_), Lt, T, Lt, c_.eps, st_);
   lin(ptr<bf16>(rn_), Lt, ptr<bf16>(b.up), ptr<bf16>(routed_), D, T, D, Lt, st_);
   // shared expert on the ffn read
-  lin(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(sh_), I, T, I, D, st_);
+  lin_mx(ptr<bf16>(fq_), D, b.w1, b.w1_fp8.codes, b.w1_fp8.scales, ptr<bf16>(sh_), I, T, I, D, st_);
   k::nc_relu2(ptr<bf16>(sh_), I, T, I, c_.clamp, false, true, st_);
-  lin(ptr<bf16>(sh_), I, ptr<bf16>(b.w2), ptr<bf16>(shared_), D, T, D, I, st_);
+  lin_mx(ptr<bf16>(sh_), I, b.w2, b.w2_fp8.codes, b.w2_fp8.scales, ptr<bf16>(shared_), D, T, D, I, st_);
 }
 
 }  // namespace unholy::engine

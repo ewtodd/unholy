@@ -87,6 +87,9 @@ class NemoChonkModel : public StepModel {
   struct Conn {  // a wide-residual connection's factors (host fp32, computed at load)
     float read[3] = {}, write[3] = {}, ret[3] = {};
   };
+  struct Fp8Linear {
+    rt::DeviceBuffer codes, scales;
+  };
   struct Block {
     Conn attn, ffn;
     float shortcut_read[3] = {};
@@ -97,6 +100,9 @@ class NemoChonkModel : public StepModel {
     rt::DeviceBuffer qkv, attn_o, q_in_w, q_in_b, wq_b, kw, k_norm_w, k_norm_b;
     // dense MLP / shared expert (MXFP8 rounded, bf16)
     rt::DeviceBuffer w1, w2;
+    // the MXFP8 linears again as e4m3 codes + scale exponents, for the decode GEMVs (half the bytes, the same values;
+    // empty with UNHOLY_NC_BF16_LINEARS=1); the prefill GEMMs read the bf16 copies
+    Fp8Linear qkv_fp8, attn_o_fp8, wq_b_fp8, w1_fp8, w2_fp8;
     // MoE
     rt::DeviceBuffer gate, router_bias, down, routed_norm, up;
     rt::DeviceBuffer experts;  // [w1 codes | w1 scales | w2 codes | w2 scales] x E, tile-major
@@ -131,6 +137,7 @@ class NemoChonkModel : public StepModel {
   std::vector<Block> blocks_;
   Block mtp_;  // the MTP layer: sparse MQA + latent MoE on a plain residual
   rt::DeviceBuffer mtp_linear_, mtp_norm_, mtp_norm_e_, mtp_norm_h_;
+  Fp8Linear mtp_linear_fp8_;
   rt::DeviceBuffer mtp_kv_, mtp_idx_;  // its caches (bf16 K / V rows, fp8 indexer keys)
   std::vector<rt::DeviceBuffer> conv_bak_, gdp_bak_;  // verify chunks' per-row states, per GDP layer
   rt::DeviceBuffer hall_;  // final-normed hidden states of the step's rows

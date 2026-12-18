@@ -2096,3 +2096,26 @@ Results, 4096-token steps: at 405k 18.5 -> 3.34 s (221 -> 1226 tok/s), at 127k ~
 -> 57.7 ms (54.6 at 32k). Drafted at 128k: 84 ms a step with four rows and three draft passes, the continuation equal
 to the plain one. Not done: several workgroups per row for decode's few rows (the retired engines' topk_bf16_batch did:
 0.19 ms x 8 layers is ~1.5 ms of a step); the scores written and read back once more than a fused kernel would.
+
+## 2026-12-18 — NemoChonk's MXFP8 linears in fp8 for decode
+
+The attention, shared-expert, dense-MLP, indexer-query and MTP linears are MXFP8 in the reference: bf16 masters rounded
+at load to e4m3 x a power-of-two scale per 32, and stored as those bf16 values, 2.6 GB of the ~9.4 a decode token reads
+(the bf16 GEMVs ran at ~198 GB/s, the memory's practical ~212: decode is bytes). Now each is also packed after the
+rounding (nc_mxfp8_pack) as e4m3 codes [N][K] and the scales' f32 exponent bytes [N][K / 32]; loading refuses to go on
+if any code x scale is not exactly its bf16 weight. kernels::gemv_mxfp8 is gemv_bf16 with another weight loader
+(bf16_cols takes the loader as a template parameter: Bf16Weights, Mxfp8Weights): a lane's 16 weights of a 512-step lie
+in one 32-block, so one 16-byte load of codes and one scale byte, decoded by e4m3x4_scaled to exactly the f32 values
+gemv_bf16 reads, then the same FMA chain and wave sum. Outputs bit-identical (unholy-nc-mxfp8-test, every MXFP8 shape
+at 1 / 2 / 4 / 8 rows; the oracle comparison at code4096 identical to the digit; drafts accepted in the same pattern).
+Prefill keeps the bf16 copies (its GEMMs are compute-bound; +1.3 GB, 59.2 GB of weights). UNHOLY_NC_BF16_LINEARS=1
+loads without the fp8 copies.
+
+GEMVs, one row from DRAM: dense w1 345 -> 185 us, w2 482 -> 261 (two columns a wave: slower at 1 row, faster for w2
+at 4-8 rows, 1.28x -> 1.60x; four: much slower; one stays). Decode at 32k: 54.2 -> 48.4 ms plain (18.4 -> 20.7
+tok/s); drafted 35.6 -> 38.8 tok/s at the same 2.91 tokens a step.
+
+A drafted step (tools/box/kernel-steps.py on a trace of --spec 64 at 32k, before this change): 83 ms against 56.5
+plain: +14.5 ms in the bf16 GEMVs (~5 the three draft passes, ~9 the four rows: 198 -> ~160 GB/s), +9.2 in the routed
+experts (four rows' distinct experts), ~2 in attention and the rest.
+

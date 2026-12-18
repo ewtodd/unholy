@@ -221,6 +221,21 @@ __global__ void mxfp8_round_kernel(bf16* w, const float* qs, int rows, int cols)
   w[i] = f32_to_bf16(e4m3_to_f32(f32_to_e4m3(v)) * s);
 }
 
+// The rounded weights (mxfp8_round_kernel) as e4m3 codes and their scales' f32 exponent bytes; bad counts the weights
+// whose code x scale is not exactly the bf16 weight and the scales that are not normal powers of two.
+__global__ void mxfp8_pack_kernel(const bf16* w, const float* qs, int rows, int cols, uint8_t* codes, uint8_t* scales,
+                                  unsigned* bad) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= size_t(rows) * cols) return;
+  const size_t r = i / cols, c = i % cols;
+  const float s = qs[r * (cols / 32) + c / 32], v = bf16_to_f32(w[i]);
+  const uint32_t sb = __float_as_uint(s), e = sb >> 23;
+  const uint8_t code = f32_to_e4m3(fminf(fmaxf(v / s, -448.0f), 448.0f));
+  codes[i] = code;
+  if (c % 32 == 0) scales[i / 32] = uint8_t(e);
+  if ((sb & 0x807fffffu) != 0 || e == 0 || e == 255 || e4m3_to_f32(code) * s != v) atomicAdd(bad, 1u);
+}
+
 __global__ void relu2_kernel(bf16* x, int ld, int rows, int nb, float clamp, bool moe, bool fq) {
   const size_t wid = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (wid >= size_t(rows) * nb) return;
@@ -1823,6 +1838,13 @@ void nc_fq32(const bf16* x, int ld, bf16* out, int ldo, int rows, int cols, hipS
 void nc_mxfp8_round_weight(bf16* w, const float* qs, int rows, int cols, hipStream_t st) {
   if (cols % 32) throw std::runtime_error("nc_mxfp8_round_weight: cols % 32");
   mxfp8_round_kernel<<<cdiv(size_t(rows) * cols, 256), 256, 0, st>>>(w, qs, rows, cols);
+  UH_CHECK_LAUNCH();
+}
+
+void nc_mxfp8_pack(const bf16* w, const float* qs, int rows, int cols, uint8_t* codes, uint8_t* scales, unsigned* bad,
+                   hipStream_t st) {
+  if (cols % 512) throw std::runtime_error("nc_mxfp8_pack: cols % 512");
+  mxfp8_pack_kernel<<<cdiv(size_t(rows) * cols, 256), 256, 0, st>>>(w, qs, rows, cols, codes, scales, bad);
   UH_CHECK_LAUNCH();
 }
 
