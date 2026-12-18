@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 namespace unholy::vision {
@@ -759,6 +761,462 @@ std::vector<Hy4ImageInput> hy4_expand_images(std::vector<int32_t>& ids, int32_t 
     in.cols = in.patches.grid_w / cfg.merge + 1;  // one newline slot per merged row
     in.tokens = in.rows * in.cols;
     expanded.insert(expanded.end(), size_t(in.tokens), pad_token);
+    out.push_back(std::move(in));
+  }
+  ids = std::move(expanded);
+  return out;
+}
+
+}  // namespace unholy::vision
+
+// ---- NemoChonk Nano ----------------------------------------------------------------------------------------------
+
+namespace unholy::vision {
+
+namespace {
+
+// Orientation (TIFF tag 0x0112 in IFD0) of an EXIF block (with or without its "Exif\0\0" prefix), 0 when absent.
+int exif_orientation(std::span<const uint8_t> e) {
+  if (e.size() >= 6 && std::memcmp(e.data(), "Exif\0\0", 6) == 0) e = e.subspan(6);
+  if (e.size() < 8) return 0;
+  const bool le = e[0] == 'I' && e[1] == 'I';
+  if (!le && !(e[0] == 'M' && e[1] == 'M')) return 0;
+  const auto u16 = [&](size_t o) -> uint32_t {
+    return o + 2 > e.size() ? 0u : le ? uint32_t(e[o] | e[o + 1] << 8) : uint32_t(e[o] << 8 | e[o + 1]);
+  };
+  const auto u32 = [&](size_t o) -> uint32_t {
+    return o + 4 > e.size() ? 0u : le ? (u16(o) | u16(o + 2) << 16) : (u16(o) << 16 | u16(o + 2));
+  };
+  const size_t ifd = u32(4);
+  if (ifd + 2 > e.size()) return 0;
+  const uint32_t n = u16(ifd);
+  for (uint32_t i = 0; i < n; ++i) {
+    const size_t at = ifd + 2 + size_t(i) * 12;
+    if (at + 12 > e.size()) break;
+    if (u16(at) != 0x0112) continue;
+    const uint32_t type = u16(at + 2);
+    if (type == 3) return int(u16(at + 8));  // SHORT, inline
+    if (type == 4) return int(u32(at + 8));  // LONG
+    return 0;
+  }
+  return 0;
+}
+
+// Pillow's XMP fallback: tiff:Orientation(="|>)([0-9]).
+int xmp_orientation(std::string_view x) {
+  for (size_t p = x.find("tiff:Orientation"); p != std::string_view::npos; p = x.find("tiff:Orientation", p + 1)) {
+    size_t q = p + 16;
+    if (q < x.size() && x[q] == '>') ++q;
+    else if (q + 1 < x.size() && x[q] == '=' && x[q + 1] == '"') q += 2;
+    else continue;
+    if (q < x.size() && x[q] >= '0' && x[q] <= '9') return x[q] - '0';
+  }
+  return 0;
+}
+
+// The orientation Pillow's getexif() reports for these bytes (1 when none).
+int image_orientation(std::span<const uint8_t> b) {
+  std::span<const uint8_t> exif;
+  std::string_view xmp, png_xmp;
+  bool have_exif = false;
+  if (b.size() >= 4 && b[0] == 0xff && b[1] == 0xd8) {  // JPEG: APPn segments up to SOS
+    size_t p = 2;
+    while (p + 4 <= b.size()) {
+      if (b[p] != 0xff) break;
+      const uint8_t m = b[p + 1];
+      if (m == 0xff) { ++p; continue; }
+      if (m == 0xd8 || m == 0x01 || (m >= 0xd0 && m <= 0xd7)) { p += 2; continue; }
+      if (m == 0xda || m == 0xd9) break;
+      const size_t len = size_t(b[p + 2]) << 8 | b[p + 3];
+      if (len < 2 || p + 2 + len > b.size()) break;
+      const std::span<const uint8_t> s = b.subspan(p + 4, len - 2);
+      if (m == 0xe1) {
+        static constexpr char kXmp[] = "http://ns.adobe.com/xap/1.0/";
+        if (s.size() >= 6 && std::memcmp(s.data(), "Exif\0\0", 6) == 0) {
+          if (!have_exif) exif = s, have_exif = true;
+        } else if (s.size() >= sizeof(kXmp) && std::memcmp(s.data(), kXmp, sizeof(kXmp)) == 0) {
+          xmp = std::string_view(reinterpret_cast<const char*>(s.data()) + sizeof(kXmp), s.size() - sizeof(kXmp));
+        }
+      }
+      p += 2 + len;
+    }
+  } else if (b.size() >= 8 && std::memcmp(b.data(), "\x89PNG\r\n\x1a\n", 8) == 0) {  // PNG chunks
+    size_t p = 8;
+    while (p + 12 <= b.size()) {
+      const size_t len = size_t(b[p]) << 24 | size_t(b[p + 1]) << 16 | size_t(b[p + 2]) << 8 | b[p + 3];
+      if (p + 12 + len > b.size()) break;
+      const std::string_view type(reinterpret_cast<const char*>(b.data()) + p + 4, 4);
+      const std::span<const uint8_t> s = b.subspan(p + 8, len);
+      if (type == "eXIf") exif = s, have_exif = true;
+      else if (type == "iTXt") {  // keyword \0 flag method lang \0 translated \0 text (uncompressed only)
+        const std::string_view t(reinterpret_cast<const char*>(s.data()), s.size());
+        const size_t k = t.find('\0');
+        if (k != std::string_view::npos && t.substr(0, k) == "XML:com.adobe.xmp" && k + 2 < t.size() && t[k + 1] == 0) {
+          const size_t l = t.find('\0', k + 3), tr = l == std::string_view::npos ? l : t.find('\0', l + 1);
+          if (tr != std::string_view::npos) png_xmp = t.substr(tr + 1);
+        }
+      }
+      if (type == "IEND") break;
+      p += 12 + len;
+    }
+  } else if (b.size() >= 12 && std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data() + 8, "WEBP", 4) == 0) {
+    size_t p = 12;
+    while (p + 8 <= b.size()) {
+      const size_t len = size_t(b[p + 4]) | size_t(b[p + 5]) << 8 | size_t(b[p + 6]) << 16 | size_t(b[p + 7]) << 24;
+      if (p + 8 + len > b.size()) break;
+      const std::string_view type(reinterpret_cast<const char*>(b.data()) + p, 4);
+      const std::span<const uint8_t> s = b.subspan(p + 8, len);
+      if (type == "EXIF") exif = s, have_exif = true;
+      else if (type == "XMP ") xmp = std::string_view(reinterpret_cast<const char*>(s.data()), s.size());
+      p += 8 + len + (len & 1);
+    }
+  }
+  int o = have_exif ? exif_orientation(exif) : 0;
+  if (o == 0) o = !png_xmp.empty() ? xmp_orientation(png_xmp) : !xmp.empty() ? xmp_orientation(xmp) : 0;
+  return o == 0 ? 1 : o;
+}
+
+// 8-bit RGBA, rows top to bottom; `alpha`: the image carries transparency in PIL's sense.
+struct RgbaImage {
+  int w = 0, h = 0;
+  std::vector<uint8_t> px;  // [h][w][4]
+  bool alpha = false;
+};
+
+RgbaImage rgba_of(const RgbImage& in) {
+  RgbaImage o{in.w, in.h, std::vector<uint8_t>(size_t(in.w) * in.h * 4), false};
+  for (size_t i = 0; i < size_t(in.w) * in.h; ++i) {
+    std::memcpy(&o.px[i * 4], &in.px[i * 3], 3);
+    o.px[i * 4 + 3] = 255;
+  }
+  return o;
+}
+
+// PNG with its transparency: alpha channels kept (16-bit: the high byte), palette / grey / RGB tRNS expanded to alpha
+// (as PIL's convert("RGBA") of a P / L / RGB image with "transparency"). 16-bit grey without alpha keeps
+// decode_png's I;16 clip.
+RgbaImage decode_png_rgba(std::span<const uint8_t> b) {
+  png_structp p = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  if (!p) throw ImageError("png: cannot initialise the decoder");
+  png_infop info = png_create_info_struct(p);
+  RgbaImage img;
+  PngRead src{b, 0};
+  std::vector<uint8_t> rows;
+  if (setjmp(png_jmpbuf(p))) {
+    png_destroy_read_struct(&p, &info, nullptr);
+    throw ImageError("png: corrupt image");
+  }
+  png_set_read_fn(p, &src, [](png_structp ps, png_bytep out, png_size_t n) {
+    auto* s = static_cast<PngRead*>(png_get_io_ptr(ps));
+    if (s->off + n > s->b.size()) png_error(ps, "truncated");
+    std::memcpy(out, s->b.data() + s->off, n);
+    s->off += n;
+  });
+  png_read_info(p, info);
+  const int ct = png_get_color_type(p, info), depth = png_get_bit_depth(p, info);
+  const bool trns = png_get_valid(p, info, PNG_INFO_tRNS) != 0;
+  img.w = int(png_get_image_width(p, info));
+  img.h = int(png_get_image_height(p, info));
+  img.alpha = (ct & PNG_COLOR_MASK_ALPHA) != 0 || trns;
+  if (!img.alpha) {
+    png_destroy_read_struct(&p, &info, nullptr);
+    return rgba_of(decode_png(b));
+  }
+  if (depth == 16) png_set_strip_16(p);
+  if (ct == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(p);
+  if ((ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA) && depth < 8) png_set_expand_gray_1_2_4_to_8(p);
+  if (trns) png_set_tRNS_to_alpha(p);
+  if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(p);
+  png_set_interlace_handling(p);
+  png_read_update_info(p, info);
+  const size_t stride = png_get_rowbytes(p, info);
+  if (png_get_channels(p, info) != 4) {
+    png_destroy_read_struct(&p, &info, nullptr);
+    throw ImageError("png: unexpected channel layout");
+  }
+  rows.resize(stride * size_t(img.h));
+  std::vector<png_bytep> ptrs(size_t(img.h));
+  for (int y = 0; y < img.h; ++y) ptrs[size_t(y)] = rows.data() + size_t(y) * stride;
+  png_read_image(p, ptrs.data());
+  png_read_end(p, nullptr);
+  png_destroy_read_struct(&p, &info, nullptr);
+  img.px.resize(size_t(img.w) * img.h * 4);
+  for (int y = 0; y < img.h; ++y)
+    std::memcpy(&img.px[size_t(y) * img.w * 4], rows.data() + size_t(y) * stride, size_t(img.w) * 4);
+  return img;
+}
+
+RgbaImage decode_webp_rgba(std::span<const uint8_t> b) {
+  WebPBitstreamFeatures f;
+  if (WebPGetFeatures(b.data(), b.size(), &f) != VP8_STATUS_OK) throw ImageError("webp: cannot decode");
+  int w = 0, h = 0;
+  uint8_t* rgba = WebPDecodeRGBA(b.data(), b.size(), &w, &h);
+  if (!rgba) throw ImageError("webp: cannot decode");
+  RgbaImage img{w, h, std::vector<uint8_t>(rgba, rgba + size_t(w) * h * 4), f.has_alpha != 0};
+  WebPFree(rgba);
+  return img;
+}
+
+// Image.transpose for Pillow's exif_transpose methods.
+RgbaImage orient(const RgbaImage& in, int o) {
+  if (o < 2 || o > 8) return in;
+  const bool swap = o >= 5;
+  RgbaImage out{swap ? in.h : in.w, swap ? in.w : in.h, std::vector<uint8_t>(in.px.size()), in.alpha};
+  for (int y = 0; y < out.h; ++y)
+    for (int x = 0; x < out.w; ++x) {
+      int sx = x, sy = y;
+      switch (o) {
+        case 2: sx = in.w - 1 - x; break;                       // FLIP_LEFT_RIGHT
+        case 3: sx = in.w - 1 - x, sy = in.h - 1 - y; break;    // ROTATE_180
+        case 4: sy = in.h - 1 - y; break;                       // FLIP_TOP_BOTTOM
+        case 5: sx = y, sy = x; break;                          // TRANSPOSE
+        case 6: sx = y, sy = in.h - 1 - x; break;               // ROTATE_270 (90 clockwise)
+        case 7: sx = in.w - 1 - y, sy = in.h - 1 - x; break;    // TRANSVERSE
+        case 8: sx = in.w - 1 - y, sy = x; break;               // ROTATE_90 (counter-clockwise)
+      }
+      std::memcpy(&out.px[(size_t(y) * out.w + x) * 4], &in.px[(size_t(sy) * in.w + sx) * 4], 4);
+    }
+  return out;
+}
+
+}  // namespace
+
+RgbImage decode_image_oriented(std::span<const uint8_t> b) {
+  RgbaImage im;
+  if (b.size() >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) im = rgba_of(decode_jpeg(b));
+  else if (b.size() >= 8 && std::memcmp(b.data(), "\x89PNG\r\n\x1a\n", 8) == 0) im = decode_png_rgba(b);
+  else if (b.size() >= 12 && std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data() + 8, "WEBP", 4) == 0)
+    im = decode_webp_rgba(b);
+  else throw ImageError("unsupported image format (JPEG, PNG and WebP are)");
+  im = orient(im, image_orientation(b));
+  RgbImage out{im.w, im.h, std::vector<uint8_t>(size_t(im.w) * im.h * 3)};
+  for (size_t i = 0; i < size_t(im.w) * im.h; ++i)
+    for (int c = 0; c < 3; ++c) {
+      const uint32_t v = im.px[i * 4 + size_t(c)];
+      if (!im.alpha) {
+        out.px[i * 3 + size_t(c)] = uint8_t(v);
+        continue;
+      }
+      const uint32_t a = im.px[i * 4 + 3], t = 255u * (255u - a) + v * a + 128u;  // BLEND(a, 255, v): DIV255
+      out.px[i * 3 + size_t(c)] = uint8_t(((t >> 8) + t) >> 8);
+    }
+  return out;
+}
+
+std::vector<float> resize_area_cv(const std::vector<float>& in, int sw, int sh, int dw, int dh) {
+#pragma clang fp contract(off)
+  constexpr int cn = 3;
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || in.size() != size_t(sw) * sh * cn)
+    throw ImageError("resize: bad sizes");
+  if (dw == sw && dh == sh) return in;
+  std::vector<float> out(size_t(dw) * dh * cn, 0.0f);
+  const double inv_x = double(dw) / sw, inv_y = double(dh) / sh;
+  const double scale_x = 1. / inv_x, scale_y = 1. / inv_y;
+  const int ix = int(std::nearbyint(scale_x)), iy = int(std::nearbyint(scale_y));
+  const bool fast = std::abs(scale_x - ix) < DBL_EPSILON && std::abs(scale_y - iy) < DBL_EPSILON;
+  const size_t sstep = size_t(sw) * cn, dstep = size_t(dw) * cn;
+  if (scale_x >= 1 && scale_y >= 1 && fast) {  // resizeAreaFast_<float> (no vector path for 3 channels)
+    const int area = ix * iy;
+    const float scale = 1.f / float(area);
+    std::vector<size_t> ofs(static_cast<size_t>(area));
+    for (int sy = 0, k = 0; sy < iy; ++sy)
+      for (int sx = 0; sx < ix; ++sx) ofs[size_t(k++)] = size_t(sy) * sstep + size_t(sx) * cn;
+    const int dwidth1 = (sw / ix) * cn, width = dw * cn;
+    for (int dy = 0; dy < dh; ++dy) {
+      float* D = &out[size_t(dy) * dstep];
+      const int sy0 = dy * iy;
+      if (sy0 >= sh) continue;  // zeros
+      const int w = sy0 + iy <= sh ? dwidth1 : 0;
+      int dx = 0;
+      for (; dx < w; ++dx) {
+        const float* S = &in[size_t(sy0) * sstep + size_t(ix) * size_t(dx - dx % cn) + size_t(dx % cn)];
+        float sum = 0;
+        int k = 0;
+        for (; k <= area - 4; k += 4) sum += S[ofs[size_t(k)]] + S[ofs[size_t(k) + 1]] + S[ofs[size_t(k) + 2]] + S[ofs[size_t(k) + 3]];
+        for (; k < area; ++k) sum += S[ofs[size_t(k)]];
+        D[dx] = sum * scale;
+      }
+      for (; dx < width; ++dx) {
+        float sum = 0;
+        int count = 0;
+        const int sx0 = ix * (dx - dx % cn) + dx % cn;
+        for (int sy = 0; sy < iy && sy0 + sy < sh; ++sy) {
+          const float* S = &in[size_t(sy0 + sy) * sstep + size_t(sx0)];
+          for (int sx = 0; sx < ix * cn && sx0 + sx < sw * cn; sx += cn) sum += S[sx], ++count;
+        }
+        D[dx] = sum / float(count);
+      }
+    }
+    return out;
+  }
+  if (scale_x >= 1 && scale_y >= 1) {  // resizeArea_<float, float> with computeResizeAreaTab's weights
+    struct Tab {
+      int si, di;
+      float alpha;
+    };
+    const auto tab_of = [](int ssize, int dsize, int c, double scale) {
+      std::vector<Tab> t;
+      for (int dx = 0; dx < dsize; ++dx) {
+        const double fsx1 = dx * scale, fsx2 = fsx1 + scale, cell = std::min(scale, ssize - fsx1);
+        int sx1 = int(std::ceil(fsx1)), sx2 = int(std::floor(fsx2));
+        sx2 = std::min(sx2, ssize - 1);
+        sx1 = std::min(sx1, sx2);
+        if (sx1 - fsx1 > 1e-3) t.push_back({(sx1 - 1) * c, dx * c, float((sx1 - fsx1) / cell)});
+        for (int sx = sx1; sx < sx2; ++sx) t.push_back({sx * c, dx * c, float(1.0 / cell)});
+        if (fsx2 - sx2 > 1e-3) t.push_back({sx2 * c, dx * c, float(std::min(std::min(fsx2 - sx2, 1.), cell) / cell)});
+      }
+      return t;
+    };
+    const std::vector<Tab> xt = tab_of(sw, dw, cn, scale_x), yt = tab_of(sh, dh, 1, scale_y);
+    std::vector<float> buf(dstep), sum(dstep);
+    int cur = -1;
+    for (const Tab& y : yt) {
+      const float* S = &in[size_t(y.si) * sstep];
+      std::fill(buf.begin(), buf.end(), 0.0f);
+      for (const Tab& x : xt) {
+        const float t0 = buf[size_t(x.di)] + S[x.si] * x.alpha;
+        const float t1 = buf[size_t(x.di) + 1] + S[x.si + 1] * x.alpha;
+        const float t2 = buf[size_t(x.di) + 2] + S[x.si + 2] * x.alpha;
+        buf[size_t(x.di)] = t0, buf[size_t(x.di) + 1] = t1, buf[size_t(x.di) + 2] = t2;
+      }
+      if (y.di != cur) {
+        if (cur >= 0) std::copy(sum.begin(), sum.end(), out.begin() + std::ptrdiff_t(size_t(cur) * dstep));
+        for (size_t i = 0; i < dstep; ++i) sum[i] = y.alpha * buf[i];
+        cur = y.di;
+      } else {
+        for (size_t i = 0; i < dstep; ++i) sum[i] += y.alpha * buf[i];
+      }
+    }
+    if (cur >= 0) std::copy(sum.begin(), sum.end(), out.begin() + std::ptrdiff_t(size_t(cur) * dstep));
+    return out;
+  }
+  // The area-mode bilinear (cv::hal::resize, interpolation INTER_AREA with a side growing).
+  std::vector<int> xofs(static_cast<size_t>(dw)), yofs(static_cast<size_t>(dh));
+  std::vector<float> ax(static_cast<size_t>(dw) * 2), by(static_cast<size_t>(dh) * 2);
+  int xmax = dw;
+  for (int dx = 0; dx < dw; ++dx) {
+    int sx = int(std::floor(dx * scale_x));
+    float fx = float((dx + 1) - (sx + 1) * inv_x);
+    fx = fx <= 0 ? 0.f : fx - std::floor(fx);
+    if (sx + 1 >= sw) {
+      xmax = std::min(xmax, dx);
+      if (sx >= sw - 1) fx = 0, sx = sw - 1;
+    }
+    xofs[size_t(dx)] = sx;
+    ax[size_t(dx) * 2] = 1.f - fx;
+    ax[size_t(dx) * 2 + 1] = fx;
+  }
+  for (int dy = 0; dy < dh; ++dy) {
+    const int sy = int(std::floor(dy * scale_y));
+    float fy = float((dy + 1) - (sy + 1) * inv_y);
+    fy = fy <= 0 ? 0.f : fy - std::floor(fy);
+    yofs[size_t(dy)] = sy;
+    by[size_t(dy) * 2] = 1.f - fy;
+    by[size_t(dy) * 2 + 1] = fy;
+  }
+  const auto hrow = [&](int sy, std::vector<float>& d) {  // HResizeLinear<float>
+    const float* S = &in[size_t(sy) * sstep];
+    for (int dx = 0; dx < dw; ++dx)
+      for (int c = 0; c < cn; ++c) {
+        const size_t e = size_t(dx) * cn + size_t(c), s = size_t(xofs[size_t(dx)]) * cn + size_t(c);
+        d[e] = dx < xmax ? S[s] * ax[size_t(dx) * 2] + S[s + cn] * ax[size_t(dx) * 2 + 1] : S[s];
+      }
+  };
+  std::vector<float> r0(dstep), r1(dstep);
+  int have0 = -1, have1 = -1;
+  for (int dy = 0; dy < dh; ++dy) {
+    const int s0 = std::clamp(yofs[size_t(dy)], 0, sh - 1), s1 = std::clamp(yofs[size_t(dy)] + 1, 0, sh - 1);
+    if (have0 != s0) {
+      if (have1 == s0) r0 = r1;
+      else hrow(s0, r0);
+      have0 = s0;
+    }
+    if (have1 != s1) {
+      hrow(s1, r1);
+      have1 = s1;
+    }
+    const float b0 = by[size_t(dy) * 2], b1 = by[size_t(dy) * 2 + 1];
+    float* D = &out[size_t(dy) * dstep];
+    for (size_t x = 0; x < dstep; ++x) D[x] = r0[x] * b0 + r1[x] * b1;
+  }
+  return out;
+}
+
+NemoChonkPixels nemochonk_preprocess(const RgbImage& img, const NemoChonkVisionConfig& cfg) {
+#pragma clang fp contract(off)
+  if (img.w <= 0 || img.h <= 0) throw ImageError("empty image");
+  double w = img.w, h = img.h;
+  const double ratio = std::max(h / cfg.max_size, w / cfg.max_size);
+  if (ratio > 1) {
+    w = std::max(std::nearbyint(w / ratio), 1.0);
+    h = std::max(std::nearbyint(h / ratio), 1.0);
+  }
+  const int cell = cfg.patch * cfg.merge;
+  NemoChonkPixels o;
+  o.w_tokens = (int(w) - 1) / cell + 1;
+  o.h_tokens = (int(h) - 1) / cell + 1;
+  o.width = o.w_tokens * cell;
+  o.height = o.h_tokens * cell;
+  o.grid_w = o.width / cfg.patch;
+  o.grid_h = o.height / cfg.patch;
+  std::vector<float> f(img.px.size());
+  for (size_t i = 0; i < f.size(); ++i) f[i] = float(img.px[i]);
+  const std::vector<float> r = resize_area_cv(f, img.w, img.h, o.width, o.height);
+  static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  static constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  const size_t plane = size_t(o.width) * o.height;
+  o.pixels.resize(plane * 3);
+  for (size_t i = 0; i < plane; ++i)
+    for (int c = 0; c < 3; ++c) {
+      float v = r[i * 3 + size_t(c)] / 255.0f;
+      v -= kMean[c];
+      v /= kStd[c];
+      o.pixels[size_t(c) * plane + i] = v;
+    }
+  const int P = cfg.patch;
+  o.patches.resize(size_t(o.grid_h) * o.grid_w * 3 * P * P);
+  for (int gy = 0; gy < o.grid_h; ++gy)
+    for (int gx = 0; gx < o.grid_w; ++gx) {
+      uint16_t* d = &o.patches[(size_t(gy) * o.grid_w + gx) * 3 * P * P];
+      for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < P; ++i)
+          for (int j = 0; j < P; ++j) {
+            uint32_t u;
+            const float v = o.pixels[size_t(c) * plane + size_t(gy * P + i) * o.width + size_t(gx * P + j)];
+            std::memcpy(&u, &v, 4);
+            *d++ = uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+          }
+    }
+  return o;
+}
+
+std::vector<NemoChonkImageInput> nemochonk_expand_images(std::vector<int32_t>& ids, int32_t img, int32_t img_break,
+                                                         int32_t img_end, const std::vector<std::string>& urls,
+                                                         const NemoChonkVisionConfig& cfg) {
+  const size_t n = size_t(std::count(ids.begin(), ids.end(), img));
+  if (n != urls.size())
+    throw ImageError("found " + std::to_string(n) + " image tokens but got " + std::to_string(urls.size()) + " images");
+  std::vector<NemoChonkImageInput> out;
+  if (n == 0) return out;
+  std::vector<int32_t> expanded;
+  size_t next = 0;
+  for (const int32_t t : ids) {
+    if (t != img) {
+      expanded.push_back(t);
+      continue;
+    }
+    const std::vector<uint8_t> bytes = image_bytes_from_url(urls[next++]);
+    NemoChonkImageInput in;
+    uint64_t h = 1469598103934665603ull;
+    for (const uint8_t b : bytes) h = (h ^ b) * 1099511628211ull;
+    in.hash = h;
+    in.pixels = nemochonk_preprocess(decode_image_oriented(bytes), cfg);
+    in.start = int(expanded.size());
+    for (int r = 0; r < in.pixels.h_tokens; ++r) {
+      expanded.insert(expanded.end(), size_t(in.pixels.w_tokens), img);
+      expanded.push_back(r + 1 < in.pixels.h_tokens ? img_break : img_end);
+    }
+    in.tokens = int(expanded.size()) - in.start;
     out.push_back(std::move(in));
   }
   ids = std::move(expanded);

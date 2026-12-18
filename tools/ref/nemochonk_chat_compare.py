@@ -11,6 +11,12 @@ minimal -> low, medium -> high, xhigh -> max) and through unholy-text-test nemoc
 text (mistral-common's tokens decoded with special tokens kept) and the token ids (unholy's prompt through
 Tokenizer::load_tekken). A request mistral-common rejects must be rejected by unholy too.
 
+Images: random user and tool contents are lists of text and image_url parts (data URLs of distinct sizes, in random
+orders, including the text-then-one-image order mistral-common moves the image to the front of); a few system /
+assistant messages carry images (both must reject them). mistral-common's image blocks ([IMG] rows with [IMG_BREAK] /
+[IMG_END]) are collapsed to one [IMG] for the text and id comparison, and the blocks' grids must be those of unholy's
+image URLs in order (the grid and pixels themselves: tools/ref/nemochonk_vision_compare.py).
+
 Parsing: random completions ([THINK]reasoning[/THINK] or none, content, [TOOL_CALLS]name[ARGS]{json} calls) fed to
 unholy-text-test nemochonk-parse in random chunk sizes; the reasoning, content and calls must come back as made.
 """
@@ -61,10 +67,44 @@ def args_text(rng):
     return "not json " + text(rng, 1)
 
 
-def request(rng, idx):
+IMAGES = {}  # data URL -> (w_tokens, h_tokens) for the images below
+
+
+def image_pool():
+    import base64
+    import io
+
+    from PIL import Image
+    out = []
+    for i, (w, h) in enumerate([(30, 20), (50, 70), (100, 40), (20, 90), (200, 30)]):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), (40 * i, 255 - 30 * i, 7 * i)).save(buf, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        IMAGES[url] = ((w - 1) // 28 + 1, (h - 1) // 28 + 1)
+        out.append(url)
+    return out
+
+
+def mixed_content(rng, pool):
+    parts = []
+    for _ in range(rng.randint(1, 4)):
+        if rng.random() < 0.45:
+            parts.append({"type": "image_url", "image_url": {"url": rng.choice(pool)}})
+        else:
+            parts.append({"type": "text", "text": text(rng, 3)})
+    if rng.random() < 0.3:  # text parts, then one image: mistral-common puts the image first
+        parts = [{"type": "text", "text": text(rng, 3)} for _ in range(rng.randint(1, 2))]
+        parts.append({"type": "image_url", "image_url": {"url": rng.choice(pool)}})
+    return parts
+
+
+def request(rng, idx, pool=None):
     msgs = []
     if rng.random() < 0.6:
-        msgs.append({"role": rng.choice(["system", "system", "developer"]), "content": text(rng)})
+        content = text(rng)
+        if pool and rng.random() < 0.03:
+            content = mixed_content(rng, pool)
+        msgs.append({"role": rng.choice(["system", "system", "developer"]), "content": content})
     tools = [tool(rng, i) for i in range(rng.randint(1, 3))] if rng.random() < 0.5 else None
     turns = rng.randint(1, 4)
     calln = 0
@@ -72,6 +112,8 @@ def request(rng, idx):
         content = text(rng)
         if rng.random() < 0.2:
             content = [{"type": "text", "text": content}]
+        if pool and rng.random() < 0.35:
+            content = mixed_content(rng, pool)
         msgs.append({"role": "user", "content": content})
         if t == turns - 1 and rng.random() < 0.5:
             break
@@ -87,11 +129,12 @@ def request(rng, idx):
                                                      "arguments": args_text(rng)}})
             msgs.append(a)
             for c in a["tool_calls"]:
-                msgs.append({"role": "tool", "tool_call_id": c["id"], "content": text(rng, 3)})
+                tc = mixed_content(rng, pool) if pool and rng.random() < 0.2 else text(rng, 3)
+                msgs.append({"role": "tool", "tool_call_id": c["id"], "content": tc})
             if rng.random() < 0.5:
                 msgs.append({"role": "assistant", "content": text(rng)})
             continue
-        a["content"] = text(rng)
+        a["content"] = mixed_content(rng, pool) if pool and rng.random() < 0.02 else text(rng)
         if rng.random() < 0.4:
             a[rng.choice(["reasoning", "reasoning_content"])] = text(rng)
         msgs.append(a)
@@ -127,9 +170,37 @@ def reference(tok, req):
         ccr = ChatCompletionRequest.from_openai(**r)
         t = tok.encode_chat_completion(ccr)
     except Exception as e:  # noqa: BLE001 - any rejection
-        return None, None, repr(e)[:200]
+        return (None, None, repr(e)[:200]), []
     inner = tok.instruct_tokenizer.tokenizer
-    return inner.decode(t.tokens, special_token_policy=SpecialTokenPolicy.KEEP), t.tokens, None
+    ids, grids = collapse_images(t.tokens)
+    return (inner.decode(ids, special_token_policy=SpecialTokenPolicy.KEEP), ids, None), grids
+
+
+IMG, IMG_BREAK, IMG_END = 10, 12, 13
+
+
+def collapse_images(tokens):
+    """Each [IMG] / [IMG_BREAK] ... [IMG_END] block -> one [IMG]; returns the ids and the blocks' (w, h) grids."""
+    ids, grids, i = [], [], 0
+    while i < len(tokens):
+        if tokens[i] != IMG:
+            ids.append(tokens[i])
+            i += 1
+            continue
+        rows, w = 0, 0
+        while i < len(tokens):
+            n = 0
+            while tokens[i] == IMG:
+                n += 1
+                i += 1
+            w, rows = n, rows + 1
+            end = tokens[i]
+            i += 1
+            if end == IMG_END:
+                break
+        ids.append(IMG)
+        grids.append((w, rows))
+    return ids, grids
 
 
 def run_tool(tool, cmd, path, payload):
@@ -165,14 +236,22 @@ def main():
     tekken = os.path.join(args.ckpt, "tekken.json")
     tok = MistralTokenizer.from_file(tekken)
 
-    reqs = GOLDEN + [request(rng, i) for i in range(args.random)]
+    pool = image_pool()
+    reqs = GOLDEN + [request(rng, i, pool) for i in range(args.random)]
     ours = run_tool(args.tool, "nemochonk-request", None, reqs)
-    refs = [reference(tok, r) for r in reqs]
-    ok_text = ok_ids = rejected_both = 0
+    refs_grids = [reference(tok, r) for r in reqs]
+    refs = [r for r, _ in refs_grids]
+    ok_text = ok_ids = rejected_both = with_images = 0
     bad = []
     to_tokenize, which = [], []
     for i, (o, (rt, rids, err)) in enumerate(zip(ours, refs)):
         o_err = isinstance(o, dict) and "error" in o
+        if isinstance(o, dict) and "prompt" in o:
+            grids = [IMAGES.get(u) for u in o["images"]]
+            if err is None and grids != refs_grids[i][1]:
+                bad.append((i, f"image grids differ: ours {grids} ref {refs_grids[i][1]}"))
+            with_images += err is None
+            o = o["prompt"]
         if err is not None or o_err:
             if err is not None and o_err:
                 rejected_both += 1
@@ -196,7 +275,7 @@ def main():
         print(f"request {i}: {msg[:600]}")
     n = len(reqs)
     print(f"render: {ok_text} identical prompts, {ok_ids} identical token sequences, {rejected_both} rejected by "
-          f"both, of {n} requests ({len(bad)} differences)")
+          f"both, of {n} requests ({with_images} accepted with images; {len(bad)} differences)")
 
     cases, want = [], []
     for _ in range(args.parse):

@@ -137,4 +137,46 @@ std::vector<Hy4ImageInput> hy4_expand_images(std::vector<int32_t>& ids, int32_t 
 // refused). Throws ImageError.
 std::vector<uint8_t> image_bytes_from_url(const std::string& url);
 
+// ---- NemoChonk Nano (Pixtral encoder, mistral-common's image encoder) ----------------------------------------------
+
+// The image as vLLM's ImageMediaIO hands it to the processor: decode_image's formats, then the EXIF orientation applied
+// (ImageOps.exif_transpose: the Orientation tag of the first JPEG APP1 Exif segment, a PNG eXIf chunk or a WebP EXIF
+// chunk, else XMP's tiff:Orientation) and transparency composited onto white (convert_image_mode: RGBA, LA, palette
+// or grey / RGB with tRNS, alpha WebP; PIL's paste with the alpha as mask, DIV255 rounding).
+RgbImage decode_image_oriented(std::span<const uint8_t> bytes);
+
+// cv2.resize(float32 HWC, (w, h), interpolation=INTER_AREA) for 3-channel images, as OpenCV 4.13 computes it on x86
+// (no FMA in these paths): both sides shrinking: area averaging (integer scales: block sums times 1 / area; others:
+// computeResizeAreaTab's weights); else the area-flavoured bilinear (cv::hal::resize's area_mode coefficients). The
+// same size: a copy. in [h][w][3].
+std::vector<float> resize_area_cv(const std::vector<float>& in, int in_w, int in_h, int w, int h);
+
+struct NemoChonkVisionConfig {
+  int patch = 14, merge = 2, max_size = 1540;
+};
+// mistral-common's ImageEncoder: the token grid (the image fitted into max_size with Python's round, then each side
+// rounded up to whole patch * merge cells) and the image resized to exactly that grid (resize_area_cv on the pixels as
+// float32), x / 255 then (x - mean) / std in float32 with the CLIP mean and std; pixels [3][h][w] float32 (the
+// processor's output) and the encoder's input: patches [h / patch * w / patch][3][patch][patch] bf16 (nearest even),
+// raster order (pack_image_patches).
+struct NemoChonkPixels {
+  int w_tokens = 0, h_tokens = 0, width = 0, height = 0, grid_h = 0, grid_w = 0;  // grid: patches
+  std::vector<float> pixels;      // [3][height][width]
+  std::vector<uint16_t> patches;  // [grid_h * grid_w][3 * patch * patch] bf16
+};
+NemoChonkPixels nemochonk_preprocess(const RgbImage& img, const NemoChonkVisionConfig& cfg);
+
+// One image of a NemoChonk request: its token block from `start` (h_tokens rows of w_tokens [IMG] and an [IMG_BREAK],
+// the last row's break an [IMG_END]: h_tokens * (w_tokens + 1) tokens), the encoder input, a hash of the image bytes.
+struct NemoChonkImageInput {
+  int start = 0, tokens = 0;
+  NemoChonkPixels pixels;
+  uint64_t hash = 0;
+};
+// The chat format writes one `img` token per image; each becomes its image's block (mistral-common's ImageEncoder
+// tokens). Throws ImageError when the counts differ.
+std::vector<NemoChonkImageInput> nemochonk_expand_images(std::vector<int32_t>& ids, int32_t img, int32_t img_break,
+                                                         int32_t img_end, const std::vector<std::string>& urls,
+                                                         const NemoChonkVisionConfig& cfg);
+
 }  // namespace unholy::vision

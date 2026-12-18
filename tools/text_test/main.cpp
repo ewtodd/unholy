@@ -11,6 +11,7 @@
 //   unholy-text-test hy4-request <requests.json>                Hy4-flash: OpenAI requests -> {prompt, thinking, images}
 //   unholy-text-test hy4-parse <cases.json>                     Hy4-flash: {text, chunk, tools, thinking} -> parsed
 //   unholy-text-test nemochonk-request <requests.json>          NemoChonk Nano: OpenAI requests -> prompts
+//                                                               ({"prompt", "images"} for requests with images)
 //   unholy-text-test nemochonk-parse <cases.json>               NemoChonk Nano: {text, chunk} -> parsed
 //   unholy-text-test bench <tokenizer.json> <file>              tokenization throughput on a text file
 #include <chrono>
@@ -179,7 +180,16 @@ int main(int argc, char** argv) {
       const Value in = json::parse(slurp(argv[2]));
       for (const Value& r : in.items()) {
         try {
-          out.push_back(Value(text::nemochonk_render_request(r).prompt));
+          const text::RenderedChat rc = text::nemochonk_render_request(r);
+          if (rc.images.empty()) {
+            out.push_back(Value(rc.prompt));
+          } else {  // {"prompt", "images": [url, ...]}
+            Value o = Value::object(), im = Value::array();
+            for (const std::string& u : rc.images) im.push_back(Value(u));
+            o.set("prompt", Value(rc.prompt));
+            o.set("images", std::move(im));
+            out.push_back(std::move(o));
+          }
         } catch (const std::exception& e) {
           out.push_back(error_value(e));
         }

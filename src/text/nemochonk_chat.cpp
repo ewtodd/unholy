@@ -1,7 +1,9 @@
 #include "text/nemochonk_chat.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace unholy::text {
 
@@ -10,21 +12,48 @@ namespace {
 constexpr std::string_view kThink = "[THINK]", kEndThink = "[/THINK]", kToolCalls = "[TOOL_CALLS]",
                            kArgs = "[ARGS]";
 
-// A message's text: a string, or its text parts concatenated (null / absent: empty).
-std::string text_of(const json::Value* content, const char* role) {
+// A message's text: a string, or its parts in order (null / absent: empty): text concatenated, each image an [IMG]
+// placeholder with its URL appended to `images` (null: images refused). As mistral-common's _maybe_put_image_first, a
+// list of text parts followed by one image puts the image first (empty text parts dropped first, as there).
+std::string text_of(const json::Value* content, const char* role, std::vector<std::string>* images = nullptr) {
   if (!content || content->is_null()) return {};
   if (content->is_string()) return content->str();
   if (!content->is_array()) throw ChatError(std::string(role) + " message content must be a string or a list");
-  std::string out;
+  struct Part {
+    bool image = false;
+    std::string text;  // the text, or the image's URL
+  };
+  std::vector<Part> parts;
   for (const json::Value& part : content->items()) {
     if (part.is_string()) {
-      out += part.str();
+      if (!part.str().empty()) parts.push_back({false, part.str()});
       continue;
     }
     const std::string type = part.get_str("type");
-    if (type == "text") out += part.get_str("text");
-    else if (type == "image_url" || type == "image") throw ChatError("images are not supported for this model yet");
-    else throw ChatError("unsupported content part type '" + type + "'");
+    if (type == "text") {
+      if (std::string t = part.get_str("text"); !t.empty()) parts.push_back({false, std::move(t)});
+    } else if (type == "image_url" || type == "image") {
+      if (!images) throw ChatError(std::string("images are not supported in ") + role + " messages");
+      const json::Value* u = part.find("image_url");
+      if (u && u->is_object()) u = u->find("url");
+      if (!u) u = part.find("image");
+      if (!u || !u->is_string()) throw ChatError("image part without a URL");
+      parts.push_back({true, u->str()});
+    } else {
+      throw ChatError("unsupported content part type '" + type + "'");
+    }
+  }
+  if (parts.size() >= 2 && parts.back().image &&
+      std::all_of(parts.begin(), parts.end() - 1, [](const Part& x) { return !x.image; }))
+    std::rotate(parts.begin(), parts.end() - 1, parts.end());
+  std::string out;
+  for (Part& x : parts) {
+    if (!x.image) {
+      out += x.text;
+      continue;
+    }
+    out += "[IMG]";
+    images->push_back(std::move(x.text));
   }
   return out;
 }
@@ -110,7 +139,7 @@ RenderedChat nemochonk_render_request(const json::Value& req) {
         p += "[MODEL_SETTINGS]" + settings.dump_py() + "[/MODEL_SETTINGS]";
         first_user = false;
       }
-      p += "[INST]" + text_of(m.find("content"), "user") + "[/INST]";
+      p += "[INST]" + text_of(m.find("content"), "user", &r.images) + "[/INST]";
     } else if (role == "assistant") {
       std::string reasoning;
       for (const char* key : {"reasoning_content", "reasoning"})
@@ -130,7 +159,7 @@ RenderedChat nemochonk_render_request(const json::Value& req) {
         }
       p += "</s>";
     } else if (role == "tool") {
-      p += "[TOOL_RESULTS]" + text_of(m.find("content"), "tool") + "[/TOOL_RESULTS]";
+      p += "[TOOL_RESULTS]" + text_of(m.find("content"), "tool", &r.images) + "[/TOOL_RESULTS]";
     } else {
       throw ChatError("unsupported role '" + role + "'");
     }
