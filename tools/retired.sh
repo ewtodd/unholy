@@ -8,7 +8,8 @@
 #                                         DeepSeek-V4-Flash and GLM-5.3-Flash (and the Hy4 / NemoChonk of that day)
 #   tools/retired.sh worktree DIR         a git worktree of the tag in DIR, to work on that code
 #   tools/retired.sh restore deepseek|glm copy the model's weights from /cold back to /scratch (NVMe; serving from the
-#                                         NFS mount works but reads at ~110 MB/s)
+#                                         NFS mount works but reads at ~110 MB/s), checked against the hash list
+#                                         beside them
 set -euo pipefail
 
 TAG=deepseek-glm-final
@@ -33,10 +34,17 @@ case "${1:-}" in
     esac
     [ -d "$src" ] || { echo "$src not found (is $COLD mounted?)" >&2; exit 1; }
     mkdir -p "$(dirname "$dst")"
-    exec rsync -rt --info=progress2 "$src/" "$dst/"
+    rsync -rt --info=progress2 "$src/" "$dst/"
+    # The SHA-256 of every file as it was on /scratch before the move (paths relative to the parent directory).
+    sums=$src.sha256
+    if [ -f "$sums" ]; then
+      (cd "$(dirname "$dst")" && sha256sum --check --quiet "$sums") && echo "$dst: every file matches $sums"
+    else
+      echo "$sums not found: the copy is not verified" >&2
+    fi
     ;;
   *)
-    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
