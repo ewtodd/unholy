@@ -54,8 +54,8 @@ reads its rows there while the cards run. Its routed experts are 149 GB in fp8, 
 build.
 NemoChonk Nano (40 blocks: 32 gated DeltaProduct mixers, a linear recurrence with 3 Householder steps a token, and
 8 of sparse MQA over the 2048 positions an fp8 indexer picks; 28 latent MoE layers with 512 routed experts, 10
-active; three residual streams; one MTP layer) is 63 GB on disk, MXFP4 experts and bf16 for the rest, and ~60 GB
-loaded: it fits the iGPU's memory with ~10 GB of KV for 1M tokens.
+active; three residual streams; one MTP layer; a 30-layer Pixtral ViT) is 63 GB on disk, MXFP4 experts and bf16 for
+the rest, and ~64 GB loaded with the ViT: it fits the iGPU's memory with ~10 GB of KV for 1M tokens.
 The other three are each more than the 64 GB of VRAM, so the planner splits the layers between
 the two cards (the diagram shows DeepSeek-V4-Flash; GLM-5.3-Flash splits at layer 23, Hy4 flash at 20).
 Each layer's dense weights, caches and its most-used ("hot") experts live on its card;
@@ -106,7 +106,8 @@ and a routing log that keeps its hot experts following the traffic. With the rel
 of them fit on the cards: a predicted 55% of the routing there instead of 73%; drafts verified to a cumulative 0.4),
 Hy4 flash decodes at 29-39 tok/s on chat prompts and 43-50 on short reasoning (the same build on a dev server with
 the production flags); NemoChonk Nano with a 1M-token pool shared by up to 8 requests of up to 1M tokens,
-4096-token steps, MTP drafts (up to 3, verified while their cumulative confidence is at least 0.3) and 32 snapshots.
+4096-token steps, MTP drafts (up to 3, verified while their cumulative confidence is at least 0.3), 32 snapshots and
+the ViT.
 Depth curves are in `docs/bench/`.
 <!---->
 ## Accuracy
@@ -149,7 +150,12 @@ weights at load, MXFP8 activations, fp8 KV and indexer; `tools/ref/nemochonk_ora
 is at its noise floor: KL 3.3e-3 and 98.7% top-1 on 1024 positions of code, where the oracle differs from its fp32
 twin by 4.5e-3 / 98.6%; 5.4-5.6e-3 and 97.7-98.1% on 4096 positions, floor 5.4e-3 / 97.9%. Its tokenizer (tekken)
 and chat format match mistral-common on 28124 strings and 3003 conversations, and greedy decoding gives the same
-tokens with MTP drafts as without.
+tokens with MTP drafts as without. Images: the decoded pixels, token grid and normalized pixels are bit-identical
+with vLLM's loading and mistral-common's image encoder on 46 images (every resize path, EXIF orientations, alpha
+and tRNS transparency; `tools/ref/nemochonk_vision_compare.py`), and chats with images render the same tokens
+(9006 random requests, `nemochonk_chat_compare.py`). The oracle runs the ViT as vLLM's Pixtral code does; on a
+two-image case the ViT's rows are as far from the oracle's (relative RMS 0.134) as the oracle's from its fp32 twin
+(0.124), and the KL at text positions is 8.5e-3 against a floor of 1.0e-2 (`tools/ref/nemochonk_vision_kl.py`).
 <!---->
 Every optimized kernel has a reference kernel next to it (`src/kernels/ref_*.hip`), and its test compares
 against that reference: bit-identical where the math allows, ulp-level where it doesn't (`tools/kernel_test`).
@@ -205,7 +211,11 @@ against that reference: bit-identical where the math allows, ulp-level where it 
   8000. Its image tokens are causal, so an image may span prefill steps and prefix-cache pages. Hy4 flash's
   images (up to 4160 tokens, 2048 x 2048) are preprocessed bit-exactly as transformers' processor does
   (torch's antialiased bicubic), encoded on the iGPU (85 ms for 640 x 480) and positioned with the model's
-  three-plane M-RoPE. NemoChonk Nano's vision encoder is not loaded yet: requests with images are refused.
+  three-plane M-RoPE. NemoChonk Nano's images (up to 1540 px a side, larger ones scaled down; JPEG, PNG, WebP)
+  are loaded as vLLM loads them (EXIF orientation applied, transparency composited onto white) and preprocessed
+  bit-exactly as mistral-common's image encoder (its OpenCV area resize ported), then encoded by the Pixtral ViT on
+  the iGPU: ~0.15 s for a 420 x 280 image, ~2.3 s from upload to rows for a 3000 x 2000 one (scaled to 1540 x 1036,
+  2102 tokens). Its image tokens are causal, as text.
 - **Contexts to 1M tokens**: DeepSeek-V4-Flash with bf16 KV only, by design; GLM-5.3-Flash keeps its DSA
   latent in fp8 (e4m3, a power-of-two scale per 64 values); Hy4 flash with bf16 KV, its attention reading at
   most 2048 picked positions or a 512-token window per layer; NemoChonk Nano with its reference's fp8 K and V
@@ -315,7 +325,7 @@ This is not a general-purpose engine:
   The planner sizes everything from what the devices report, but the split itself is
   fixed.
 - It needs roughly 100-120 GB of iGPU-visible memory (GTT) beyond the cards' 64 GB; NemoChonk Nano, which uses
-  the iGPU alone, ~75 GB of it with a 1M-token pool.
+  the iGPU alone, ~79 GB of it with a 1M-token pool and the ViT (~75 GB with `--vision 0`).
 - Hy4 flash reads its Engram tables from an SSD: ~128 random 4 KB reads per generated token, 128 per prompt
   token, so an NVMe that keeps many reads in flight.
 - Transfers follow the rules measured on this platform (`DECISIONS.md`, 2026-10-11): the reading side
@@ -349,6 +359,10 @@ Code taken from other projects, with its license:
   `libImaging/Resample.c` ([Pillow](https://github.com/python-pillow/Pillow)), MIT-CMU License,
   Copyright (c) 1997-2011 by Secret Labs AB, Copyright (c) 1995-2011 by Fredrik Lundh and contributors,
   Copyright (c) 2010 by Jeffrey 'Alex' Clark and contributors (`third_party/pillow/LICENSE`).
+- `src/vision/image.cpp` (`resize_area_cv`): a port of OpenCV's `INTER_AREA` resize for float images
+  (`modules/imgproc/src/resize.cpp`, [OpenCV](https://github.com/opencv/opencv) 4.13), 3-clause BSD License,
+  Copyright (C) 2000-2008, 2017, Intel Corporation, Copyright (C) 2009, Willow Garage Inc., Copyright (C) 2014-2015,
+  Itseez Inc. (`third_party/opencv/LICENSE`).
 - `src/model/exl3.*`: the EXL3 format (trellis layout, codebooks, tensor-core permutation) follows
   [exllamav3](https://github.com/turboderp-org/exllamav3), MIT License, Copyright (c) 2025 Turboderp.
 - `data/expert_profile_dsv4engine_code32k.txt`: a routing histogram from dsv4-engine (Apache-2.0).
@@ -365,9 +379,9 @@ under their own license.
 Hy4 flash's math follows the transformers implementation (huggingface/transformers#50903) and Tencent's release,
 with vLLM's Hy4 support for DFly2 and the image path; its weights are Tencent's, under the Tencent Hy license, and
 the NVFP4 experts are AngelSlim's build of them.
-NemoChonk Nano's math follows Mistral's vLLM implementation (github.com/mistral/Mistral5-NemoChonk-Preview,
-Apache-2.0) and mistral-common's tokenizer and chat format (Apache-2.0), without copying code; its weights are
-Mistral AI's, under the Mistral 5 ecosystem open-weight license.
+NemoChonk Nano's math follows Mistral's vLLM implementation (github.com/mistral/Mistral5-NemoChonk-Preview, with
+vLLM's Pixtral encoder and image loading; Apache-2.0) and mistral-common's tokenizer, chat format and image encoder
+(Apache-2.0), without copying code; its weights are Mistral AI's, under the Mistral 5 ecosystem open-weight license.
 <!---->
 The design also draws on these projects, without copying code: gufo (MIT), antirez ds4.c (MIT),
 exllamav3 (MIT), Strata (MIT), llama.cpp / ggml and the llama-halo-hybrid ds4-hybrid branch (MIT),
