@@ -110,6 +110,98 @@ __global__ __launch_bounds__(256) void wide_write_kernel(bf16* X, int dim, const
   }
 }
 
+// Vectorized versions for dim % 1024 == 0 (3072): 128 threads per row, thread i owning elements [8 (128 j + i), +8)
+// for j < dim / 1024 (16-byte accesses; a 32-value block is 4 adjacent lanes). The same arithmetic per element.
+__device__ __forceinline__ void unpack8(uint4 v, float* f) {
+  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) f[2 * i] = bf16_to_f32(uint16_t(w[i])), f[2 * i + 1] = bf16_to_f32(uint16_t(w[i] >> 16));
+}
+__device__ __forceinline__ uint4 pack8(const float* f) {
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) o[i] = uint32_t(f32_to_bf16(f[2 * i])) | (uint32_t(f32_to_bf16(f[2 * i + 1])) << 16);
+  return uint4{o[0], o[1], o[2], o[3]};
+}
+
+template <int J>  // dim / 1024
+__global__ __launch_bounds__(128) void wide_read_vec_kernel(const bf16* X, NcRead f, const bf16* w, float eps,
+                                                            bf16* out, int ldo, bf16* out_fq) {
+  constexpr int dim = J * 1024;
+  __shared__ float red[32];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const bf16* x = X + size_t(t) * 3 * dim;
+  float m[J][8], ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int o = (128 * j + tid) * 8;
+    float a[8], b[8], c[8];
+    unpack8(*reinterpret_cast<const uint4*>(x + o), a);
+    unpack8(*reinterpret_cast<const uint4*>(x + dim + o), b);
+    unpack8(*reinterpret_cast<const uint4*>(x + 2 * dim + o), c);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float v = f.f[0] * a[i];
+      v = fmaf(f.f[1], b[i], v);
+      v = fmaf(f.f[2], c[i], v);
+      v = round_bf16(v);
+      m[j][i] = v;
+      ss = fmaf(v, v, ss);
+    }
+  }
+  const float r = rsqrtf(block_sum(ss, red) / float(dim) + eps);
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int o = (128 * j + tid) * 8;
+    float wv[8], y[8];
+    unpack8(*reinterpret_cast<const uint4*>(w + o), wv);
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      y[i] = round_bf16(m[j][i] * r * wv[i]);
+      amax = fmaxf(amax, fabsf(y[i]));
+    }
+    *reinterpret_cast<uint4*>(out + size_t(t) * ldo + o) = pack8(y);
+    if (out_fq) {
+      amax = fmaxf(amax, xor_lane<1>(amax));
+      amax = fmaxf(amax, xor_lane<2>(amax));
+      const uint32_t e8 = mxfp8_scale_e8(amax);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) y[i] = mxfp8_fq(y[i], e8);
+      *reinterpret_cast<uint4*>(out_fq + size_t(t) * ldo + o) = pack8(y);
+    }
+  }
+}
+
+template <int J>
+__global__ __launch_bounds__(128) void wide_write_vec_kernel(bf16* X, const bf16* upd, int ldu, const bf16* upd2,
+                                                             int ldu2, NcWrite w) {
+  constexpr int dim = J * 1024;
+  const int t = blockIdx.x, tid = threadIdx.x;
+  bf16* x = X + size_t(t) * 3 * dim;
+#pragma unroll
+  for (int j = 0; j < J; ++j) {
+    const int o = (128 * j + tid) * 8;
+    float u[8];
+    unpack8(*reinterpret_cast<const uint4*>(upd + size_t(t) * ldu + o), u);
+    if (upd2) {
+      float u2[8];
+      unpack8(*reinterpret_cast<const uint4*>(upd2 + size_t(t) * ldu2 + o), u2);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) u[i] += u2[i];
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      uint4* px = reinterpret_cast<uint4*>(x + k * dim + o);
+      float a[8];
+      unpack8(*px, a);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) a[i] = fmaf(u[i], w.wr[k], a[i] * w.ret[k]);
+      *px = pack8(a);
+    }
+  }
+}
+
 // ---- MXFP8 / activations ------------------------------------------------------------------------------------------
 
 __global__ void fq32_kernel(const bf16* x, int ld, bf16* out, int ldo, int rows, int nb) {
@@ -141,6 +233,40 @@ __global__ void relu2_kernel(bf16* x, int ld, int rows, int nb, float clamp, boo
   float y = round_bf16(c * c);
   if (fq) y = mx_fq(y);
   *p = f32_to_bf16(y);
+}
+
+// The same, 8 values a lane (16-byte accesses): a 32-value block is 4 adjacent lanes, which share its maximum.
+// Every lane of a wave runs (rows padded to whole waves read nothing and write nothing).
+__global__ __launch_bounds__(256) void relu2_vec_kernel(bf16* x, int ld, int rows, int cols, float clamp, bool moe,
+                                                        bool fq) {
+  const int per_row = cols / 8;
+  const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool ok = g < size_t(rows) * per_row;
+  const int r = ok ? int(g / per_row) : 0, c8 = ok ? int(g % per_row) * 8 : 0;
+  uint4* p = reinterpret_cast<uint4*>(x + size_t(r) * ld + c8);
+  const uint4 v = ok ? *p : uint4{0, 0, 0, 0};
+  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+  float y[8], amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float xv = bf16_to_f32(uint16_t(w[i >> 1] >> ((i & 1) * 16)));
+    float c = clamp * fast_tanh(xv / clamp);
+    if (moe) c = round_bf16(c);
+    c = fmaxf(c, 0.0f);
+    y[i] = round_bf16(c * c);
+    amax = fmaxf(amax, fabsf(y[i]));
+  }
+  if (fq) {
+    amax = fmaxf(amax, xor_lane<1>(amax));
+    amax = fmaxf(amax, xor_lane<2>(amax));
+    const uint32_t e8 = mxfp8_scale_e8(amax);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) y[i] = mxfp8_fq(y[i], e8);
+  }
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) o[i] = uint32_t(f32_to_bf16(y[2 * i])) | (uint32_t(f32_to_bf16(y[2 * i + 1])) << 16);
+  if (ok) *p = uint4{o[0], o[1], o[2], o[3]};
 }
 
 __global__ __launch_bounds__(256) void layernorm_kernel(const bf16* x, int ldx, const bf16* w, const bf16* b,
@@ -752,6 +878,12 @@ int gemm_cfg(int M) {
   }();
   return v >= 0 ? v : M >= 512 ? 3 : 0;
 }
+// K >= 8192 (the dense MLPs' down projection) at prefill M: 128 x 64 tiles with 64-wide K slabs (unholy-nc-gemm-test
+// at M 4096: 17.9 vs 14.4 TFLOPS).
+int gemm_cfg_for(int M, int K) {
+  const int v = gemm_cfg(M);
+  return v == 3 && K >= 8192 && K % 64 == 0 && std::getenv("UNHOLY_NC_GEMM_CFG") == nullptr ? 1 : v;
+}
 int gemm_tm(int cfg) { return cfg == 3 || cfg == 7 ? 256 : cfg == 6 ? 64 : 128; }
 
 // Sparse MQA for prefill-sized steps on WMMA (gfx11): one block of 4 waves per query row, wave w owning output dims
@@ -972,14 +1104,18 @@ void nc_wide_read(const bf16* X, int T, int dim, NcRead f, const bf16* w, float 
                   hipStream_t st) {
   if (dim > 4096 || dim % 32) throw std::runtime_error("nc_wide_read: dim");
   if (T <= 0) return;
-  wide_read_kernel<<<T, 256, 0, st>>>(X, dim, f, w, eps, out, ldo, out_fq);
+  if (dim == 3072 && ldo % 8 == 0) wide_read_vec_kernel<3><<<T, 128, 0, st>>>(X, f, w, eps, out, ldo, out_fq);
+  else wide_read_kernel<<<T, 256, 0, st>>>(X, dim, f, w, eps, out, ldo, out_fq);
   UH_CHECK_LAUNCH();
 }
 
 void nc_wide_write(bf16* X, int T, int dim, const bf16* upd, int ldu, const bf16* upd2, int ldu2, NcWrite w,
                    hipStream_t st) {
   if (T <= 0) return;
-  wide_write_kernel<<<T, 256, 0, st>>>(X, dim, upd, ldu, upd2, ldu2, w);
+  if (dim == 3072 && ldu % 8 == 0 && (!upd2 || ldu2 % 8 == 0))
+    wide_write_vec_kernel<3><<<T, 128, 0, st>>>(X, upd, ldu, upd2, ldu2, w);
+  else
+    wide_write_kernel<<<T, 256, 0, st>>>(X, dim, upd, ldu, upd2, ldu2, w);
   UH_CHECK_LAUNCH();
 }
 
@@ -1001,7 +1137,11 @@ void nc_relu2(bf16* x, int ld, int rows, int cols, float clamp, bool moe, bool f
   if (cols % 32) throw std::runtime_error("nc_relu2: cols % 32");
   const size_t waves = size_t(rows) * (cols / 32);
   if (!waves) return;
-  relu2_kernel<<<cdiv(waves * 32, 256), 256, 0, st>>>(x, ld, rows, cols / 32, clamp, moe, fq);
+  if (ld % 8 == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {  // 16-byte rows: 8 values a lane
+    relu2_vec_kernel<<<cdiv(size_t(rows) * (cols / 8), 256), 256, 0, st>>>(x, ld, rows, cols, clamp, moe, fq);
+  } else {
+    relu2_kernel<<<cdiv(waves * 32, 256), 256, 0, st>>>(x, ld, rows, cols / 32, clamp, moe, fq);
+  }
   UH_CHECK_LAUNCH();
 }
 
@@ -1122,7 +1262,7 @@ void nc_gemm_bf16(const bf16* a, int lda, const bf16* w, bf16* c, int ldc, int M
   if (K % 32) throw std::runtime_error("nc_gemm_bf16: K % 32");
   if (M <= 0 || N <= 0) return;
   if (!current_gfx11()) return gemm_bf16_wmma(a, lda, w, c, ldc, M, N, K, st);
-  const int cfg = gemm_cfg(M);
+  const int cfg = gemm_cfg_for(M, K);
   launch_gemm<bf16>(cfg, a, lda, w, c, ldc, M, N, K, gemm_group(M, N, K, gemm_tm(cfg)), st);
   UH_CHECK_LAUNCH();
 }
@@ -1132,7 +1272,7 @@ void nc_gemm_bf16_f32out(const bf16* a, int lda, const bf16* w, float* c, int ld
   if (K % 32) throw std::runtime_error("nc_gemm_bf16_f32out: K % 32");
   if (M <= 0 || N <= 0) return;
   if (!current_gfx11()) return gemm_bf16_f32out_wmma(a, lda, w, c, ldc, M, N, K, st);
-  const int cfg = gemm_cfg(M);
+  const int cfg = gemm_cfg_for(M, K);
   launch_gemm<float>(cfg, a, lda, w, c, ldc, M, N, K, gemm_group(M, N, K, gemm_tm(cfg)), st);
   UH_CHECK_LAUNCH();
 }
