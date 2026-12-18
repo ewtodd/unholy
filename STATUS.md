@@ -118,15 +118,17 @@ older names of `--max-num-seqs`, `--max-model-len` and `--kv-tokens`.
 ## NemoChonk Nano
 
 Plan, checks and numbers: `docs/PLAN-nemochonk-nano.md`; production numbers:
-`docs/bench/perf-nemochonk-2026-12-18.txt`. Prefill ~2000 tok/s to 16k (one sequence, 4096-token steps), decode
-54 ms a step without drafts, served with MTP drafts 30 tok/s on code and 21 on prose; images through its Pixtral
+`docs/bench/perf-nemochonk-2026-12-18.txt`, at long contexts `docs/bench/perf-nemochonk-depth-2026-12-18.txt`.
+Prefill ~2000 tok/s to 16k (one sequence, 4096-token steps), a step at 400k 3.3 s (1226 tok/s); decode
+54 ms a step without drafts (58 at 400k), served with MTP drafts 30 tok/s on code and 21 on prose; images through its Pixtral
 encoder; KL at the oracle's noise floor for text and images.
 
 ### Open items
 
 - [x] Prefixes on disk: the persistent prefix store (2026-12-18), for both models.
-- [ ] Not deterministic past 2048 positions (where the indexer's top-k selects): two identical computations differ at
-      KL ~5e-3 (top-1 98%), each as close to the oracle as the other; below 2048 runs are bit-identical
-      (`unholy-nemochonk-test --roundtrip`). Likely the top-k's tie-breaking through atomics.
+- [x] Deterministic past 2048 positions (2026-12-18): the top-k wrote its picks in an order atomics chose, and
+      attention summed in that order (KL ~5e-3 between identical runs); now a fixed order, bit-identical.
+- [x] Long contexts (2026-12-18): the top-k was 85% of a prefill step at 400k (16 of 18.5 s) and 10.7 ms of a
+      decode step; two passes at memory speed instead of six at its latency.
 - [ ] Decode: fp8 storage of the MXFP8 linears. Prefill: the wide residual's write and read in one kernel,
       attention over the key union of neighbouring rows at long contexts.

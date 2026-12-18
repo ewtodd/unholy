@@ -2062,8 +2062,37 @@ Checked:
   aborts while loading, a 32k prompt's followers resuming at 32768 with 2 RAM snapshots, requests running at shutdown.
 - NemoChonk Nano (unholy-nemochonk-test --roundtrip: pages and snapshot copied out and into another slot's pages):
   bit-identical at 1032 tokens. At 4096 the copies are as close as two identical runs are to each other: NemoChonk is
-  not deterministic past 2048 positions (KL ~5e-3 between identical runs, each as close to the oracle), likely its
-  top-k's tie-breaking through atomics; below 2048 every run is bit-identical, also in a reused slot.
+  not deterministic past 2048 positions (KL ~5e-3 between identical runs, each as close to the oracle): its top-k's
+  order (next entry); below 2048 every run is bit-identical, also in a reused slot.
 - Served (tools/box/store-check.sh, drafts off): Hy4 flash's turns resumed from disk after a restart are bit-identical to
   the same turns resumed from memory and to them computed (49k-token prompt: 1.65 s to the first token from disk, 0.7 GB
   read, against 49 s); NemoChonk Nano resumed a 48k-token prompt from disk in 0.82 s against 36 s.
+
+## 2026-12-18 — NemoChonk's top-k at memory speed: long contexts 5.5x faster to prefill, and deterministic
+
+Served, prompts over 100k (two thirds of the requests) took 22-56 s to the first token for a median 6-10k new tokens
+and decoded at ~10 tok/s against 27 below 100k, with the same draft acceptance. A kernel trace of a 400k-token prompt
+(docs/bench/perf-nemochonk-depth-2026-12-18.txt): the indexer's top-k was 15.8 of a 4096-token step's 18.5 s at 405k
+and 10.7 of a decode step's 65 ms. It ran one 256-thread workgroup per row: four 8-bit radix passes, the keys above and
+the ties at the k-th, six reads of the row, each thread one 4-byte score a turn and then an LDS atomic: ~20 GB/s, the
+memory's latency over a few loads in flight. A long prefill step also stalls every decode sharing it: the slow decode
+above.
+
+Now (kernels/nemochonk.hip, topk_kernel): a 12-bit histogram pass; the k-th's bin and the count above it by a block
+scan; a second pass writing the keys above that bin straight to the output in index order (an ordered compaction:
+per-thread counts, one block scan per 4096-key tile) and the bin's own keys with their positions to LDS (up to 3072;
+a bin that does not fit takes its passes over the row instead); the k-th within the bin by two 10-bit passes over LDS,
+then its picks in index order (ties at the k-th by lowest index, as before). Each thread reads 16 consecutive scores a
+turn with four 16-byte loads. Same selection; unholy-nc-indexer-test (new) checks it against a CPU selection at 32k to
+400k with 1 / 4 / 64 rows, and with repeated keys (--distinct: all 400k equal, ~8k ties at the k-th, bins past LDS;
+rows just past 2048): 29.2 -> 1.09 ms for 64 rows at 400k (~190 GB/s over the two passes), 1.16 -> 0.19 ms for one.
+
+The picks also come in a fixed order now: the old kernel's order depended on which wave's atomic came first, and the
+sparse attention sums in list order, so two identical computations past 2048 positions differed at KL ~5e-3. Now
+bit-identical (--roundtrip 2048 on code4096: 0 of 537M logits differ). Against the oracle at 4096: KL 5.10e-3, top-1
+98.07% (before 5.3-6.4e-3 between runs). The prefix store keeps its key: values move at the noise level.
+
+Results, 4096-token steps: at 405k 18.5 -> 3.34 s (221 -> 1226 tok/s), at 127k ~4.8 -> 2.46 s; decode at 409k 66.6
+-> 57.7 ms (54.6 at 32k). Drafted at 128k: 84 ms a step with four rows and three draft passes, the continuation equal
+to the plain one. Not done: several workgroups per row for decode's few rows (the retired engines' topk_bf16_batch did:
+0.19 ms x 8 layers is ~1.5 ms of a step); the scores written and read back once more than a fused kernel would.

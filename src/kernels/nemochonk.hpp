@@ -120,7 +120,8 @@ void nc_idx_q(const bf16* qi, const bf16* kw, int ldk, float* qf, float* wf, int
 // (up to cols). Rows with pos < topk are skipped (they attend to every key).
 void nc_idx_scores(const float* qf, const float* wf, const int32_t* row_slot, const int32_t* pos, NcPaged idx,
                    float* scores, int ld, int cols, int T, int H, int topk, hipStream_t st);
-// The top `k` (<= 2048) keys of each row with pos >= k: idx [T][k] (unordered; ties at the threshold by lowest index).
+// The top `k` (<= 2048) keys of each row with pos >= k: idx [T][k], ties at the threshold by lowest index, in a fixed
+// order (the same list every run): the keys above the k-th's 12-bit bin by index, then the picks from that bin by index.
 void nc_topk(const float* scores, int ld, const int32_t* pos, int T, int k, int32_t* idx, hipStream_t st);
 // out[t] = softmax(q_h . K_j / 16) V_j over row t's keys (all j <= pos when pos < k, else idx[t]), 16 heads of 256.
 // Steps of <= kNcAttnSplitRows rows with `part` (nc_attn_part_bytes()) split each row's keys over kNcAttnSplits

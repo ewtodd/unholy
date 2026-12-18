@@ -919,86 +919,229 @@ __device__ __forceinline__ uint32_t sort_key(float f) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// One block per row: radix select of the k-th largest key (4 passes of 8 bits) over the row's valid scores
-// [0, pos], then the keys above it and the ties at it by lowest index. The bucket search per pass on one wave
-// (8 bins a lane, suffix sums over the lanes), the keys above taken a wave at a time (one counter add per wave and
-// pass), the ties by contiguous ranges in thread order (counts, an exclusive scan): no serial loop over the row.
-__global__ __launch_bounds__(256) void topk_kernel(const float* scores, int ld, const int32_t* pos, int k,
-                                                   int32_t* idx) {
-  constexpr int NT = 256, NW = NT / 32;
-  __shared__ uint32_t hist[256];
-  __shared__ uint32_t wsum[NW];
-  __shared__ uint32_t prefix_sel, need_sel, count_above;
-  const int t = blockIdx.x, p = pos[t], tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+// Exclusive scan of v over the block's threads in thread order; total: the sum over the block. Two barriers (wsum
+// reusable on return).
+template <int NT>
+__device__ __forceinline__ uint32_t block_exclusive_scan(uint32_t v, uint32_t* wsum, uint32_t& total) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  uint32_t incl = v;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const uint32_t o = __shfl_up(incl, off);
+    if (lane >= off) incl += o;
+  }
+  if (lane == 31) wsum[wave] = incl;
+  __syncthreads();
+  uint32_t before = 0;
+  total = 0;
+#pragma unroll
+  for (int w = 0; w < NT / 32; ++w) {
+    const uint32_t s = wsum[w];
+    if (w < wave) before += s;
+    total += s;
+  }
+  __syncthreads();
+  return before + incl - v;
+}
+
+// The bin holding the need-th largest count of hist [NB] counted from the top: bin and the count above it, to every
+// thread. Thread j sums bins [NB - (j + 1) NB / NT, NB - j NB / NT) (the top first), a scan finds the crossing.
+template <int NT, int NB>
+__device__ __forceinline__ void select_bin(const uint32_t* hist, uint32_t need, uint32_t* wsum, uint32_t* out,
+                                           uint32_t& bin, uint32_t& above) {
+  constexpr int PER = NB / NT;
+  const int hi = NB - int(threadIdx.x) * PER;  // bins [hi - PER, hi)
+  uint32_t s = 0;
+#pragma unroll
+  for (int j = 1; j <= PER; ++j) s += hist[hi - j];
+  uint32_t total;
+  const uint32_t before = block_exclusive_scan<NT>(s, wsum, total);
+  if (before < need && before + s >= need) {
+    uint32_t cum = before;
+    for (int j = 1; j <= PER; ++j) {
+      const uint32_t h = hist[hi - j];
+      if (cum + h >= need) {
+        out[0] = uint32_t(hi - j);
+        out[1] = cum;
+        break;
+      }
+      cum += h;
+    }
+  }
+  __syncthreads();
+  bin = out[0];
+  above = out[1];
+  __syncthreads();
+}
+
+// One block per row: the top k (<= 2048) of the row's valid scores [0, pos], ties at the k-th by lowest index, in a
+// fixed order: the keys above the k-th's 12-bit bin in index order, then the picks from that bin in index order (so
+// two runs give the same list, and attention sums in the same order).
+// Pass 1: a histogram of the keys' top 12 bits. Pass 2: the keys above the k-th's bin straight to idx (an ordered
+// compaction: per-thread counts, a block scan), the bin's own keys with their indices to LDS. Then the bin's k-th by
+// two 10-bit radix passes over LDS and its picks. A bin too full for LDS (many equal or near-equal scores) takes those
+// two passes and the picks over the row instead. Each thread reads 16 consecutive scores a turn (four 16-byte loads in
+// flight): the row is read twice, at the memory's speed rather than its latency.
+constexpr int kTopkThreads = 256, kTopkPerThread = 16, kTopkCap = 3072;
+
+__global__ __launch_bounds__(kTopkThreads) void topk_kernel(const float* scores, int ld, const int32_t* pos, int k,
+                                                            int32_t* idx) {
+  constexpr int NT = kTopkThreads, V = kTopkPerThread, TILE = NT * V, CAP = kTopkCap;
+  __shared__ union {
+    uint32_t hist[4096];
+    struct {
+      uint32_t key[CAP];
+      int32_t at[CAP];
+    } cand;
+  } sm;
+  __shared__ uint32_t rh[1024];
+  __shared__ uint32_t wsum[NT / 32];
+  __shared__ uint32_t sel[2];
+  const int t = blockIdx.x, p = pos[t], tid = threadIdx.x;
   if (p < k) return;
   const int n = p + 1;
   const float* row = scores + size_t(t) * ld;
   int32_t* out = idx + size_t(t) * k;
-  uint32_t prefix = 0, need = uint32_t(k);
-  for (int pass = 3; pass >= 0; --pass) {
-    hist[tid] = 0;
-    __syncthreads();
-    const uint32_t mask_hi = pass == 3 ? 0u : (0xffffffffu << ((pass + 1) * 8));
-    for (int i = tid; i < n; i += NT) {
-      const uint32_t key = sort_key(row[i]);
-      if ((key & mask_hi) != (prefix & mask_hi)) continue;
-      atomicAdd(&hist[(key >> (pass * 8)) & 0xffu], 1u);
+  // the thread's 16 scores of the tile at e0 (keys of invalid positions 0: never counted, never picked)
+  const auto load = [&](int e0, uint32_t (&key)[V]) {
+    const int e = e0 + tid * V;
+#pragma unroll
+    for (int u = 0; u < V / 4; ++u) {
+      float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (e + 4 * u < n) v = *reinterpret_cast<const float4*>(row + e + 4 * u);  // ld: a multiple of 64
+      key[4 * u] = e + 4 * u < n ? sort_key(v.x) : 0u;
+      key[4 * u + 1] = e + 4 * u + 1 < n ? sort_key(v.y) : 0u;
+      key[4 * u + 2] = e + 4 * u + 2 < n ? sort_key(v.z) : 0u;
+      key[4 * u + 3] = e + 4 * u + 3 < n ? sort_key(v.w) : 0u;
     }
-    __syncthreads();
-    if (wave == 0) {  // the bucket b where the count from the top reaches need
-      uint32_t h[8], sum = 0;
+  };
+  for (int i = tid; i < 4096; i += NT) sm.hist[i] = 0;
+  __syncthreads();
+  for (int e0 = 0; e0 < n; e0 += TILE) {  // pass 1
+    uint32_t key[V];
+    load(e0, key);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) sum += (h[j] = hist[lane * 8 + j]);
-      uint32_t incl = sum;  // sum over lanes >= lane
+    for (int j = 0; j < V; ++j)
+      if (key[j]) atomicAdd(&sm.hist[key[j] >> 20], 1u);
+  }
+  __syncthreads();
+  uint32_t b, above;
+  select_bin<NT, 4096>(sm.hist, uint32_t(k), wsum, sel, b, above);
+  const uint32_t in_bin = sm.hist[b];
+  __syncthreads();  // hist read: its space becomes the candidates'
+  const bool fits = in_bin <= uint32_t(CAP);
+  // pass 2: above the bin -> out [0, above) in index order; the bin -> the candidates in index order (if they fit)
+  uint32_t base_a = 0, base_c = 0;
+  for (int e0 = 0; e0 < n; e0 += TILE) {
+    uint32_t key[V];
+    load(e0, key);
+    uint32_t na = 0, nc = 0;
 #pragma unroll
-      for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t v = __shfl_down(incl, off);
-        if (lane + off < 32) incl += v;
-      }
-      uint32_t cum = incl - sum;
+    for (int j = 0; j < V; ++j) {
+      const uint32_t d = key[j] >> 20;
+      na += key[j] && d > b;
+      nc += key[j] && d == b;
+    }
+    uint32_t total;
+    const uint32_t ex = block_exclusive_scan<NT>(na | (nc << 16), wsum, total);
+    uint32_t oa = base_a + (ex & 0xffffu), oc = base_c + (ex >> 16);
+    const int e = e0 + tid * V;
 #pragma unroll
-      for (int j = 7; j >= 0; --j) {
-        if (cum < need && cum + h[j] >= need) {
-          prefix_sel = prefix | (uint32_t(lane * 8 + j) << (pass * 8));
-          need_sel = need - cum;
-        }
-        cum += h[j];
+    for (int j = 0; j < V; ++j) {
+      if (!key[j]) continue;
+      const uint32_t d = key[j] >> 20;
+      if (d > b) out[oa++] = e + j;
+      else if (d == b) {
+        if (fits) sm.cand.key[oc] = key[j], sm.cand.at[oc] = e + j;
+        ++oc;
       }
     }
-    __syncthreads();
-    prefix = prefix_sel;
-    need = need_sel;
+    base_a += total & 0xffffu;
+    base_c += total >> 16;
   }
-  if (tid == 0) count_above = 0;
   __syncthreads();
-  for (int i0 = 0; i0 < n; i0 += NT) {  // the keys above the k-th
-    const int i = i0 + tid;
-    const bool above = i < n && sort_key(row[i]) > prefix;
-    const uint64_t ballot = __ballot(above);
-    const uint32_t cnt = uint32_t(__popcll(ballot)), before = uint32_t(__popcll(ballot & ((1ull << lane) - 1)));
-    uint32_t base = 0;
-    if (lane == 0 && cnt) base = atomicAdd(&count_above, cnt);
-    base = __shfl(base, 0);
-    if (above) out[base + before] = i;
-  }
-  // the ties at the k-th, lowest indices first: thread j's range [j c, (j + 1) c)
-  const int c = (n + NT - 1) / NT, lo = min(n, tid * c), hi = min(n, lo + c);
-  uint32_t ties = 0;
-  for (int i = lo; i < hi; ++i) ties += sort_key(row[i]) == prefix;
-  uint32_t incl = ties;  // inclusive scan over the wave
+  // the k-th within the bin: bits 19..10, then 9..0
+  const uint32_t need = uint32_t(k) - above;
+  uint32_t d1, above1, d2, above2;
+  for (int i = tid; i < 1024; i += NT) rh[i] = 0;
+  __syncthreads();
+  if (fits) {
+    for (uint32_t i = tid; i < in_bin; i += NT) atomicAdd(&rh[(sm.cand.key[i] >> 10) & 1023u], 1u);
+  } else {
+    for (int e0 = 0; e0 < n; e0 += TILE) {
+      uint32_t key[V];
+      load(e0, key);
 #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const uint32_t v = __shfl_up(incl, off);
-    if (lane >= off) incl += v;
+      for (int j = 0; j < V; ++j)
+        if (key[j] && (key[j] >> 20) == b) atomicAdd(&rh[(key[j] >> 10) & 1023u], 1u);
+    }
   }
-  if (lane == 31) wsum[wave] = incl;
   __syncthreads();
-  uint32_t base = incl - ties;
-  for (int w = 0; w < wave; ++w) base += wsum[w];
-  if (ties && base < need) {
-    const uint32_t above = count_above;
-    for (int i = lo; i < hi && base < need; ++i)
-      if (sort_key(row[i]) == prefix) out[above + base++] = i;
+  select_bin<NT, 1024>(rh, need, wsum, sel, d1, above1);
+  for (int i = tid; i < 1024; i += NT) rh[i] = 0;
+  __syncthreads();
+  const uint32_t hi22 = (b << 10) | d1;
+  if (fits) {
+    for (uint32_t i = tid; i < in_bin; i += NT)
+      if ((sm.cand.key[i] >> 10) == hi22) atomicAdd(&rh[sm.cand.key[i] & 1023u], 1u);
+  } else {
+    for (int e0 = 0; e0 < n; e0 += TILE) {
+      uint32_t key[V];
+      load(e0, key);
+#pragma unroll
+      for (int j = 0; j < V; ++j)
+        if (key[j] && (key[j] >> 10) == hi22) atomicAdd(&rh[key[j] & 1023u], 1u);
+    }
+  }
+  __syncthreads();
+  select_bin<NT, 1024>(rh, need - above1, wsum, sel, d2, above2);
+  const uint32_t kth = (hi22 << 10) | d2, ties = need - above1 - above2;  // take the first `ties` keys equal to kth
+  // the bin's picks -> out [above, k) in index order: keys above kth, and the first `ties` equal to it
+  uint32_t base_o = above, base_t = 0;
+  const auto emit = [&](const uint32_t (&key)[V], const int32_t (&at)[V]) {
+    uint32_t ng = 0, ne = 0;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      ng += key[j] > kth && (key[j] >> 20) == b;
+      ne += key[j] == kth;
+    }
+    uint32_t total;
+    const uint32_t ex = block_exclusive_scan<NT>(ng | (ne << 16), wsum, total);
+    const uint32_t tie_before = base_t + (ex >> 16);  // ties at lower indices
+    uint32_t o = base_o + (ex & 0xffffu) + min(ex >> 16, ties > base_t ? ties - base_t : 0u), r = tie_before;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      if (key[j] > kth && (key[j] >> 20) == b) out[o++] = at[j];
+      else if (key[j] == kth) {
+        if (r < ties) out[o++] = at[j];
+        ++r;
+      }
+    }
+    const uint32_t te = total >> 16;
+    base_o += (total & 0xffffu) + min(te, ties > base_t ? ties - base_t : 0u);
+    base_t += te;
+  };
+  if (fits) {
+    for (uint32_t c0 = 0; c0 < in_bin; c0 += TILE) {
+      uint32_t key[V];
+      int32_t at[V];
+#pragma unroll
+      for (int j = 0; j < V; ++j) {
+        const uint32_t i = c0 + uint32_t(tid * V + j);
+        key[j] = i < in_bin ? sm.cand.key[i] : 0u;
+        at[j] = i < in_bin ? sm.cand.at[i] : 0;
+      }
+      emit(key, at);
+    }
+  } else {
+    for (int e0 = 0; e0 < n && base_o < uint32_t(k); e0 += TILE) {
+      uint32_t key[V];
+      int32_t at[V];
+      load(e0, key);
+#pragma unroll
+      for (int j = 0; j < V; ++j) at[j] = e0 + tid * V + j;
+      emit(key, at);
+    }
   }
 }
 
@@ -1834,7 +1977,7 @@ void nc_idx_scores(const float* qf, const float* wf, const int32_t* row_slot, co
 
 void nc_topk(const float* scores, int ld, const int32_t* pos, int T, int k, int32_t* idx, hipStream_t st) {
   if (T <= 0) return;
-  topk_kernel<<<T, 256, 0, st>>>(scores, ld, pos, k, idx);
+  topk_kernel<<<T, kTopkThreads, 0, st>>>(scores, ld, pos, k, idx);
   UH_CHECK_LAUNCH();
 }
 

@@ -1,0 +1,41 @@
+NemoChonk Nano at long contexts, 2026-12-18: the indexer's top-k before (0092a66) and after (its two-pass rewrite).
+The Radeon 8060S iGPU alone (HIP_VISIBLE_DEVICES=2), nothing else on it. Prompt: the 32k code corpus
+(ids_code32768.bin) tiled 14 times; unholy-nemochonk-test --bench N --chunk 4096 --decode 32 (no drafts).
+
+== Served before (journal of unholy-nemochonk, 2026-12-16 .. 18, 113 requests; by prompt length) ==
+prompt   0k-100k: n 46, uncached median 2744, ttft median  2.2 s, prefill median 1234 tok/s, decode median 27.0 tok/s
+prompt 100k-200k: n 24, uncached median 9902, ttft median 22.3 s, prefill median  503 tok/s, decode median  9.6 tok/s
+prompt 200k-300k: n 27, uncached median 9104, ttft median 47.2 s, prefill median  209 tok/s, decode median 11.0 tok/s
+prompt 300k-500k: n 16, uncached median 6376, ttft median 56.0 s, prefill median  117 tok/s, decode median 10.8 tok/s
+Draft acceptance the same short and long (0.53 / 0.54, ~2.6 tokens a step): the long requests' steps took ~240 ms
+against ~96 ms, while a step without drafts lost only 12 ms from 32k to 400k: their steps shared other requests'
+prefill chunks, 18 s each at 400k.
+
+== Before (0092a66) ==
+prefill: 32768 tokens in 17.10 s, 1916 tok/s;    decode 54.6 ms/token at 32768
+prefill: 131072 tokens in 100.79 s, 1300 tok/s;  decode 58.0 ms/token at 131072
+prefill: 409600 tokens in 1163.12 s, 352 tok/s;  decode 66.6 ms/token at 409600
+the last 4096-token chunk, [405504, 409600): 18.52 s, 221 tok/s
+
+Kernel time per step (rocprofv3 --kernel-trace, tools/box/kernel-steps.py --marker embed_hc_kernel):
+  chunk at  24k: 2.43 s: GEMMs 1.63, sparse attention 0.18, top-k 0.14 (40 launches), DeltaProduct 0.14
+  chunk at 123k: 4.81 s: top-k 2.56 (176 launches), GEMMs 1.47, scores 0.21
+  chunk at 405k: 18.51 s: top-k 15.77 (512 launches of 64 rows, 31 ms each), GEMMs 1.46, scores 0.73
+  decode at 409k: 65.1 ms: GEMVs 41.3, top-k 10.7 (8 launches, 1.34 ms each), scores 1.9
+The top-k read each row six times, one 4-byte score per thread per turn followed by an LDS atomic: ~20 GB/s.
+
+== unholy-nc-indexer-test (random e4m3 keys; old -> new top-k, ms per launch) ==
+depth     1 row            4 rows           64 rows
+32768     0.087 -> 0.025   0.115 -> 0.024    0.379 -> 0.035
+131072    0.374 -> 0.068   0.388 -> 0.066    3.671 -> 0.159
+409600    1.164 -> 0.194   1.587 -> 0.196   29.241 -> 1.090  (two passes over 105 MB: ~190 GB/s)
+Picks equal to the CPU's selection in every case; the old kernel's order differed between two runs, the new one's not.
+
+== After ==
+the first chunk, [0, 4096): 1.99 s, 2059 tok/s
+chunk [126976, 131072): 2.455 s, 1668 tok/s;  decode 55.0 ms/token at 131072
+chunk [405504, 409600): 3.341 s, 1226 tok/s;  decode 57.7 ms/token at 409600
+Drafted at 131072 (--spec 96, shortlist head; the tiled corpus repeats, so 3.88 tokens a step): 25 steps in 2.11 s,
+84 ms a step (drafting 8 ms), 46.0 tok/s; plain 17.6 tok/s; the continuations agree on 96 of 96 tokens.
+Against the oracle (code4096, 4096-token steps): mean KL 5.10e-3, top-1 98.07% (before: 5.3-6.4e-3 run to run).
+unholy-nemochonk-test --roundtrip 2048 on code4096: 0 of 536870912 logits differ (before: KL ~5e-3).
