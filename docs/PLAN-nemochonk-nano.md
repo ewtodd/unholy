@@ -135,8 +135,8 @@ trained). The quarter that is dense in both still moves by 0.0016: the CPU oracl
 |---|---|---|
 | N0 | download, hashes, formats (done 2026-12-17) | - |
 | N1 | oracle (tools/ref/nemochonk_oracle/run.py) + tekken / chat format (mistral-common) | done 2026-12-17, below |
-| N2 | reference forward on the APU (simple kernels) | KL at the oracle's floor, code1024 + code4096 |
-| N3 | serve: one-device plan, chat, snapshots; MTP-3 | owner tries it in place of gufo-deepseek |
+| N2 | reference forward on the APU (simple kernels) | done 2026-12-17 (4c58de5): code1024 KL 3.42e-3 / 98.83% (floor 4.51e-3), code4096 5.60e-3 / 97.95% (floor 5.40e-3); same to every digit with 16-token steps in another slot |
+| N3 | serve: one-device plan, chat, snapshots; MTP-3 | serve, tekken (28124/28124 strings = mistral-common), v15 chat (0 differences over 3003 requests), prefix snapshots done 2026-12-17 (cbbb9c6); dev server :8300 decodes ~15 tok/s, prefill ~440 tok/s. MTP-3 open |
 | N4 | speed: GDP chunked prefill, MoE chunking, fused decode, shortlist drafts | prefill ~2000 tok/s to 128k; decode near the estimates |
 | N5 | vision; `llm-mode dual` with unholy on the APU (e-workstation `/etc/nixos`, owner deploys) | owner |
 
