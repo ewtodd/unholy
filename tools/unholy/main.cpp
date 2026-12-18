@@ -84,15 +84,18 @@
 #include "engine/engine.hpp"
 #include "engine/glm5_resident.hpp"
 #include "engine/hy4_resident.hpp"
+#include "engine/nemochonk_model.hpp"
 #include "engine/plan.hpp"
 #include "engine/resident.hpp"
 #include "model/dsv4.hpp"
 #include "model/family.hpp"
+#include "model/nemochonk.hpp"
 #include "model/safetensors.hpp"
 #include "server/openai.hpp"
 #include "text/chat.hpp"
 #include "text/glm_chat.hpp"
 #include "text/hy4_chat.hpp"
+#include "text/nemochonk_chat.hpp"
 #include "text/tokenizer.hpp"
 
 #ifndef UNHOLY_DATA_DIR
@@ -466,6 +469,48 @@ int serve_glm5(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only
 // (--vision, on by default): the vision tower on the APU, transformers' HYV4Flash processor layout. --routing-log FILE:
 // the expert picks of the runs that used it are half of the placement (the other half --profile's), and this run
 // adds its own every 10 minutes and at exit, so the hot experts follow the traffic over restarts.
+// NemoChonk Nano (Mistral 5 Nano, docs/PLAN-nemochonk-nano.md) on the Strix Halo's GPU alone: the first gfx1151 device
+// visible (run with HIP_VISIBLE_DEVICES limited to it beside radiance), the tekken tokenizer, Mistral's v15 chat format.
+// Prefix snapshots hold a slot's GDP and conv state (~28 MB each, default 32).
+int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
+  const auto tok = text::Tokenizer::load_tekken(o.model_dir + "/tekken.json");
+  const auto c = model::NemoChonkConfig::from_params(ck->config());
+  if (!o.model_name_set) o.scfg.model_name = "nemochonk-nano";
+  if (o.prefix_snapshots < 0) o.prefix_snapshots = 32;
+  if (o.spec_drafts > 0) {
+    std::printf("NemoChonk: speculative decoding is not wired up yet; --spec-drafts ignored\n");
+    o.spec_drafts = 0;
+  }
+  if (o.disk_snapshots > 0) {
+    std::printf("NemoChonk: no disk tier for its snapshots yet; --disk-snapshots ignored\n");
+    o.disk_snapshots = 0;
+  }
+  engine::NemoChonkGeometry geo;
+  geo.page_tokens = model::kPageTokens;
+  geo.max_seq = (o.max_seq + geo.page_tokens - 1) / geo.page_tokens * geo.page_tokens;
+  geo.max_slots = o.max_slots;
+  geo.max_tokens = o.max_batch;
+  geo.max_logit_rows = std::max(o.max_slots, 8);
+  geo.snapshots = o.prefix_snapshots;
+  long long kv_tokens = o.kv_tokens;
+  if (kv_tokens <= 0) kv_tokens = o.num_pages > 0 ? (long long)(o.num_pages) * geo.page_tokens : 2LL * geo.max_seq;
+  geo.num_pages = int((kv_tokens + geo.page_tokens - 1) / geo.page_tokens);
+  const double kv_gb = double(geo.num_pages) * geo.page_tokens * c.n_attn *
+                       (kernels::kNcKvRowBytes + kernels::kNcIdxRowBytes) / 1e9;
+  std::printf("geometry: kv pool %lld tokens (%d pages, %.1f GB), up to %d tokens per request, %d requests at once; "
+              "step %d tokens; %d prefix snapshots\n",
+              (long long)(geo.num_pages) * geo.page_tokens, geo.num_pages, kv_gb, geo.max_seq, o.max_slots,
+              o.max_batch, geo.snapshots);
+  if (plan_only) return 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  engine::NemoChonkModel model(c, *ck, geo, engine::nemochonk_find_apu());
+  std::printf("loaded %.1f GB of weights in %.1f s\n", double(model.weight_bytes()) / 1e9,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  std::fflush(stdout);
+  return run_server(model, tok, text::nemochonk_chat_format(), o, geo.max_seq, sigs, [](server::ServerConfig&) {},
+                    {c.eos});
+}
+
 int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
   const auto tok = text::Tokenizer::load(o.model_dir + "/tokenizer.json");
   const auto c = model::Hy4Config::from_hf(ck->config());
@@ -700,7 +745,7 @@ int serve(int argc, char** argv, bool plan_only) {
     case model::Family::Hy4Flash:
       return serve_hy4(o, std::move(ck), plan_only, sigs);
     case model::Family::NemoChonk:
-      throw std::runtime_error("NemoChonk Nano: serving is not wired up yet (unholy-nemochonk-test runs the forward)");
+      return serve_nemochonk(o, std::move(ck), plan_only, sigs);
   }
   return 1;
 }

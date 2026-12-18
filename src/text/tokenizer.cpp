@@ -526,7 +526,10 @@ Tokenizer Tokenizer::load_tekken(const std::string& path) {
     if (rank < 0 || rank >= n_special) throw std::runtime_error("tekken: special rank out of range");
     const std::string& str = sp.at("token_str").str();
     impl->pieces[size_t(rank)] = str;
-    impl->kind[size_t(rank)] = 3;
+    // Output markers the chat parser reads from the text stay in decoded text (added, not special): the
+    // non-control [THINK] / [/THINK], and the tool-call markers (vLLM keeps special tokens for Mistral's tool parser).
+    const bool keep = !sp.at("is_control").as_bool() || str == "[TOOL_CALLS]" || str == "[ARGS]" || str == "[CALL_ID]";
+    impl->kind[size_t(rank)] = keep ? 2 : 3;
     impl->added_ids[str] = rank;
     impl->pass1.add(str, rank);
   }

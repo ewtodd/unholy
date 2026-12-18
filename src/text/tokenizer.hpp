@@ -24,7 +24,9 @@ class Tokenizer {
   // default_num_special_tokens) and are cut out of the text like special added tokens; vocabulary rank r is id
   // num_special + r. Pieces are pre-tokenized by config.pattern; a piece that is itself a token is that token
   // (tiktoken's lookup), others merge the adjacent pair whose concatenation has the lowest rank. Matches
-  // mistral-common's Tekkenizer.encode on text without special-token strings (it never parses those).
+  // mistral-common's Tekkenizer.encode on text without special-token strings (it never parses those). Decoding
+  // with skip_special drops the control tokens except [TOOL_CALLS], [ARGS] and [CALL_ID]; [THINK] / [/THINK] are
+  // not control tokens in tekken.
   static Tokenizer load_tekken(const std::string& tekken_json);
   Tokenizer(Tokenizer&&) noexcept;
   Tokenizer& operator=(Tokenizer&&) noexcept;

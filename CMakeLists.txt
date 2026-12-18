@@ -207,7 +207,7 @@ target_link_libraries(unholy_server PUBLIC unholy_text unholy_sched unholy_visio
 add_executable(unholy tools/unholy/main.cpp)
 set_source_files_properties(tools/unholy/main.cpp PROPERTIES LANGUAGE HIP)
 target_compile_definitions(unholy PRIVATE UNHOLY_DATA_DIR="${CMAKE_INSTALL_PREFIX}/share/unholy")
-target_link_libraries(unholy PRIVATE unholy_server unholy_engine)
+target_link_libraries(unholy PRIVATE unholy_server unholy_engine unholy_nemochonk)
 
 add_executable(unholy-server-test tools/server_test/main.cpp)
 target_link_libraries(unholy-server-test PRIVATE unholy_server)

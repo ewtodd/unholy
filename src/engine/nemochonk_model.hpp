@@ -26,9 +26,13 @@ struct NemoChonkGeometry {
   int max_logit_rows = 512;  // rows whose logits a step returns
   int max_slots = 1;
   int max_seq = 4096;        // longest sequence (the indexer's score rows are this wide)
-  int page_tokens = 64;
-  int num_pages = 64;
+  int page_tokens = 256;
+  int num_pages = 16;
+  int snapshots = 0;         // prefix snapshots (a slot's GDP and conv state at a page boundary, ~28 MB each)
 };
+
+// The first gfx1151 device (the Strix Halo's GPU) among the visible ones.
+int nemochonk_find_apu();
 
 class NemoChonkModel : public StepModel {
  public:
@@ -43,6 +47,8 @@ class NemoChonkModel : public StepModel {
   int max_pages_per_seq() const override { return (g_.max_seq + g_.page_tokens - 1) / g_.page_tokens; }
   int num_pages() const override { return g_.num_pages; }
   int page_tokens() const override { return g_.page_tokens; }
+  int num_snapshots() const override { return g_.snapshots; }
+  size_t snapshot_bytes() const { return snap_bytes_; }
   void set_block_tables(const std::vector<int32_t>& tables) override;
   uint64_t submit(const StepInput& in) override;
   void wait(uint64_t ticket, std::vector<float>& logits) override;
@@ -71,6 +77,7 @@ class NemoChonkModel : public StepModel {
   };
 
   void load(const model::Checkpoint& ck);
+  void copy_state(int slot, int snap, bool to_snapshot);
   void forward(const StepInput& in);
   void gdp_mixer(const Block& b, int gi, int T, const kernels::NcBatch& batch);
   void attn_mixer(const Block& b, int ai, int T, int max_pos);
@@ -91,6 +98,9 @@ class NemoChonkModel : public StepModel {
   // per-slot state and caches
   std::vector<rt::DeviceBuffer> conv_state_, gdp_state_, kv_pool_, idx_pool_;
   rt::DeviceBuffer tables_;
+  rt::DeviceBuffer snaps_;  // [snapshots][per GDP layer: conv state, recurrent state]
+  size_t snap_bytes_ = 0;
+  static constexpr int kIdxRows = 64;  // the indexer selects for this many rows at a time (scores [rows][max_seq])
 
   // step buffers
   rt::DeviceBuffer ids_, pos_, row_slot_, logit_rows_;

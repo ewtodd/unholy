@@ -199,6 +199,17 @@ int* tiles_count(kernels::MoePlan* plan) {
 
 }  // namespace
 
+int nemochonk_find_apu() {
+  int n = 0;
+  UH_CHECK(hipGetDeviceCount(&n));
+  for (int d = 0; d < n; ++d) {
+    hipDeviceProp_t p;
+    UH_CHECK(hipGetDeviceProperties(&p, d));
+    if (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0) return d;
+  }
+  throw std::runtime_error("NemoChonk: no gfx1151 device visible");
+}
+
 NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint& ck, const NemoChonkGeometry& g,
                                int device)
     : c_(c), g_(g), dev_(device) {
@@ -223,6 +234,8 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
     idx_pool_.push_back(buf(rows * k::kNcIdxRowBytes));
   }
   tables_ = buf(S * max_pages_per_seq() * 4);
+  snap_bytes_ = size_t(c_.n_gdp) * (3 * C * 2 + size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4);
+  if (g_.snapshots > 0) snaps_ = buf(size_t(g_.snapshots) * snap_bytes_);
   // step buffers
   ids_ = buf(T * 4);
   pos_ = buf(T * 4);
@@ -245,7 +258,7 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
   kwo_ = buf(T * (c_.idx_dim + c_.idx_heads) * 2);
   qf_ = buf(T * c_.idx_heads * c_.idx_dim * 4);
   wf_ = buf(T * c_.idx_heads * 4);
-  scores_ = buf(T * size_t(g_.max_seq) * 4);
+  scores_ = buf(size_t(std::min(g_.max_tokens, kIdxRows)) * size_t(g_.max_seq) * 4);
   topidx_ = buf(T * c_.idx_topk * 4);
   ao_ = buf(T * c_.heads * c_.head_dim * 2);
   rlogits_ = buf(T * E * 4);
@@ -389,6 +402,21 @@ void NemoChonkModel::load(const Checkpoint& ck) {
   }
 }
 
+void NemoChonkModel::copy_state(int slot, int snap, bool to_snapshot) {
+  if (snap < 0 || snap >= g_.snapshots) throw std::runtime_error("NemoChonk: snapshot id");
+  const size_t C = size_t(c_.gdp_conv_dim()), conv = 3 * C * 2,
+               rec = size_t(c_.gdp_heads) * c_.gdp_v * c_.gdp_k * 4;
+  uint8_t* base = ptr<uint8_t>(snaps_) + size_t(snap) * snap_bytes_;
+  for (int gi = 0; gi < c_.n_gdp; ++gi) {
+    uint8_t* sc = base + size_t(gi) * (conv + rec);
+    uint8_t* sr = sc + conv;
+    uint8_t* cs = ptr<uint8_t>(conv_state_[size_t(gi)]) + size_t(slot) * conv;
+    uint8_t* rs = ptr<uint8_t>(gdp_state_[size_t(gi)]) + size_t(slot) * rec;
+    UH_CHECK(hipMemcpyAsync(to_snapshot ? sc : cs, to_snapshot ? cs : sc, conv, hipMemcpyDeviceToDevice, st_));
+    UH_CHECK(hipMemcpyAsync(to_snapshot ? sr : rs, to_snapshot ? rs : sr, rec, hipMemcpyDeviceToDevice, st_));
+  }
+}
+
 void NemoChonkModel::set_block_tables(const std::vector<int32_t>& tables) {
   rt::DeviceGuard guard(dev_);
   const size_t n = size_t(g_.max_slots) * max_pages_per_seq();
@@ -429,6 +457,7 @@ void NemoChonkModel::forward(const StepInput& in) {
   UH_CHECK(hipMemcpyAsync(row_slot_.data(), slot.data(), size_t(T) * 4, hipMemcpyHostToDevice, st_));
   if (L) UH_CHECK(hipMemcpyAsync(logit_rows_.data(), in.logit_rows.data(), size_t(L) * 4, hipMemcpyHostToDevice, st_));
 
+  for (const StateOp& op : in.restore) copy_state(op.slot, op.snapshot, false);
   bf16* X = ptr<bf16>(X_);
   k::embed_hc(ptr<int32_t>(ids_), ptr<bf16>(embed_), X, T, D, 3, st_);
   for (size_t bi = 0; bi < blocks_.size(); ++bi) {
@@ -457,6 +486,7 @@ void NemoChonkModel::forward(const StepInput& in) {
       k::nc_wide_write(X, T, D, ptr<bf16>(routed_), D, ptr<bf16>(shared_), D, fw, st_);
     }
   }
+  for (const StateOp& op : in.save) copy_state(op.slot, op.snapshot, true);
   last_rows_ = L;
   if (L) {
     k::nc_gather_rows(X, 3 * D, ptr<int32_t>(logit_rows_), ptr<bf16>(xl_), L, 3 * D, st_);
@@ -501,10 +531,16 @@ void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
     k::nc_fq32(ptr<bf16>(ln_), D, ptr<bf16>(ln_), D, T, D, st_);
     const int QI = c_.idx_heads * c_.idx_dim;
     lin(ptr<bf16>(ln_), D, ptr<bf16>(b.wq_b), ptr<bf16>(qi_), QI, T, QI, D, st_);
-    k::nc_idx_q(ptr<bf16>(qi_), ptr<bf16>(kwo_), KW, ptr<float>(qf_), ptr<float>(wf_), T, c_.idx_heads, st_);
-    k::nc_idx_scores(ptr<float>(qf_), ptr<float>(wf_), ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), ix,
-                     ptr<float>(scores_), g_.max_seq, max_pos + 1, T, c_.idx_heads, c_.idx_topk, st_);
-    k::nc_topk(ptr<float>(scores_), g_.max_seq, ptr<int32_t>(pos_), T, c_.idx_topk, ptr<int32_t>(topidx_), st_);
+    const int H = c_.idx_heads, K = c_.idx_topk;
+    k::nc_idx_q(ptr<bf16>(qi_), ptr<bf16>(kwo_), KW, ptr<float>(qf_), ptr<float>(wf_), T, H, st_);
+    for (int r0 = 0; r0 < T; r0 += kIdxRows) {  // scores [rows][max_seq] for a block of rows at a time
+      const int n = std::min(kIdxRows, T - r0);
+      k::nc_idx_scores(ptr<float>(qf_) + size_t(r0) * H * c_.idx_dim, ptr<float>(wf_) + size_t(r0) * H,
+                       ptr<int32_t>(row_slot_) + r0, ptr<int32_t>(pos_) + r0, ix, ptr<float>(scores_), g_.max_seq,
+                       max_pos + 1, n, H, K, st_);
+      k::nc_topk(ptr<float>(scores_), g_.max_seq, ptr<int32_t>(pos_) + r0, n, K, ptr<int32_t>(topidx_) + size_t(r0) * K,
+                 st_);
+    }
   }
   k::nc_sparse_attn(ptr<bf16>(qkv_), Q, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), kv, ptr<int32_t>(topidx_),
                     c_.idx_topk, ptr<bf16>(ao_), T, st_);
