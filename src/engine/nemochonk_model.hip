@@ -10,6 +10,7 @@
 #include <string>
 
 #include "kernels/gemm_wmma.hpp"
+#include "kernels/gemv.hpp"
 #include "kernels/glm_fast.hpp"
 #include "kernels/mx_moe.hpp"
 #include "kernels/nemochonk.hpp"
@@ -179,6 +180,17 @@ void conn(const Checkpoint& ck, const std::vector<int>& subs, const std::string&
 template <typename T>
 T* ptr(const rt::DeviceBuffer& b) {
   return b.as<T>();
+}
+
+// C = A W^T for bf16 weights: the GEMV for decode-sized steps where its K fits, else the WMMA GEMM.
+bool gemv_fits(int M, int K) { return M <= k::gemv_max_rows() && (K % 512 == 0 || (K < 512 && K % 64 == 0)); }
+void lin(const uint16_t* a, int lda, const uint16_t* w, uint16_t* c, int ldc, int M, int N, int K, hipStream_t st) {
+  if (gemv_fits(M, K)) k::gemv_bf16(a, lda, w, c, ldc, M, N, K, st);
+  else k::gemm_bf16_wmma(a, lda, w, c, ldc, M, N, K, st);
+}
+void lin_f32(const uint16_t* a, int lda, const uint16_t* w, float* c, int ldc, int M, int N, int K, hipStream_t st) {
+  if (gemv_fits(M, K)) k::gemv_bf16_f32out(a, lda, w, c, ldc, M, N, K, st);
+  else k::gemm_bf16_f32out_wmma(a, lda, w, c, ldc, M, N, K, st);
 }
 
 int* tiles_count(kernels::MoePlan* plan) {
@@ -450,15 +462,15 @@ void NemoChonkModel::forward(const StepInput& in) {
     k::nc_gather_rows(X, 3 * D, ptr<int32_t>(logit_rows_), ptr<bf16>(xl_), L, 3 * D, st_);
     k::nc_wide_read(ptr<bf16>(xl_), L, D, k::NcRead{{readout_[0], readout_[1], readout_[2]}}, ptr<bf16>(final_norm_),
                     c_.eps, ptr<bf16>(hl_), D, nullptr, st_);
-    k::gemm_bf16_f32out_wmma(ptr<bf16>(hl_), D, ptr<bf16>(out_w_), ptr<float>(logits_), c_.vocab, L, c_.vocab, D,
+    lin_f32(ptr<bf16>(hl_), D, ptr<bf16>(out_w_), ptr<float>(logits_), c_.vocab, L, c_.vocab, D,
                              st_);
   }
 }
 
 void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcBatch& batch) {
   const int D = c_.dim, C = c_.gdp_conv_dim(), H = c_.gdp_heads, N = c_.gdp_n, QG = c_.gdp_qkvg();
-  k::gemm_bf16_wmma(ptr<bf16>(xn_), D, ptr<bf16>(b.qkvg), ptr<bf16>(qkvg_), QG, T, QG, D, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(xn_), D, ptr<bf16>(b.db), ptr<bf16>(dbo_), c_.gdp_db(), T, c_.gdp_db(), D, st_);
+  lin(ptr<bf16>(xn_), D, ptr<bf16>(b.qkvg), ptr<bf16>(qkvg_), QG, T, QG, D, st_);
+  lin(ptr<bf16>(xn_), D, ptr<bf16>(b.db), ptr<bf16>(dbo_), c_.gdp_db(), T, c_.gdp_db(), D, st_);
   k::nc_gdp_conv(ptr<bf16>(qkvg_), QG, ptr<bf16>(conv_state_[size_t(gi)]), ptr<bf16>(b.conv_w), ptr<bf16>(ycv_), batch,
                  C, st_);
   k::nc_gdp_prep(ptr<bf16>(ycv_), C, ptr<bf16>(dbo_), ptr<float>(b.a_log), ptr<float>(b.dt_bias), ptr<float>(qn_),
@@ -467,7 +479,7 @@ void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcB
                       c_.gdp_qd() + c_.gdp_kd(), ptr<float>(gdp_state_[size_t(gi)]), ptr<bf16>(go_), batch, H, N, st_);
   k::nc_gated_norm(ptr<bf16>(go_), ptr<bf16>(qkvg_) + C, QG, ptr<bf16>(b.o_norm), c_.eps, ptr<bf16>(gn_), T, H,
                    c_.gdp_v, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(gn_), c_.gdp_od(), ptr<bf16>(b.wo), ptr<bf16>(y_), D, T, D, c_.gdp_od(), st_);
+  lin(ptr<bf16>(gn_), c_.gdp_od(), ptr<bf16>(b.wo), ptr<bf16>(y_), D, T, D, c_.gdp_od(), st_);
 }
 
 void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
@@ -476,11 +488,11 @@ void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
                       k::kNcKvRowBytes};
   const k::NcPaged ix{ptr<uint8_t>(idx_pool_[size_t(ai)]), ptr<int32_t>(tables_), max_pages_per_seq(),
                       g_.page_tokens, k::kNcIdxRowBytes};
-  k::gemm_bf16_wmma(ptr<bf16>(xq_), D, ptr<bf16>(b.qkv), ptr<bf16>(qkv_), Q, T, Q, D, st_);
+  lin(ptr<bf16>(xq_), D, ptr<bf16>(b.qkv), ptr<bf16>(qkv_), Q, T, Q, D, st_);
   const int koff = c_.heads * c_.head_dim, voff = koff + c_.head_dim;
   k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), kv, T, st_);
   // indexer keys (every row), queries and selection (rows past the top-k only)
-  k::gemm_bf16_wmma(ptr<bf16>(xn_), D, ptr<bf16>(b.kw), ptr<bf16>(kwo_), KW, T, KW, D, st_);
+  lin(ptr<bf16>(xn_), D, ptr<bf16>(b.kw), ptr<bf16>(kwo_), KW, T, KW, D, st_);
   k::nc_idx_k_write(ptr<bf16>(kwo_), KW, ptr<bf16>(b.k_norm_w), ptr<bf16>(b.k_norm_b), c_.idx_eps,
                     ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), ix, T, st_);
   if (max_pos >= c_.idx_topk) {
@@ -488,7 +500,7 @@ void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
                     st_);
     k::nc_fq32(ptr<bf16>(ln_), D, ptr<bf16>(ln_), D, T, D, st_);
     const int QI = c_.idx_heads * c_.idx_dim;
-    k::gemm_bf16_wmma(ptr<bf16>(ln_), D, ptr<bf16>(b.wq_b), ptr<bf16>(qi_), QI, T, QI, D, st_);
+    lin(ptr<bf16>(ln_), D, ptr<bf16>(b.wq_b), ptr<bf16>(qi_), QI, T, QI, D, st_);
     k::nc_idx_q(ptr<bf16>(qi_), ptr<bf16>(kwo_), KW, ptr<float>(qf_), ptr<float>(wf_), T, c_.idx_heads, st_);
     k::nc_idx_scores(ptr<float>(qf_), ptr<float>(wf_), ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), ix,
                      ptr<float>(scores_), g_.max_seq, max_pos + 1, T, c_.idx_heads, c_.idx_topk, st_);
@@ -498,21 +510,21 @@ void NemoChonkModel::attn_mixer(const Block& b, int ai, int T, int max_pos) {
                     c_.idx_topk, ptr<bf16>(ao_), T, st_);
   const int AO = c_.heads * c_.head_dim;
   k::nc_fq32(ptr<bf16>(ao_), AO, ptr<bf16>(ao_), AO, T, AO, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(ao_), AO, ptr<bf16>(b.attn_o), ptr<bf16>(y_), D, T, D, AO, st_);
+  lin(ptr<bf16>(ao_), AO, ptr<bf16>(b.attn_o), ptr<bf16>(y_), D, T, D, AO, st_);
 }
 
 void NemoChonkModel::dense_mlp(const Block& b, int T) {
   const int D = c_.dim, I = c_.inter;
-  k::gemm_bf16_wmma(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(dh_), I, T, I, D, st_);
+  lin(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(dh_), I, T, I, D, st_);
   k::nc_relu2(ptr<bf16>(dh_), I, T, I, c_.clamp, false, true, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(dh_), I, ptr<bf16>(b.w2), ptr<bf16>(y_), D, T, D, I, st_);
+  lin(ptr<bf16>(dh_), I, ptr<bf16>(b.w2), ptr<bf16>(y_), D, T, D, I, st_);
 }
 
 void NemoChonkModel::moe(const Block& b, int T) {
   const int D = c_.dim, E = c_.n_experts, K = c_.n_active, Lt = c_.latent, I = c_.moe_inter;
   const int P = T * K;
   // router (fp32 logits of the shortcut read) and the dispatch
-  k::gemm_bf16_f32out_wmma(ptr<bf16>(sc_), D, ptr<bf16>(b.gate), ptr<float>(rlogits_), E, T, E, D, st_);
+  lin_f32(ptr<bf16>(sc_), D, ptr<bf16>(b.gate), ptr<float>(rlogits_), E, T, E, D, st_);
   k::glm_route(ptr<float>(rlogits_), ptr<float>(b.router_bias), ptr<int32_t>(sel_), ptr<float>(wt_), T, E, K,
                c_.route_scale, st_);
   auto* plan = ptr<k::MoePlan>(plan_);
@@ -522,7 +534,7 @@ void NemoChonkModel::moe(const Block& b, int T) {
   k::moe_scatter(ptr<int32_t>(sel_), ptr<float>(wt_), T, K, ptr<int32_t>(off_), ptr<int32_t>(fill_),
                  ptr<int32_t>(eidx_), ptr<float>(ewt_), ptr<int32_t>(row_expert_), ptr<int32_t>(pidx_), st_);
   // routed: latent down, experts, combine, norm, up
-  k::gemm_bf16_wmma(ptr<bf16>(sc_), D, ptr<bf16>(b.down), ptr<bf16>(rin_), Lt, T, Lt, D, st_);
+  lin(ptr<bf16>(sc_), D, ptr<bf16>(b.down), ptr<bf16>(rin_), Lt, T, Lt, D, st_);
   k::nc_moe_gather_fq(ptr<bf16>(rin_), Lt, ptr<int32_t>(eidx_), ptr<bf16>(xa_), P, Lt, st_);
   const auto* tab = ptr<const uint8_t* const>(b.tabs);
   k::mx_grouped_gemm(ptr<bf16>(xa_), Lt, ptr<k::Exl3Tile>(tiles_), max_tiles_, tab, tab + E, ptr<bf16>(eh_), I, I,
@@ -532,11 +544,11 @@ void NemoChonkModel::moe(const Block& b, int T) {
                      ptr<bf16>(ey_), Lt, Lt, st_, tiles_count(plan));
   k::nc_moe_combine(ptr<bf16>(ey_), ptr<int32_t>(pidx_), ptr<float>(ewt_), ptr<bf16>(racc_), T, K, Lt, st_);
   k::rmsnorm(ptr<bf16>(racc_), Lt, ptr<bf16>(b.routed_norm), ptr<bf16>(rn_), Lt, T, Lt, c_.eps, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(rn_), Lt, ptr<bf16>(b.up), ptr<bf16>(routed_), D, T, D, Lt, st_);
+  lin(ptr<bf16>(rn_), Lt, ptr<bf16>(b.up), ptr<bf16>(routed_), D, T, D, Lt, st_);
   // shared expert on the ffn read
-  k::gemm_bf16_wmma(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(sh_), I, T, I, D, st_);
+  lin(ptr<bf16>(fq_), D, ptr<bf16>(b.w1), ptr<bf16>(sh_), I, T, I, D, st_);
   k::nc_relu2(ptr<bf16>(sh_), I, T, I, c_.clamp, false, true, st_);
-  k::gemm_bf16_wmma(ptr<bf16>(sh_), I, ptr<bf16>(b.w2), ptr<bf16>(shared_), D, T, D, I, st_);
+  lin(ptr<bf16>(sh_), I, ptr<bf16>(b.w2), ptr<bf16>(shared_), D, T, D, I, st_);
 }
 
 }  // namespace unholy::engine

@@ -1,6 +1,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include "text/tokenizer.hpp"
 
+#include <array>
 #include <pcre2.h>
 
 #include <fstream>
@@ -473,6 +474,91 @@ Tokenizer Tokenizer::load(const std::string& path) {
   };
   impl->bos = find("<｜begin▁of▁sentence｜>");
   impl->eos = find("<｜end▁of▁sentence｜>");
+  return Tokenizer(std::move(impl));
+}
+
+namespace {
+std::string base64_decode(std::string_view in) {
+  static const auto table = [] {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; ++i) t[uint8_t(a[i])] = int8_t(i);
+    return t;
+  }();
+  std::string out;
+  uint32_t acc = 0;
+  int bits = 0;
+  for (const char ch : in) {
+    if (ch == '=') break;
+    const int v = table[uint8_t(ch)];
+    if (v < 0) throw std::runtime_error("tekken: bad base64");
+    acc = (acc << 6) | uint32_t(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(char((acc >> bits) & 0xff));
+    }
+  }
+  return out;
+}
+}  // namespace
+
+Tokenizer Tokenizer::load_tekken(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("tokenizer: cannot open " + path);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  const json::Value root = json::parse(ss.str());
+  auto impl = std::make_unique<Impl>();
+  const json::Value& cfg = root.at("config");
+  const auto n_special = int32_t(cfg.at("default_num_special_tokens").as_int());
+  const auto vocab_size = int32_t(cfg.at("default_vocab_size").as_int());
+  const auto& vocab = root.at("vocab").items();
+  const int32_t n_vocab = std::min(int32_t(vocab.size()), vocab_size - n_special);
+  impl->pieces.assign(size_t(n_special + n_vocab), {});
+  impl->kind.assign(size_t(n_special + n_vocab), 0);
+  impl->ignore_merges = true;  // tiktoken: a piece that is a token is that token
+
+  const auto& specials = root.at("special_tokens").items();
+  for (const auto& sp : specials) {
+    const auto rank = int32_t(sp.at("rank").as_int());
+    if (rank < 0 || rank >= n_special) throw std::runtime_error("tekken: special rank out of range");
+    const std::string& str = sp.at("token_str").str();
+    impl->pieces[size_t(rank)] = str;
+    impl->kind[size_t(rank)] = 3;
+    impl->added_ids[str] = rank;
+    impl->pass1.add(str, rank);
+  }
+  for (int b = 0; b < 256; ++b) impl->byte_id[b] = -1;
+  impl->word_ids.reserve(size_t(n_vocab));
+  for (const auto& v : vocab) {
+    const auto rank = int32_t(v.at("rank").as_int());
+    if (rank >= n_vocab) continue;
+    const int32_t id = n_special + rank;
+    std::string bytes = base64_decode(v.at("token_bytes").str());
+    if (bytes.size() == 1) impl->byte_id[uint8_t(bytes[0])] = id;
+    impl->kind[size_t(id)] = 1;
+    impl->word_ids.emplace(bytes, id);
+    impl->pieces[size_t(id)] = std::move(bytes);
+  }
+  for (int b = 0; b < 256; ++b)
+    if (impl->byte_id[b] < 0) throw std::runtime_error("tekken: byte " + std::to_string(b) + " has no token");
+  // The pair (a, b) merges into a + b, with a + b's rank, wherever all three are tokens.
+  impl->merges.reserve(size_t(n_vocab) * 4);
+  for (int32_t id = n_special; id < n_special + n_vocab; ++id) {
+    const std::string& t = impl->pieces[size_t(id)];
+    for (size_t i = 1; i < t.size(); ++i) {
+      const auto l = impl->word_ids.find(t.substr(0, i));
+      if (l == impl->word_ids.end()) continue;
+      const auto r = impl->word_ids.find(t.substr(i));
+      if (r == impl->word_ids.end()) continue;
+      impl->merges.emplace(Impl::key(l->second, r->second), std::make_pair(id, id));
+    }
+  }
+  impl->splits.emplace_back(cfg.at("pattern").str());
+  impl->bos = impl->added_ids.count("<s>") ? impl->added_ids["<s>"] : -1;
+  impl->eos = impl->added_ids.count("</s>") ? impl->added_ids["</s>"] : -1;
   return Tokenizer(std::move(impl));
 }
 

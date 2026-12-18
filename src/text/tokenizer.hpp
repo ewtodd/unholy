@@ -20,6 +20,12 @@ namespace unholy::text {
 class Tokenizer {
  public:
   static Tokenizer load(const std::string& tokenizer_json);
+  // A Mistral tekken.json (tiktoken-style byte BPE by rank, NemoChonk): special tokens are ids [0,
+  // default_num_special_tokens) and are cut out of the text like special added tokens; vocabulary rank r is id
+  // num_special + r. Pieces are pre-tokenized by config.pattern; a piece that is itself a token is that token
+  // (tiktoken's lookup), others merge the adjacent pair whose concatenation has the lowest rank. Matches
+  // mistral-common's Tekkenizer.encode on text without special-token strings (it never parses those).
+  static Tokenizer load_tekken(const std::string& tekken_json);
   Tokenizer(Tokenizer&&) noexcept;
   Tokenizer& operator=(Tokenizer&&) noexcept;
   ~Tokenizer();

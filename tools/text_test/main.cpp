@@ -50,13 +50,21 @@ int usage() {
 
 }  // namespace
 
+// tokenizer.json, or a Mistral tekken.json (by name).
+text::Tokenizer load_tok(const std::string& path) {
+  const std::string tail = "tekken.json";
+  if (path.size() >= tail.size() && path.compare(path.size() - tail.size(), tail.size(), tail) == 0)
+    return text::Tokenizer::load_tekken(path);
+  return text::Tokenizer::load(path);
+}
+
 int main(int argc, char** argv) {
   if (argc < 3) return usage();
   const std::string cmd = argv[1];
   try {
     Value out = Value::array();
     if (cmd == "tokenize" && argc == 4) {
-      const auto tok = text::Tokenizer::load(argv[2]);
+      const auto tok = load_tok(argv[2]);
       const Value in = json::parse(slurp(argv[3]));
       for (const Value& s : in.items()) {
         Value ids = Value::array();
@@ -64,7 +72,7 @@ int main(int argc, char** argv) {
         out.push_back(std::move(ids));
       }
     } else if (cmd == "decode" && argc == 4) {
-      const auto tok = text::Tokenizer::load(argv[2]);
+      const auto tok = load_tok(argv[2]);
       const Value in = json::parse(slurp(argv[3]));
       for (const Value& a : in.items()) {
         std::vector<int32_t> ids;
@@ -165,7 +173,7 @@ int main(int argc, char** argv) {
       }
     } else if (cmd == "bench" && argc == 4) {
       const auto t0 = std::chrono::steady_clock::now();
-      const auto tok = text::Tokenizer::load(argv[2]);
+      const auto tok = load_tok(argv[2]);
       const auto t1 = std::chrono::steady_clock::now();
       const std::string s = slurp(argv[3]);
       const auto ids = tok.encode(s);
