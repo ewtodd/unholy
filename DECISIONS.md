@@ -2125,3 +2125,27 @@ steps (longest wait 2.8 s), 2.0 with --long-prefill-token-threshold 1024 (0.9 s)
 stays off: it cannot keep a decoder going there (even 1024 tokens at that depth take ~0.9 s); that would take
 decode-only steps between prefill steps, a share of the APU's time taken from the prefill, a policy for the owner.
 
+## 2026-12-18 — Decode-only steps beside long prefill steps (--decode-share, default 1/3)
+
+vLLM's scheduler (and unholy's until now) puts every decode in each step first and fills the rest of the token budget
+with prefill chunks: a decoder gets one token per prefill step. On a datacenter GPU a step of a few thousand tokens
+takes well under 100 ms; on the APU, deep in a long context, a NemoChonk step takes ~3 s and even 1024 tokens ~0.9 s,
+so capping the prefill (the entry above) cannot keep a decoder going. With several agents, one agent's long turn
+stalled the others for its whole prefill (before the top-k fix, ~1 minute at 300k+).
+
+Now (EngineConfig::decode_share, --decode-share F, default 1/3 on the command line, 0 in the library): while requests
+decode beside prefills, the engine counts the time of prefill steps of at least decode_share_min_s (0.25 s) and of the
+decode-only steps it gives the decoders; a step leaves the prefills out while the decode time is below F / (1 - F) of
+the prefill time, and the counts start over when the two stop competing. Decodes still ride in every prefill step.
+With two steps in flight (Hy4), a prefill step counts when it was submitted while they competed (only one of two can
+carry a decoder), and during a decode turn no prefill is submitted while the decoders' step is in flight.
+
+Checked: unholy-sched-test, a mode with the share always on (no minimum step time) over every configuration: outputs
+equal to the reference simulation; a timing case (fake steps of 1 ms + 20 us a token, A decoding while B's 12k prompt
+prefills) at 1 and 2 steps in flight: 0.31 / 0.32 of B's prefill time went to A at 1/3, 0.47 / 0.48 at 1/2 (B's last
+step's share goes unused when B finishes). Served, NemoChonk (tools/box/decode-during-prefill.py, the unit's flags, B
+adding ~11-13k tokens on a cached 238k prefix): A 1.0 tok/s while B prefilled at 0, 10.7 at 1/3, 13.4 at 1/2; B's
+prefill 1362 / 872 / 637 tok/s (first token after 8.5 / 12.7 / 20.1 s). A's longest wait stays one prefill step
+(~2.8 s at that depth); the share goes between steps. Hy4 gets the same default: checked on the CPU only so far (the
+cards were radiance's).
+

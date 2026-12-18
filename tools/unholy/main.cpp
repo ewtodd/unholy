@@ -43,6 +43,9 @@
 // --long-prefill-token-threshold N / --long-prefill-token-threshold-adaptive 1: vLLM's per-request cap
 // (when more than one request is running or waiting; adaptive: never below budget / requests). Off.
 // --decode-split 1: decoding requests go in two alternating steps (default 0: every decoder in every step).
+// --decode-share F: while requests decode beside long prefill steps (over 0.25 s each: deep in a long context), up to
+// this share of the time goes to steps of the decodes alone between them (default 1/3; 0: off, vLLM's way, where a
+// decode gets one token a prefill step). The prefills lose that share of their speed.
 // The routed experts' GEMVs serve steps of up to 64 tokens (verify steps of several streams; UNHOLY_MX_GEMV_TOKENS
 // overrides it).
 //
@@ -104,6 +107,7 @@ int usage() {
                "                    [--spec-drafts N] [--spec-min-conf C] [--log-interval S]\n"
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
+               "                    [--decode-share F]\n"
                "                    [--vision 0|1] [--engram DIR]\n"
                "                    [--experts-gguf FILE | --apu-experts-gguf FILE [--expert-cache N]] [--tp2 0|1]\n");
   return 2;
@@ -167,6 +171,8 @@ std::string engine_line(const engine::EngineStats& a, const engine::EngineStats&
                b.store_snaps, double(b.store_bytes) / 1e9, (unsigned long long)(b.store_hits - a.store_hits),
                d(a.store_read_bytes, b.store_read_bytes) / 1e6, d(a.store_write_bytes, b.store_write_bytes) / 1e6);
   if (b.preemptions > a.preemptions) out += fmt(" | preempted %llu", (unsigned long long)(b.preemptions - a.preemptions));
+  if (b.decode_share_steps > a.decode_share_steps)
+    out += fmt(" | decode-only steps %llu", (unsigned long long)(b.decode_share_steps - a.decode_share_steps));
   if (spec && b.spec_steps > a.spec_steps) {
     const double drafted = d(a.spec_drafted, b.spec_drafted), accepted = d(a.spec_accepted, b.spec_accepted);
     out += fmt(" | drafts accepted %.1f%%, %.2f tok/step, by position", drafted > 0 ? 100.0 * accepted / drafted : 0.0,
@@ -206,6 +212,7 @@ struct Options {
   int long_prefill_threshold = 0;
   bool long_prefill_adaptive = false;
   bool decode_split = false;
+  double decode_share = 1.0 / 3;
 };
 
 // The prefix store's key (--snapshot-dir): what computed its entries, so entries computed differently are never read
@@ -256,6 +263,7 @@ int run_server(engine::StepModel& model, const text::Tokenizer& tok, const text:
   ecfg.long_prefill_threshold = o.long_prefill_threshold;
   ecfg.long_prefill_adaptive = o.long_prefill_adaptive;
   ecfg.decode_split = o.decode_split;
+  ecfg.decode_share = o.decode_share;
   ecfg.snapshot_dir = o.snapshot_dir;
   if (!o.snapshot_dir.empty()) {
     ecfg.store_key = store_key(model, family, store_ident);
@@ -586,6 +594,10 @@ int serve(int argc, char** argv, bool plan_only) {
     } else if (a == "--long-prefill-token-threshold") o.long_prefill_threshold = std::stoi(v);
     else if (a == "--long-prefill-token-threshold-adaptive") o.long_prefill_adaptive = v != "0" && v != "off" && v != "false";
     else if (a == "--decode-split") o.decode_split = v != "0" && v != "off" && v != "false";
+    else if (a == "--decode-share") {
+      o.decode_share = std::stod(v);
+      if (!(o.decode_share >= 0 && o.decode_share < 1)) throw std::runtime_error("--decode-share: 0 <= F < 1");
+    }
     else return usage();
   }
   if (o.model_dir.empty()) return usage();

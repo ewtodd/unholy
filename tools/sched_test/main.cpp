@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +58,7 @@ int32_t next_token(const std::vector<int32_t>& seq) {
 class FakeModel final : public StepModel {
  public:
   std::chrono::microseconds wait_delay{0};  // each wait() takes this long (the device time of a step)
+  std::chrono::microseconds token_delay{0};  // and this long per token of the step (prefill steps take longer)
   FakeModel(int slots, int pages_per_seq, int pages, int page_tokens, int max_tokens, int inflight, int snapshots,
             int draft_block)
       : inflight_(inflight), slots_(slots), ppseq_(pages_per_seq), pages_(pages), page_(page_tokens), max_tokens_(max_tokens),
@@ -155,14 +157,17 @@ class FakeModel final : public StepModel {
     std::vector<float> logits;
     run(in, logits);
     pending_.push_back({next_, std::move(logits)});
+    pending_tokens_.push_back(int(in.ids.size()));
     max_seen = std::max(max_seen, int(pending_.size()));
     return next_++;
   }
   void wait(uint64_t ticket, std::vector<float>& logits) override {
-    if (wait_delay.count() > 0) std::this_thread::sleep_for(wait_delay);
     if (pending_.empty() || pending_.front().first != ticket) throw std::runtime_error("fake: out-of-order wait");
+    const auto delay = wait_delay + token_delay * pending_tokens_.front();
+    if (delay.count() > 0) std::this_thread::sleep_for(delay);
     logits = std::move(pending_.front().second);
     pending_.pop_front();
+    pending_tokens_.pop_front();
   }
   void run(const StepInput& in, std::vector<float>& logits) {
     ++steps;
@@ -249,6 +254,7 @@ class FakeModel final : public StepModel {
   }
   int inflight_;
   std::deque<std::pair<uint64_t, std::vector<float>>> pending_;
+  std::deque<int> pending_tokens_;
   uint64_t next_ = 1;
   int slots_, ppseq_, pages_, page_, max_tokens_, snapshots_, draft_block_;
   std::vector<int32_t> store_, tables_;
@@ -1050,6 +1056,82 @@ int metrics_test() {
 
 }  // namespace
 
+// decode_share: request A decodes while B's 12k-token prompt prefills (fake steps: 1 ms + 20 us a token, so 2048-token
+// prefill steps take ~42 ms and decode steps ~1 ms). The share of B's prefill time that went to decode-only steps
+// (from how much longer it took than without them) must be near the configured one, and both outputs equal the
+// reference. Returns B's prefill window in seconds through `window` (share 0: the baseline).
+int share_test(int inflight, double share, double baseline, double& window) {
+  int bad = 0;
+  FakeModel model(4, 64, 400, 256, 2048, inflight, 0, 0);
+  model.wait_delay = std::chrono::microseconds(1000);
+  model.token_delay = std::chrono::microseconds(20);
+  EngineConfig ec;
+  ec.max_batch_tokens = 2048;
+  ec.decode_share = share;
+  ec.decode_share_min_s = 0.01;
+  ec.prefix_cache = false;
+  try {
+    Engine eng(model, ec, false);
+    Result r[2];
+    std::vector<double> a_times;
+    double b_first = 0;
+    const std::vector<int32_t> pa = distinct_prompt(1, 100), pb = distinct_prompt(2, 12288);
+    const auto submit = [&](int i, const std::vector<int32_t>& p, int max_tokens) {
+      GenRequest q;
+      q.prompt = p;
+      q.max_tokens = max_tokens;
+      q.ignore_eos = i == 0;  // A decodes through B's prefill
+      q.sampling.temperature = 0.0f;
+      eng.submit(std::move(q), [&r, &a_times, &b_first, i](GenOutput&& o) {
+        if (i == 0)
+          for (size_t k = 0; k < o.tokens.size(); ++k) a_times.push_back(now_s());
+        if (i == 1 && b_first == 0 && !o.tokens.empty()) b_first = now_s();
+        r[i].tokens.insert(r[i].tokens.end(), o.tokens.begin(), o.tokens.end());
+        if (o.finished) r[i].finished = true, r[i].reason = o.reason;
+      });
+    };
+    const double t0 = now_s();
+    const auto step = [&] {
+      if (!eng.iterate()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+      if (now_s() - t0 > 120) throw std::runtime_error("timeout");
+    };
+    submit(0, pa, 1200);
+    while (r[0].tokens.size() < 20) step();
+    const double tb = now_s();
+    submit(1, pb, 2);
+    while (!r[1].finished) step();
+    while (!r[0].finished) step();
+    window = b_first - tb;
+    size_t during = 0;
+    for (const double t : a_times) during += t >= tb && t < b_first;
+    FinishReason why;
+    std::vector<int32_t> seq = pa, ref_a;  // A's reference, through EOS
+    for (int k = 0; k < 1200; ++k) ref_a.push_back(next_token(seq)), seq.push_back(ref_a.back());
+    const bool same = r[0].tokens == ref_a && r[1].tokens == reference(pb, 2, 64 * 256, why);
+    const double got = baseline > 0 ? 1.0 - baseline / window : 0.0;
+    const uint64_t extra = eng.stats().decode_share_steps;
+    const bool ok = same && (share == 0 ? extra == 0 : std::fabs(got - share) < 0.1);
+    bad += !ok;
+    std::printf("%-30s %d in flight, share %.2f: B prefilled in %.0f ms, A %zu tokens meanwhile, %llu decode-only steps, "
+                "%.2f of the time%s: %s\n", "decode share", inflight, share, window * 1e3, during,
+                (unsigned long long)extra, share == 0 ? 0.0 : got, same ? "" : ", outputs DIFFER", ok ? "ok" : "BAD");
+  } catch (const std::exception& e) {
+    std::printf("  decode share: exception: %s\n", e.what());
+    ++bad;
+  }
+  return bad;
+}
+
+int share_tests() {
+  int bad = 0;
+  for (const int inflight : {1, 2}) {
+    double base = 0, w = 0;
+    bad += share_test(inflight, 0.0, 0.0, base);
+    for (const double share : {1.0 / 3, 0.5}) bad += share_test(inflight, share, base, w);
+  }
+  return bad;
+}
+
 int main(int argc, char** argv) {
   int n_req = 300;
   uint64_t seed = 1;
@@ -1071,11 +1153,12 @@ int main(int argc, char** argv) {
   // Configurations: (slots, pages per seq, pool pages, page tokens, step tokens, batch budget).
   const int configs[][6] = {{8, 64, 512, 16, 256, 256}, {4, 32, 40, 16, 128, 100}, {16, 16, 60, 8, 64, 64},
                             {2, 128, 30, 32, 512, 512}, {32, 20, 200, 16, 96, 96}};
-  // Scheduling modes: (prefill order, long-prefill threshold, adaptive).
-  const struct Mode { PrefillOrder order; int thr; bool adaptive; const char* name; } modes[] = {
-      {PrefillOrder::Shortest, 0, false, "shortest"},
-      {PrefillOrder::Fcfs, 0, false, "fcfs"},
-      {PrefillOrder::Fcfs, 24, true, "fcfs+thr24a"}};
+  // Scheduling modes: (prefill order, long-prefill threshold, adaptive, decode share).
+  const struct Mode { PrefillOrder order; int thr; bool adaptive; double share; const char* name; } modes[] = {
+      {PrefillOrder::Shortest, 0, false, 0.0, "shortest"},
+      {PrefillOrder::Fcfs, 0, false, 0.0, "fcfs"},
+      {PrefillOrder::Fcfs, 24, true, 0.0, "fcfs+thr24a"},
+      {PrefillOrder::Shortest, 0, false, 0.5, "shortest+share"}};
   for (const Mode& mode : modes)
   for (const int nspec : {0, 4})
   for (const int snaps : {0, 6, 64})
@@ -1089,6 +1172,8 @@ int main(int argc, char** argv) {
     ec.prefill_order = mode.order;
     ec.long_prefill_threshold = mode.thr;
     ec.long_prefill_adaptive = mode.adaptive;
+    ec.decode_share = mode.share;
+    ec.decode_share_min_s = 0.0;  // every prefill step beside decodes counts: decode-only steps all the time
     std::unordered_map<uint64_t, RequestLog> logs;
     int log_dups = 0;
     ec.on_finish = [&](const RequestLog& l) { log_dups += !logs.emplace(l.id, l).second; };
@@ -1267,6 +1352,7 @@ int main(int argc, char** argv) {
     failures += bad;
   }
   failures += store_tests(seed, n_req, disk_dir);
+  failures += share_tests();
   failures += metrics_test();
   // A 2000-token prompt (64-token steps: ~32 steps of prefill), then a 20-token one a step later.
   // Shortest-first and the threshold let the short one finish within a few steps; FCFS queues it behind

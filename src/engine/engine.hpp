@@ -120,6 +120,12 @@ struct EngineConfig {
   // takes more than this many tokens of a step (0: off). Adaptive: never below budget / requests.
   int long_prefill_threshold = 0;
   bool long_prefill_adaptive = false;
+  // While requests decode beside long prefill steps (each at least decode_share_min_s), up to this share of the time
+  // goes to steps of the decodes alone between them (0: off: decodes ride in the prefill steps only, vLLM's way: one
+  // token a prefill step, which deep in a long context is one every few seconds). Time is counted from the steps'
+  // completions while both compete and forgotten when they stop; the prefills lose that share of their speed.
+  double decode_share = 0.0;
+  double decode_share_min_s = 0.25;
   // Two decode micro-batches: a step submitted with nothing in flight takes half of the decoding
   // sequences, the other half go into the next step, so with two steps in flight (the resident model) the
   // cards work on different halves at once instead of taking turns on the whole batch. Off by default: it
@@ -152,6 +158,7 @@ struct EngineStats {
   uint64_t store_hits = 0;                  // requests that read a prefix back from it
   uint64_t store_read_bytes = 0, store_write_bytes = 0, store_pages_written = 0, store_snaps_written = 0;
   uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;  // verify chunks, drafts in them, accepted
+  uint64_t decode_share_steps = 0;  // steps of decodes alone that decode_share put between prefill steps
   std::array<uint64_t, 8> spec_pos_drafted{}, spec_pos_accepted{};  // by draft position
   double busy_seconds = 0;
   // Observability for llmtop (counters only; nothing here feeds back into scheduling).
@@ -265,6 +272,9 @@ class Engine {
     };
     uint64_t ticket = 0;
     std::vector<Item> items;
+    bool share = false;    // decodes alone, for decode_share
+    bool compete = false;  // submitted while requests decoded beside prefills
+    std::chrono::steady_clock::time_point t_submit{};
   };
 
   StepModel& model_;
@@ -279,6 +289,10 @@ class Engine {
   uint64_t next_id_ = 1;
 
   // Engine-thread state.
+  // decode_share: seconds of long prefill steps that carried decodes, and of the decode-only steps given them, while
+  // requests decode beside prefills; the last step's completion
+  double share_prefill_s_ = 0, share_decode_s_ = 0;
+  std::chrono::steady_clock::time_point last_done_{};
   std::deque<std::unique_ptr<Seq>> waiting_;
   std::vector<std::unique_ptr<Seq>> running_;  // admission order
   std::deque<InFlight> inflight_;              // submitted steps, oldest first

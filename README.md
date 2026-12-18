@@ -139,6 +139,9 @@ against them or against a second path to the same values, bit-identical where th
   - Decodes always go first. Prefill chunks are packed shortest-remaining first, so a chat continuation
     is not queued behind a long new prompt; `--prefill-order fcfs` restores arrival order, and vLLM's
     `--long-prefill-token-threshold` is available.
+  - Not as in vLLM: while requests decode beside long prefill steps (deep in a long context a step takes
+    seconds), up to `--decode-share` of the time (default 1/3) goes to steps of the decodes alone between them,
+    so an agent keeps generating while another's long turn prefills.
   - Two steps in flight, so the cards and the iGPU overlap.
 - **Prefix caching**: pages named by chained token hashes and refcounted, with LRU eviction.
   Both models keep per-sequence state outside the paged cache (Hy4: the window rings and the indexer's partial

@@ -630,8 +630,24 @@ bool Engine::iterate() {
 // submitted.
 bool Engine::submit_step(int budget0) {
   std::vector<InFlight::Item> plan;
+  // decode_share: requests decoding beside others' prefills take a step of their own while they have had less than
+  // their share of the time; the counts start over when they stop competing.
+  bool compete = false, share_only = false;
+  {
+    int prefilling = 0, decoding = 0;
+    for (const auto& sp : running_) {
+      const Seq& s = *sp;
+      if (s.done || s.abort_pending || s.loading) continue;
+      ++(int(s.tokens.size()) - s.computed > 1 ? prefilling : decoding);
+    }
+    compete = prefilling > 0 && decoding > 0;
+  }
+  if (!compete) share_prefill_s_ = share_decode_s_ = 0;
+  const double share = cfg_.decode_share, ratio = share > 0 && share < 1 ? share / (1 - share) : 0;
+  const bool share_turn = compete && ratio > 0 && share_decode_s_ < ratio * share_prefill_s_;
   const auto build = [&]() {
     plan.clear();
+    share_only = false;
     int musts = 0, snap_budget = 0;  // saves at a prompt's last boundary planned; RAM slots they can take
     if (store_on_) {
       snap_budget = int(free_snaps_.size());
@@ -706,6 +722,11 @@ bool Engine::submit_step(int budget0) {
       ndec = std::min(ndec, std::max<size_t>(1, (fly + ndec + 1) / 2));
     }
     for (size_t i = 0; i < ndec && budget > 0; ++i) take(*decodes[i], budget, true);
+    // The decodes alone this step; with theirs in flight, no prefill meanwhile (wait for it) unless nothing is.
+    if (share_turn && (!plan.empty() || !inflight_.empty())) {
+      share_only = !plan.empty();
+      return;
+    }
     if (prefills.empty() || budget == 0) return;
     const bool shortest = cfg_.prefill_order == PrefillOrder::Shortest;
     if (shortest)  // stable: admission order among equals
@@ -818,7 +839,7 @@ bool Engine::submit_step(int budget0) {
     ++it.s->inflight;
     it.s->awaiting_logits |= it.logits;
   }
-  inflight_.push_back({ticket, std::move(plan)});
+  inflight_.push_back({ticket, std::move(plan), share_only, compete, std::chrono::steady_clock::now()});
   return true;
 }
 
@@ -831,6 +852,15 @@ void Engine::complete_step() {
   } catch (const std::exception& e) {
     fail_all(std::string("step failed: ") + e.what());
     return;
+  }
+  {  // decode_share's time: the step's, from its submission or the previous completion (steps in flight overlap)
+    const auto t = std::chrono::steady_clock::now();
+    const double dur = std::chrono::duration<double>(t - std::max(f.t_submit, last_done_)).count();
+    last_done_ = t;
+    bool has_prefill = false;
+    for (const auto& it : f.items) has_prefill |= !(it.logits && it.n == 1 + it.ndraft);
+    if (f.share) share_decode_s_ += dur;
+    else if (has_prefill && f.compete && dur >= cfg_.decode_share_min_s) share_prefill_s_ += dur;
   }
   int prefill = 0, decode = 0;
   const int V = model_.vocab();
@@ -960,6 +990,7 @@ void Engine::complete_step() {
                  running_.end());
   std::lock_guard lk(stats_mu_);
   ++stats_.steps;
+  stats_.decode_share_steps += f.share;
   stats_.prefill_tokens += uint64_t(prefill);
   stats_.decode_tokens += uint64_t(decode);
 }
