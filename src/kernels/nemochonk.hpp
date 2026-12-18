@@ -85,6 +85,13 @@ void nc_gdp_fused(const bf16* x, int ldx, int C, int voff, bf16* conv_state, con
 void nc_gated_norm(const bf16* o, const bf16* gate, int ldg, const bf16* w, float eps, bf16* out, int T, int H,
                    int V, hipStream_t st);
 
+// Vision encoder (Pixtral): RoPE-2D on the interleaved pairs of qkv [N][3][H][128]'s q and k parts, in place, with
+// cs [N][64][2] the angles' (cos, sin) per patch (the complex product in fp32 without contractions, bf16 out); out =
+// bf16(silu(g) u) of gu [N][2I] = (g | u); x = bf16(gelu_tanh(x)) in place.
+void nc_vit_rope_pairs(bf16* qkv, int N, int H, const float* cs, hipStream_t st);
+void nc_vit_silu_mul(const bf16* gu, int N, int I, bf16* out, hipStream_t st);
+void nc_vit_gelu_tanh(bf16* x, size_t n, hipStream_t st);
+
 // ---- sparse MQA (NoPE, one KV head of 256, fp8 cache) -------------------------------------------------------------
 // Paged rows: row `pos` of the sequence in slot s is at pool + (table[s * width + pos / page] * page + pos % page) *
 // row_bytes.

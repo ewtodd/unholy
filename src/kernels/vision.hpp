@@ -49,6 +49,8 @@ void vit_layernorm(const bf16* x, int M, int D, const bf16* w, const bf16* b, fl
 // Hy4: bidirectional attention for heads of D <= 80 dims padded to 80: qkv [N][3][H][80] (pad dims zero) ->
 // out [N][H * D]; softmax(q k^T * scale) in fp32 with an online softmax, P rounded to bf16 for P V (WMMA).
 void vit_attention_wmma80(const bf16* qkv, int N, int H, int D, float scale, bf16* out, hipStream_t st);
+// NemoChonk (Pixtral): the same for heads of 128: qkv [N][3][H][128] (a row's q | k | v) -> out [N][H * 128].
+void vit_attention_wmma128(const bf16* qkv, int N, int H, float scale, bf16* out, hipStream_t st);
 // Hy4: x [gh * gw][C] += bf16(the learned grid table [edge * edge][C] resampled to gh x gw), F.interpolate's
 // bilinear (align_corners false) with scale factors (g + 0.1) / edge as the PR passes them (sampling step
 // float(1 / scale)); the sum rounded to bf16.

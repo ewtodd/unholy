@@ -1580,6 +1580,42 @@ __global__ __launch_bounds__(128) void sparse_attn_wmma_kernel(const bf16* __res
 #endif
 }
 
+// ---- vision encoder (Pixtral) ----------------------------------------------------------------------------------------
+
+// RoPE-2D on interleaved pairs of the q and k parts of qkv [N][3][H][128], in place: pair i of a head turned by the
+// row's angle cs [N][64][2] (cos, sin), the complex product in fp32, bf16 out.
+__global__ void vit_rope_pairs_kernel(bf16* qkv, int H, const float* cs) {
+  const int t = blockIdx.x;
+  bf16* row = qkv + size_t(t) * 3 * H * 128;
+  for (int j = threadIdx.x; j < 2 * H * 64; j += blockDim.x) {  // (q or k, head, pair)
+    const int part = j / (H * 64), r = j % (H * 64), h = r / 64, i = r % 64;
+    bf16* x = row + size_t(part) * H * 128 + size_t(h) * 128 + 2 * i;
+    const float a = bf16_to_f32(x[0]), b = bf16_to_f32(x[1]);
+    const float c = cs[(size_t(t) * 64 + i) * 2], sn = cs[(size_t(t) * 64 + i) * 2 + 1];
+    const float re = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, sn)), im = __fadd_rn(__fmul_rn(a, sn), __fmul_rn(b, c));
+    x[0] = f32_to_bf16(re);
+    x[1] = f32_to_bf16(im);
+  }
+}
+
+// out [N][I] = bf16(silu(g) u) of gu [N][2I] = (g | u) (vLLM's SiluAndMul: fp32, one rounding).
+__global__ void vit_silu_mul_bf16_kernel(const bf16* gu, int I, size_t total, bf16* out) {
+  for (size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x; e < total; e += size_t(gridDim.x) * blockDim.x) {
+    const size_t n = e / size_t(I), i = e % size_t(I);
+    const float g = bf16_to_f32(gu[n * 2 * size_t(I) + i]), u = bf16_to_f32(gu[n * 2 * size_t(I) + size_t(I) + i]);
+    out[e] = f32_to_bf16(g / (1.0f + expf(-g)) * u);
+  }
+}
+
+// x = bf16(gelu_tanh(x)) in place (torch's tanh approximation in fp32).
+__global__ void vit_gelu_tanh_kernel(bf16* x, size_t n) {
+  for (size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x; e < n; e += size_t(gridDim.x) * blockDim.x) {
+    const float v = bf16_to_f32(x[e]);
+    const float inner = 0.7978845608028654f * (v + 0.044715f * (v * v * v));
+    x[e] = f32_to_bf16(0.5f * v * (1.0f + tanhf(inner)));
+  }
+}
+
 // The block order for one GEMM: W re-read per M tile while it fits the 32 MB last-level cache; else A re-read per
 // W tile while A fits; else groups whose A rows (~8 MB) stay.
 int gemm_group(int M, int N, int K, int tm = 128) {
@@ -1763,6 +1799,25 @@ void nc_idx_q(const bf16* qi, const bf16* kw, int ldk, float* qf, float* wf, int
   if (T <= 0) return;
   const float wscale = float(1.0 / std::sqrt(128.0) / std::sqrt(double(H)));
   idx_q_kernel<<<T * H, 128, 0, st>>>(qi, kw, ldk, qf, wf, H, wscale);
+  UH_CHECK_LAUNCH();
+}
+
+void nc_vit_rope_pairs(bf16* qkv, int N, int H, const float* cs, hipStream_t st) {
+  if (N <= 0) return;
+  vit_rope_pairs_kernel<<<N, 256, 0, st>>>(qkv, H, cs);
+  UH_CHECK_LAUNCH();
+}
+
+void nc_vit_silu_mul(const bf16* gu, int N, int I, bf16* out, hipStream_t st) {
+  const size_t total = size_t(N) * size_t(I);
+  if (!total) return;
+  vit_silu_mul_bf16_kernel<<<unsigned(std::min<size_t>(cdiv(total, 256), 65535)), 256, 0, st>>>(gu, I, total, out);
+  UH_CHECK_LAUNCH();
+}
+
+void nc_vit_gelu_tanh(bf16* x, size_t n, hipStream_t st) {
+  if (!n) return;
+  vit_gelu_tanh_kernel<<<unsigned(std::min<size_t>(cdiv(n, 256), 65535)), 256, 0, st>>>(x, n);
   UH_CHECK_LAUNCH();
 }
 

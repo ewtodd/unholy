@@ -700,6 +700,25 @@ struct OpenAIServer::Impl {
         g.rows = std::move(rows);
         job->images.push_back(std::move(g));
       }
+    } else if (!r.images.empty() && cfg.encode_nemochonk_image) {
+      std::vector<vision::NemoChonkImageInput> imgs;
+      try {
+        imgs = vision::nemochonk_expand_images(job->prompt, cfg.image_token, cfg.image_break, cfg.image_end, r.images,
+                                               cfg.nemochonk_vision);
+      } catch (const vision::ImageError& e) {
+        throw HttpError(400, std::string("image: ") + e.what());
+      }
+      for (const auto& im : imgs) {
+        auto rows = std::make_shared<std::vector<uint16_t>>();
+        cfg.encode_nemochonk_image(im.pixels, *rows);
+        engine::GenImage g;
+        g.start = im.start;
+        g.len = im.tokens;
+        g.span_start = g.span_end = -1;  // causal
+        g.hash = im.hash;
+        g.rows = std::move(rows);
+        job->images.push_back(std::move(g));
+      }
     } else if (!r.images.empty() && cfg.encode_glm_image) {
       std::vector<vision::GlmImageInput> imgs;
       try {

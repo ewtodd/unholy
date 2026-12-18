@@ -33,6 +33,12 @@ struct NemoChonkConfig {
   int inter = 12288, moe_inter = 4096, latent = 768, n_experts = 512, n_active = 10;
   float route_scale = 3.16f, clamp = 16.0f;
   int bos = 1, eos = 2;
+  // vision encoder (Pixtral; params.json vision_encoder, vit_layers 0 when absent): patch conv, RoPE-2D blocks of
+  // vit_dim with vit_heads heads of 128 and a SwiGLU of vit_inter, the vit_merge x vit_merge patch merger and the
+  // adapter to dim; images up to vit_image_size pixels a side.
+  int vit_layers = 0, vit_dim = 0, vit_heads = 0, vit_inter = 0, vit_patch = 14, vit_merge = 2, vit_image_size = 0;
+  float vit_theta = 10000.0f;
+  int image_token = 10, image_break = 12, image_end = 13;
   std::vector<NemoChonkBlock> blocks;
   int n_gdp = 0, n_attn = 0, n_moe = 0;
 

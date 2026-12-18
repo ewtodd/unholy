@@ -9,10 +9,12 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "engine/step.hpp"
+#include "vision/image.hpp"
 #include "kernels/exl3_moe.hpp"
 #include "kernels/moe_dispatch.hpp"
 #include "kernels/nemochonk.hpp"
@@ -32,6 +34,7 @@ struct NemoChonkGeometry {
   int snapshots = 0;         // prefix snapshots (a slot's GDP and conv state at a page boundary, ~28 MB each)
   int mtp_drafts = 0;        // MTP drafting: tokens one draft() proposes (the checkpoint's depth, 3), 0: off
   std::string draft_shortlist;  // the drafts' head scores only these token ids (one per line; empty: all)
+  bool vision = true;           // load the vision encoder when the checkpoint has one (3.3 GB, ~0.8 GB of scratch)
 };
 
 // The first gfx1151 device (the Strix Halo's GPU) among the visible ones.
@@ -65,6 +68,15 @@ class NemoChonkModel : public StepModel {
 
   size_t weight_bytes() const { return weight_bytes_; }
 
+  // Images: token rows replace the embeddings in all three streams and, a position earlier, the MTP layer's input;
+  // causal, any part of a block per step.
+  bool whole_image_blocks() const override { return false; }
+  bool has_vision() const { return vit_loaded_; }
+  // One image's rows for its token block (vision::nemochonk_expand_images): [h_tokens * (w_tokens + 1)][dim] bf16,
+  // the encoder's output in place of the [IMG] tokens and the [IMG_BREAK] / [IMG_END] embeddings. On its own stream,
+  // one image at a time (callers on other threads wait); returns when the rows are in `rows`.
+  void encode_image(const vision::NemoChonkPixels& px, std::vector<uint16_t>& rows);
+
  private:
   using bf16 = uint16_t;
   struct Conn {  // a wide-residual connection's factors (host fp32, computed at load)
@@ -95,7 +107,13 @@ class NemoChonkModel : public StepModel {
                   int max_pos, const int32_t* rslot, const int32_t* rpos, bool fq8_kv = false);
   // The MTP layer over M rows (token ids, positions, slots on the device; h [M][dim] the hidden states it reads):
   // writes its cache rows, leaves its final-normed output in mout_.
-  void mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot, const uint16_t* h);
+  // img: image rows over the embedding of MTP rows (row, count, offset into img_dev_), applied after the lookup.
+  struct ImgPut {
+    int row, n, off;
+  };
+  void mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot, const uint16_t* h,
+                const std::vector<ImgPut>& img = {});
+  void load_vision(const model::Checkpoint& ck);
   void moe(const Block& b, int T);
   void dense_mlp(const Block& b, int T);
 
@@ -141,6 +159,24 @@ class NemoChonkModel : public StepModel {
   int max_tiles_ = 0;
   int last_rows_ = 0;
   uint64_t ticket_ = 0;
+
+  // vision encoder
+  struct VitBlock {
+    rt::DeviceBuffer attn_norm, ffn_norm, qkv, wo, w13, w2;  // qkv: [wq; wk; wv], w13: [w1; w3]
+  };
+  std::vector<VitBlock> vit_;
+  rt::DeviceBuffer vit_patch_w_;  // [vit_dim][kVitK]: the patch conv, columns zero-padded
+  rt::DeviceBuffer vit_ln_pre_, vit_pre_norm_, vit_merge_w_, vit_w_in_, vit_w_out_;
+  rt::DeviceBuffer vit_special_;  // [2][dim]: the [IMG_BREAK] and [IMG_END] embeddings
+  rt::DeviceBuffer vit_patches_, vit_x_, vit_h_, vit_att_, vit_r_, vit_big_, vit_a_, vit_cs_, vit_unf_, vit_z_, vit_t_,
+      vit_o_, vit_rows_, vit_src_;
+  static constexpr int kVitK = 640;  // 3 x 14 x 14 = 588 patch values, padded to a multiple of 64
+  int vit_max_patches_ = 0;
+  hipStream_t vst_ = nullptr;
+  std::mutex vit_mu_;
+  bool vit_loaded_ = false;
+  uint16_t* img_host_ = nullptr;  // pinned [max_tokens][dim]: a step's image rows
+  rt::DeviceBuffer img_dev_;
 };
 
 }  // namespace unholy::engine

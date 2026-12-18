@@ -496,6 +496,7 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   geo.max_logit_rows = std::max(o.max_slots * (mtp ? 4 : 1), 8);
   geo.snapshots = o.prefix_snapshots;
   geo.mtp_drafts = mtp ? 3 : 0;
+  geo.vision = o.vision;  // --vision (on by default): the Pixtral encoder on the APU when the checkpoint has one
   if (mtp) geo.draft_shortlist = std::string(UNHOLY_DATA_DIR) + "/nemochonk_draft_shortlist.txt";
   if (const char* e = std::getenv("UNHOLY_NEMOCHONK_SHORTLIST")) geo.draft_shortlist = e;  // "": the full head
   long long kv_tokens = o.kv_tokens;
@@ -515,8 +516,22 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   if (mtp) std::printf("MTP drafts: up to %d per step verified (cumulative confidence >= %.2f)\n", o.spec_drafts,
                        o.spec_min_conf);
   std::fflush(stdout);
-  return run_server(model, tok, text::nemochonk_chat_format(), o, geo.max_seq, sigs, [](server::ServerConfig&) {},
-                    {c.eos});
+  if (model.has_vision())
+    std::printf("images: up to %d x %d px (larger ones are scaled down)\n", c.vit_image_size, c.vit_image_size);
+  std::fflush(stdout);
+  return run_server(
+      model, tok, text::nemochonk_chat_format(), o, geo.max_seq, sigs,
+      [&model, &c](server::ServerConfig& scfg) {
+        if (!model.has_vision()) return;
+        scfg.encode_nemochonk_image = [&model](const vision::NemoChonkPixels& p, std::vector<uint16_t>& rows) {
+          model.encode_image(p, rows);
+        };
+        scfg.image_token = c.image_token;
+        scfg.image_break = c.image_break;
+        scfg.image_end = c.image_end;
+        scfg.nemochonk_vision = vision::NemoChonkVisionConfig{c.vit_patch, c.vit_merge, c.vit_image_size};
+      },
+      {c.eos});
 }
 
 int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {

@@ -69,6 +69,30 @@ NemoChonkConfig NemoChonkConfig::from_params(const gufo::json::Value& p) {
   c.inter = int(num(p, "hidden_dim"));
   c.clamp = float(num(p, "squared_relu_tanh_clamp_scale"));
 
+  if (const auto* v = p.find("vision_encoder"); v && v->is_object()) {
+    c.vit_layers = int(num(*v, "num_hidden_layers"));
+    c.vit_dim = int(num(*v, "hidden_size"));
+    c.vit_heads = int(num(*v, "num_attention_heads"));
+    c.vit_inter = int(num(*v, "intermediate_size"));
+    c.vit_patch = int(num(*v, "patch_size"));
+    c.vit_merge = int(num(*v, "spatial_merge_size"));
+    c.vit_image_size = int(num(*v, "image_size"));
+    c.vit_theta = float(num(*v, "rope_theta"));
+    c.image_token = int(num(*v, "image_token_id"));
+    c.image_break = int(num(*v, "image_break_token_id"));
+    c.image_end = int(num(*v, "image_end_token_id"));
+    const auto flag = [&](const char* key) {
+      const auto* f = v->find(key);
+      return f && f->is_bool() && f->as_bool();
+    };
+    const auto* proj = v->find("mm_projector_id");
+    if (c.vit_heads * 128 != c.vit_dim || int(num(*v, "num_channels")) != 3 || c.vit_merge != 2 ||
+        !proj || !proj->is_string() || proj->get_str() != "patch_merge" || !flag("add_pre_mm_projector_layer_norm") ||
+        flag("adapter_bias") || !flag("projector_gelu_tanh_approximate"))
+      throw std::runtime_error("NemoChonk: the vision encoder is implemented for heads of 128, a 2 x 2 patch merger, "
+                               "the pre-projector norm and a bias-free GELU-tanh adapter");
+  }
+
   const std::string pat = member(p, "hybrid_layer_pattern").get_str();
   for (int i = 0; i < int(pat.size()); ++i) {
     const char ch = pat[size_t(i)];

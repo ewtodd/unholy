@@ -12,6 +12,11 @@
 // the 3 drafts verified in one chunk (the rejected ones rolled back); the two continuations should agree (up to
 // near-ties flipped by the different step shapes). Reports the accepted drafts per step and both speeds.
 //
+// --images CASE (tools/ref/nemochonk_vision_case.py; the oracle run with --images CASE): CASE/request.json through the
+// chat format, the tokenizer and vision::nemochonk_expand_images must give the case's prompt ids; each image through
+// the encoder (rows compared with the oracle's image_rows.bin, and the oracle's against its -fp32 twin's when that run
+// exists); the rows go into the steps (KL and --spec runs).
+//
 // --bench N: a timing run instead, as serving steps it: the first N of the oracle's ids file as prefill chunks of
 // --chunk tokens with logits for each chunk's last row only (prefill tok/s per chunk), then --decode greedy
 // one-token steps (ms per token). No comparison.
@@ -33,6 +38,10 @@
 #include "model/nemochonk.hpp"
 #include "model/safetensors.hpp"
 #include "rt/hip.hpp"
+#include "text/json.hpp"
+#include "text/nemochonk_chat.hpp"
+#include "text/tokenizer.hpp"
+#include "vision/image.hpp"
 
 using namespace unholy;
 
@@ -74,7 +83,7 @@ struct Row {  // log-softmax helpers over one row
 
 int main(int argc, char** argv) {
   std::string model_dir = "/scratch/models/nemochonk-nano-95b-a7b-preview", oracle, out_path,
-              shortlist = "data/nemochonk_draft_shortlist.txt";
+              shortlist = "data/nemochonk_draft_shortlist.txt", images;
   int chunk = 512, decode = 8, slots = 1, device = -1, bench = 0, spec = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -92,6 +101,7 @@ int main(int argc, char** argv) {
     else if (a == "--bench") bench = std::stoi(next());
     else if (a == "--spec") spec = std::stoi(next());
     else if (a == "--shortlist") shortlist = next();  // "": the full head
+    else if (a == "--images") images = next();
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -125,6 +135,7 @@ int main(int argc, char** argv) {
     geo.max_seq = (S + (bench > 0 ? decode : 0) + (spec > 0 ? spec + 8 : 0) + 63) / 64 * 64;
     const int pps = geo.max_seq / geo.page_tokens;
     geo.num_pages = pps * slots;
+    geo.vision = !images.empty();
     const auto tl = std::chrono::steady_clock::now();
     engine::NemoChonkModel m(c, *ck, geo, device);
     std::printf("loaded %.1f GB of weights in %.0f s (device %d)\n", double(m.weight_bytes()) / 1e9,
@@ -136,6 +147,81 @@ int main(int argc, char** argv) {
 
     const int V = c.vocab;
     const auto argmax = [&](const float* l) { return int32_t(std::max_element(l, l + V) - l); };
+
+    struct Img {
+      int start = 0, n = 0;
+      std::vector<uint16_t> rows;  // the block's rows [n][dim]
+    };
+    std::vector<Img> imgs;
+    if (!images.empty()) {
+      const auto tok = text::Tokenizer::load_tekken(model_dir + "/tekken.json");
+      const text::RenderedChat rc = text::nemochonk_render_request(json::parse(read_text(images + "/request.json")));
+      std::vector<int32_t> pids = tok.encode(rc.prompt);
+      const auto ins = vision::nemochonk_expand_images(pids, c.image_token, c.image_break, c.image_end, rc.images,
+                                                       vision::NemoChonkVisionConfig{c.vit_patch, c.vit_merge,
+                                                                                     c.vit_image_size});
+      const int np = std::stoi(read_text(images + "/prompt_tokens.txt"));
+      int same = 0;
+      while (same < int(pids.size()) && same < np && pids[size_t(same)] == ids[size_t(same)]) ++same;
+      std::printf("prompt ids: %d of ours, %d of the case's; the first %d agree%s\n", int(pids.size()), np, same,
+                  same == np && int(pids.size()) == np ? " (identical)" : " (DIFFERENT)");
+      const int D = c.dim;
+      std::vector<uint16_t> img_only;  // the [IMG] rows, for the oracle's image_rows.bin
+      for (const auto& in : ins) {
+        Img im;
+        im.start = in.start;
+        im.n = in.tokens;
+        const auto te = std::chrono::steady_clock::now();
+        m.encode_image(in.pixels, im.rows);
+        std::printf("image at %d: %d x %d px, %d x %d tokens, encoded in %.0f ms\n", in.start, in.pixels.width,
+                    in.pixels.height, in.pixels.w_tokens, in.pixels.h_tokens,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count() * 1e3);
+        for (int r = 0; r < in.pixels.h_tokens; ++r)
+          for (int k = 0; k < in.pixels.w_tokens; ++k) {
+            const uint16_t* src = im.rows.data() + size_t(r * (in.pixels.w_tokens + 1) + k) * D;
+            img_only.insert(img_only.end(), src, src + D);
+          }
+        imgs.push_back(std::move(im));
+      }
+      const auto read_f32 = [](const std::string& path, std::vector<float>& v) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        v.resize(size_t(f.tellg()) / 4);
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(v.data()), std::streamsize(v.size() * 4));
+        return bool(f);
+      };
+      const auto compare = [&](const char* what, const std::vector<float>& a, const auto& b_at) {
+        double num = 0, den = 0, dot = 0, na = 0, nb = 0, mx = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+          const double x = b_at(i), y = a[i];
+          num += (x - y) * (x - y), den += y * y, mx = std::max(mx, std::abs(x - y));
+          dot += x * y, na += x * x, nb += y * y;
+        }
+        std::printf("%s: relative RMS error %.3e, cosine %.6f, max |d| %.3e\n", what, std::sqrt(num / den),
+                    dot / std::sqrt(na * nb), mx);
+      };
+      std::vector<float> ref, twin;
+      if (read_f32(oracle + "/image_rows.bin", ref) && ref.size() == img_only.size()) {
+        compare("image rows vs the oracle", ref, [&](size_t i) {
+          uint32_t u = uint32_t(img_only[i]) << 16;
+          float f;
+          std::memcpy(&f, &u, 4);
+          return double(f);
+        });
+        if (read_f32(oracle + "-fp32/image_rows.bin", twin) && twin.size() == ref.size())
+          compare("the oracle's rows vs its fp32 twin (the floor)", twin, [&](size_t i) { return double(ref[i]); });
+      } else {
+        std::printf("no comparable image_rows.bin in %s\n", oracle.c_str());
+      }
+    }
+    // the image rows of steps covering positions [s0, s0 + n)
+    const auto add_images = [&](engine::StepInput& in, int s0, int n) {
+      for (const Img& im : imgs) {
+        const int lo = std::max(s0, im.start), hi = std::min(s0 + n, im.start + im.n);
+        if (lo < hi) in.image_rows.push_back({lo - s0, hi - lo, im.rows.data() + size_t(lo - im.start) * c.dim});
+      }
+    };
     if (spec > 0) {
       std::vector<float> lg;
       const auto prefill = [&]() {
@@ -145,6 +231,7 @@ int main(int argc, char** argv) {
           in.chunks.push_back({slot, s0, n, 0});
           for (int i = 0; i < n; ++i) in.ids.push_back(ids[size_t(s0 + i)]), in.pos.push_back(s0 + i);
           in.logit_rows.push_back(n - 1);
+          add_images(in, s0, n);
           m.step(in, lg);
         }
         return argmax(lg.data());
@@ -252,6 +339,7 @@ int main(int argc, char** argv) {
         in.pos.push_back(s0 + i);
         in.logit_rows.push_back(i);
       }
+      add_images(in, s0, n);
       const auto ts = std::chrono::steady_clock::now();
       m.step(in, step);
       (n > 1 ? t_pre : t_dec) += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();

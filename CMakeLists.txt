@@ -194,10 +194,10 @@ add_library(unholy_nemochonk STATIC
   src/engine/nemochonk_model.hip
 )
 target_include_directories(unholy_nemochonk PUBLIC src third_party)
-target_link_libraries(unholy_nemochonk PUBLIC unholy_glm)
+target_link_libraries(unholy_nemochonk PUBLIC unholy_glm unholy_vision)
 add_executable(unholy-nemochonk-test tools/nemochonk_test/main.cpp)
 set_source_files_properties(tools/nemochonk_test/main.cpp PROPERTIES LANGUAGE HIP)
-target_link_libraries(unholy-nemochonk-test PRIVATE unholy_nemochonk)
+target_link_libraries(unholy-nemochonk-test PRIVATE unholy_nemochonk unholy_text)
 
 # The server: OpenAI-compatible HTTP frontend + the `unholy` binary.
 add_library(unholy_server STATIC src/server/openai.cpp)

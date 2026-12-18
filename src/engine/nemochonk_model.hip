@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +18,7 @@
 #include "kernels/mx_moe.hpp"
 #include "kernels/nemochonk.hpp"
 #include "kernels/ref.hpp"
+#include "kernels/vision.hpp"
 #include "model/loader.hpp"
 
 namespace unholy::engine {
@@ -347,11 +349,16 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
 }
 
 NemoChonkModel::~NemoChonkModel() {
+  rt::DeviceGuard guard(dev_);
   if (st_) {
-    rt::DeviceGuard guard(dev_);
     (void)hipStreamSynchronize(st_);
     (void)hipStreamDestroy(st_);
   }
+  if (vst_) {
+    (void)hipStreamSynchronize(vst_);
+    (void)hipStreamDestroy(vst_);
+  }
+  if (img_host_) (void)hipHostFree(img_host_);
 }
 
 void NemoChonkModel::load(const Checkpoint& ck) {
@@ -462,6 +469,138 @@ void NemoChonkModel::load(const Checkpoint& ck) {
     ld.run(up, st_);
     std::printf("nemochonk: MTP layer loaded, %.1f GB in all\n", double(weight_bytes_) / 1e9);
   }
+  if (g_.vision && c_.vit_layers > 0) load_vision(ck);
+}
+
+void NemoChonkModel::load_vision(const Checkpoint& ck) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t before = weight_bytes_;
+  Uploader up(ck);
+  Loader ld{ck, dev_, weight_bytes_, {}, {}, {}};
+  const int VD = c_.vit_dim, P = c_.vit_patch, D = c_.dim, I = c_.vit_inter, PV = 3 * P * P;
+  if (PV > kVitK) throw std::runtime_error("NemoChonk: vision patch too large");
+  {  // the patch conv [VD][3][P][P] as [VD][kVitK], zero-padded columns
+    const TensorInfo& t = ck.at("vision_encoder.patch_conv.weight");
+    if (t.dtype != model::DType::BF16 || t.nbytes != size_t(VD) * PV * 2)
+      throw std::runtime_error("NemoChonk: vision_encoder.patch_conv.weight shape");
+    const auto v = ck.as<uint16_t>(t);
+    std::vector<uint16_t> h(size_t(VD) * kVitK, 0);
+    for (int r = 0; r < VD; ++r) std::memcpy(&h[size_t(r) * kVitK], &v[size_t(r) * PV], size_t(PV) * 2);
+    vit_patch_w_ = ld.alloc(h.size() * 2);
+    UH_CHECK(hipMemcpy(vit_patch_w_.data(), h.data(), h.size() * 2, hipMemcpyHostToDevice));
+  }
+  vit_ln_pre_ = ld.one(ck.at("vision_encoder.ln_pre.weight"));
+  vit_pre_norm_ = ld.one(ck.at("pre_mm_projector_norm.weight"));
+  vit_.resize(size_t(c_.vit_layers));
+  for (int i = 0; i < c_.vit_layers; ++i) {
+    const std::string pre = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
+    VitBlock& b = vit_[size_t(i)];
+    b.attn_norm = ld.one(ck.at(pre + "attention_norm.weight"));
+    b.ffn_norm = ld.one(ck.at(pre + "ffn_norm.weight"));
+    b.qkv = ld.stack({&ck.at(pre + "attention.wq.weight"), &ck.at(pre + "attention.wk.weight"),
+                      &ck.at(pre + "attention.wv.weight")});
+    b.wo = ld.one(ck.at(pre + "attention.wo.weight"));
+    b.w13 = ld.stack({&ck.at(pre + "feed_forward.w1.weight"), &ck.at(pre + "feed_forward.w3.weight")});
+    b.w2 = ld.one(ck.at(pre + "feed_forward.w2.weight"));
+  }
+  vit_merge_w_ = ld.one(ck.at("patch_merger.merging_layer.weight"));
+  vit_w_in_ = ld.one(ck.at("vision_language_adapter.w_in.weight"));
+  vit_w_out_ = ld.one(ck.at("vision_language_adapter.w_out.weight"));
+  ld.run(up, st_);
+  vit_special_ = ld.alloc(size_t(2) * D * 2);
+  for (int k = 0; k < 2; ++k)
+    UH_CHECK(hipMemcpy(ptr<uint8_t>(vit_special_) + size_t(k) * D * 2,
+                       ptr<uint8_t>(embed_) + size_t(k ? c_.image_end : c_.image_break) * D * 2, size_t(D) * 2,
+                       hipMemcpyDeviceToDevice));
+  const int side = c_.vit_image_size / P;
+  vit_max_patches_ = side * side;
+  const size_t N = size_t(vit_max_patches_), Q = N / size_t(c_.vit_merge * c_.vit_merge);
+  auto buf = [&](size_t bytes) { return rt::DeviceBuffer(dev_, std::max<size_t>(bytes, 16)); };
+  vit_patches_ = buf(N * kVitK * 2);
+  for (auto* b : {&vit_x_, &vit_h_, &vit_att_, &vit_r_}) *b = buf(N * VD * 2);
+  vit_big_ = buf(N * std::max(3 * VD, 2 * I) * 2);  // qkv, then the gate | up
+  vit_a_ = buf(N * I * 2);
+  vit_cs_ = buf(N * 64 * 2 * 4);
+  vit_unf_ = buf(Q * 4 * VD * 2);
+  vit_z_ = buf(Q * VD * 2);
+  vit_t_ = buf(Q * D * 2);
+  vit_o_ = buf(Q * D * 2);
+  const size_t rows = Q + size_t(side / c_.vit_merge);  // the block: rows of w tokens + a break / end each
+  vit_rows_ = buf(rows * D * 2);
+  vit_src_ = buf(rows * 4);
+  UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&img_host_), size_t(g_.max_tokens) * D * 2, hipHostMallocDefault));
+  img_dev_ = buf(size_t(g_.max_tokens) * D * 2);
+  UH_CHECK(hipStreamCreateWithFlags(&vst_, hipStreamNonBlocking));
+  vit_loaded_ = true;
+  std::printf("nemochonk: vision encoder loaded, %.1f GB (+%.1f GB scratch for %d x %d px), %.1f s\n",
+              double(weight_bytes_ - before) / 1e9,
+              double(N * (kVitK + 4 * VD + std::max(3 * VD, 2 * I) + I + 256) * 2 + Q * (4 * VD + VD + 2 * D) * 2) / 1e9,
+              c_.vit_image_size, c_.vit_image_size,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+void NemoChonkModel::encode_image(const vision::NemoChonkPixels& px, std::vector<uint16_t>& rows) {
+  if (!vit_loaded_) throw std::runtime_error("NemoChonk: no vision encoder loaded");
+  std::lock_guard<std::mutex> lock(vit_mu_);
+  rt::DeviceGuard guard(dev_);
+  const int VD = c_.vit_dim, H = c_.vit_heads, I = c_.vit_inter, D = c_.dim, P = c_.vit_patch, PV = 3 * P * P;
+  const int gh = px.grid_h, gw = px.grid_w, N = gh * gw, m = c_.vit_merge;
+  if (N <= 0 || N > vit_max_patches_ || gh % m || gw % m || px.patches.size() != size_t(N) * PV)
+    throw std::runtime_error("NemoChonk: image grid");
+  const int wt = gw / m, ht = gh / m, Q = wt * ht, nrows = ht * (wt + 1);
+  hipStream_t st = vst_;
+  {  // patches, padded
+    std::vector<uint16_t> pp(size_t(N) * kVitK, 0);
+    for (int n = 0; n < N; ++n) std::memcpy(&pp[size_t(n) * kVitK], &px.patches[size_t(n) * PV], size_t(PV) * 2);
+    UH_CHECK(hipMemcpyAsync(vit_patches_.data(), pp.data(), pp.size() * 2, hipMemcpyHostToDevice, st));
+    // RoPE-2D angles (precompute_freqs_cis_2d): pair i < 32 turns by row * f[2i], else by col * f[2(i - 32) + 1],
+    // f[j] = 1 / theta^(2j / 128) in fp32
+    float f[64];
+    for (int j = 0; j < 64; ++j) f[j] = 1.0f / std::pow(c_.vit_theta, float(2 * j) / 128.0f);
+    std::vector<float> cs(size_t(N) * 128);
+    for (int n = 0; n < N; ++n)
+      for (int i = 0; i < 64; ++i) {
+        const float a = i < 32 ? float(n / gw) * f[2 * i] : float(n % gw) * f[2 * (i - 32) + 1];
+        cs[(size_t(n) * 64 + i) * 2] = float(std::cos(double(a)));
+        cs[(size_t(n) * 64 + i) * 2 + 1] = float(std::sin(double(a)));
+      }
+    UH_CHECK(hipMemcpyAsync(vit_cs_.data(), cs.data(), cs.size() * 4, hipMemcpyHostToDevice, st));
+    std::vector<int32_t> src(static_cast<size_t>(nrows));
+    for (int r = 0, k = 0; r < ht; ++r) {
+      for (int c = 0; c < wt; ++c) src[size_t(k++)] = r * wt + c;
+      src[size_t(k++)] = r + 1 < ht ? -1 : -2;  // [IMG_BREAK] / [IMG_END]: vit_special_ rows 0 / 1
+    }
+    UH_CHECK(hipMemcpyAsync(vit_src_.data(), src.data(), src.size() * 4, hipMemcpyHostToDevice, st));
+    bf16 *x = ptr<bf16>(vit_x_), *h = ptr<bf16>(vit_h_), *big = ptr<bf16>(vit_big_);
+    k::nc_gemm_bf16(ptr<bf16>(vit_patches_), kVitK, ptr<bf16>(vit_patch_w_), h, VD, N, VD, kVitK, st);
+    k::vit_rmsnorm_hf(h, N, VD, ptr<bf16>(vit_ln_pre_), 1e-5f, x, st);
+    const float scale = 1.0f / std::sqrt(128.0f);
+    for (const VitBlock& b : vit_) {
+      k::vit_rmsnorm_hf(x, N, VD, ptr<bf16>(b.attn_norm), 1e-5f, h, st);
+      k::nc_gemm_bf16(h, VD, ptr<bf16>(b.qkv), big, 3 * VD, N, 3 * VD, VD, st);
+      k::nc_vit_rope_pairs(big, N, H, ptr<float>(vit_cs_), st);
+      k::vit_attention_wmma128(big, N, H, scale, ptr<bf16>(vit_att_), st);
+      k::nc_gemm_bf16(ptr<bf16>(vit_att_), VD, ptr<bf16>(b.wo), ptr<bf16>(vit_r_), VD, N, VD, VD, st);
+      k::vit_add(x, ptr<bf16>(vit_r_), size_t(N) * VD, st);
+      k::vit_rmsnorm_hf(x, N, VD, ptr<bf16>(b.ffn_norm), 1e-5f, h, st);
+      k::nc_gemm_bf16(h, VD, ptr<bf16>(b.w13), big, 2 * I, N, 2 * I, VD, st);
+      k::nc_vit_silu_mul(big, N, I, ptr<bf16>(vit_a_), st);
+      k::nc_gemm_bf16(ptr<bf16>(vit_a_), I, ptr<bf16>(b.w2), ptr<bf16>(vit_r_), VD, N, VD, I, st);
+      k::vit_add(x, ptr<bf16>(vit_r_), size_t(N) * VD, st);
+    }
+    k::vit_rmsnorm_hf(x, N, VD, ptr<bf16>(vit_pre_norm_), c_.eps, h, st);
+    k::vit_unfold(h, gh, gw, VD, m, ptr<bf16>(vit_unf_), st);
+    k::nc_gemm_bf16(ptr<bf16>(vit_unf_), m * m * VD, ptr<bf16>(vit_merge_w_), ptr<bf16>(vit_z_), VD, Q, VD,
+                    m * m * VD, st);
+    k::nc_gemm_bf16(ptr<bf16>(vit_z_), VD, ptr<bf16>(vit_w_in_), ptr<bf16>(vit_t_), D, Q, D, VD, st);
+    k::nc_vit_gelu_tanh(ptr<bf16>(vit_t_), size_t(Q) * D, st);
+    k::nc_gemm_bf16(ptr<bf16>(vit_t_), D, ptr<bf16>(vit_w_out_), ptr<bf16>(vit_o_), D, Q, D, D, st);
+    k::vit_assemble(ptr<bf16>(vit_o_), ptr<bf16>(vit_special_), ptr<int32_t>(vit_src_), nrows, D, ptr<bf16>(vit_rows_),
+                    st);
+    rows.resize(size_t(nrows) * D);
+    UH_CHECK(hipMemcpyAsync(rows.data(), vit_rows_.data(), rows.size() * 2, hipMemcpyDeviceToHost, st));
+    UH_CHECK(hipStreamSynchronize(st));
+  }
 }
 
 void NemoChonkModel::copy_state(int slot, int snap, bool to_snapshot) {
@@ -533,6 +672,22 @@ void NemoChonkModel::forward(const StepInput& in) {
   }
   bf16* X = ptr<bf16>(X_);
   k::embed_hc(ptr<int32_t>(ids_), ptr<bf16>(embed_), X, T, D, 3, st_);
+  std::vector<int> img_off;  // each image range's first row in img_dev_
+  if (!in.image_rows.empty()) {  // image rows over their tokens' embeddings, every stream
+    if (!img_host_) throw std::runtime_error("NemoChonk: image rows without a vision encoder");
+    size_t off = 0;
+    for (const ImageRows& im : in.image_rows) {
+      if (im.t0 < 0 || im.n <= 0 || im.t0 + im.n > T || off + size_t(im.n) > size_t(T))
+        throw std::runtime_error("NemoChonk: image rows outside the batch");
+      std::memcpy(img_host_ + off * D, im.rows, size_t(im.n) * D * 2);
+      img_off.push_back(int(off));
+      off += size_t(im.n);
+    }
+    UH_CHECK(hipMemcpyAsync(img_dev_.data(), img_host_, off * D * 2, hipMemcpyHostToDevice, st_));
+    for (size_t i = 0; i < in.image_rows.size(); ++i)
+      k::put_rows_hc(ptr<bf16>(img_dev_) + size_t(img_off[i]) * D, in.image_rows[i].n, X, in.image_rows[i].t0, D, 3,
+                     st_);
+  }
   for (size_t bi = 0; bi < blocks_.size(); ++bi) {
     const auto& cb = c_.blocks[bi];
     const Block& b = blocks_[bi];
@@ -574,6 +729,15 @@ void NemoChonkModel::forward(const StepInput& in) {
     // The MTP layer's cache rows of the step: position p from the hidden state at p and the token at p + 1, for p in
     // [s0 - 1, s0 + n - 2] (s0 - 1 from the slot's held rows, when it has them).
     std::vector<int32_t> mid, mpos, msl;
+    std::vector<ImgPut> mimg;
+    // batch rows [t, t + n) give MTP rows [m, m + n) their token: image rows go there too
+    const auto img_run = [&](int t, int mrow, int n) {
+      for (size_t i = 0; i < in.image_rows.size(); ++i) {
+        const ImageRows& im = in.image_rows[i];
+        const int lo = std::max(t, im.t0), hi = std::min(t + n, im.t0 + im.n);
+        if (lo < hi) mimg.push_back({mrow + (lo - t), hi - lo, img_off[i] + (lo - im.t0)});
+      }
+    };
     int M = 0, mmax = 0;
     const size_t row = size_t(D) * 2;
     for (const Chunk& ch : in.chunks) {
@@ -585,6 +749,7 @@ void NemoChonkModel::forward(const StepInput& in) {
         mid.push_back(in.ids[size_t(ch.t0)]);
         mpos.push_back(ch.s0 - 1);
         msl.push_back(ch.slot);
+        img_run(ch.t0, M, 1);
         ++M;
       }
       if (ch.n > 1) {
@@ -595,6 +760,7 @@ void NemoChonkModel::forward(const StepInput& in) {
           mpos.push_back(ch.s0 + i);
           msl.push_back(ch.slot);
         }
+        img_run(ch.t0 + 1, M, ch.n - 1);
         M += ch.n - 1;
       }
       mmax = std::max(mmax, ch.s0 + ch.n - 2);
@@ -603,7 +769,7 @@ void NemoChonkModel::forward(const StepInput& in) {
       UH_CHECK(hipMemcpyAsync(mids_.data(), mid.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
       UH_CHECK(hipMemcpyAsync(mpos_.data(), mpos.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
       UH_CHECK(hipMemcpyAsync(mslot_.data(), msl.data(), size_t(M) * 4, hipMemcpyHostToDevice, st_));
-      mtp_rows(M, mmax, ptr<int32_t>(mids_), ptr<int32_t>(mpos_), ptr<int32_t>(mslot_), ptr<uint16_t>(mh_));
+      mtp_rows(M, mmax, ptr<int32_t>(mids_), ptr<int32_t>(mpos_), ptr<int32_t>(mslot_), ptr<uint16_t>(mh_), mimg);
     }
     for (const Chunk& ch : in.chunks) {  // hold each chunk's last rows for the next step and draft()
       const size_t sl = size_t(ch.slot);
@@ -628,12 +794,13 @@ void NemoChonkModel::forward(const StepInput& in) {
 }
 
 void NemoChonkModel::mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot,
-                              const uint16_t* h) {
+                              const uint16_t* h, const std::vector<ImgPut>& img) {
   const int D = c_.dim;
   const float eps = c_.eps;
   bf16 *x = ptr<bf16>(mx_), *cat = ptr<bf16>(mcat_);
   // the input: [rms(embedding) * norm_e, rms(h) * norm_h] through mtp_linear (MXFP8)
   k::embed_hc(ids, ptr<bf16>(embed_), x, M, D, 1, st_);
+  for (const ImgPut& p : img) k::put_rows_hc(ptr<bf16>(img_dev_) + size_t(p.off) * D, p.n, x, p.row, D, 1, st_);
   k::rmsnorm(x, D, ptr<bf16>(mtp_norm_e_), cat, 2 * D, M, D, eps, st_);
   k::rmsnorm(h, D, ptr<bf16>(mtp_norm_h_), cat + D, 2 * D, M, D, eps, st_);
   k::nc_fq32(cat, 2 * D, cat, 2 * D, M, 2 * D, st_);

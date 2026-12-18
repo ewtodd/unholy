@@ -363,11 +363,14 @@ __global__ __launch_bounds__(256) void vit_attention_wmma_kernel(const bf16* qkv
 #endif
 }
 
-// Heads of up to 80 dims (Hy4's 72, zero-padded): vit_attention_wmma_kernel's scheme with 5 K steps.
-constexpr int kW80 = 80, kW80KS = kW80 + 8, kW80VS = 64 + 8;  // (keys per tile: 64, as kWK)
-__global__ __launch_bounds__(256) void vit_attention_wmma80_kernel(const bf16* qkv, int N, int H, int D, float scale,
+// Heads of up to W dims, zero-padded to W (Hy4's 72 in 80; NemoChonk's Pixtral heads of 128):
+// vit_attention_wmma_kernel's scheme with W / 16 K steps.
+constexpr int kW80 = 80;
+template <int W>
+__global__ __launch_bounds__(256) void vit_attention_wmma_w_kernel(const bf16* qkv, int N, int H, int D, float scale,
                                                                    bf16* out) {
 #if defined(UH_GFX12) || defined(UH_GFX11)
+  constexpr int kW80 = W, kW80KS = W + 8, kW80VS = 64 + 8;  // (keys per tile: 64, as kWK)
   constexpr int DF = kW80 / 16;
   __shared__ alignas(16) uint16_t sK[kWK * kW80KS];   // [key][dim]
   __shared__ alignas(16) uint16_t sVt[kW80 * kW80VS];  // [dim][key]
@@ -555,8 +558,14 @@ void vit_layernorm(const bf16* x, int M, int D, const bf16* w, const bf16* b, fl
 void vit_attention_wmma80(const bf16* qkv, int N, int H, int D, float scale, bf16* out, hipStream_t st) {
   if (N <= 0) return;
   if (D > kW80) throw std::runtime_error("vit_attention_wmma80: head dim over 80");
-  vit_attention_wmma80_kernel<<<dim3(unsigned((N + kWQ - 1) / kWQ), unsigned(H)), 256, 0, st>>>(qkv, N, H, D, scale,
-                                                                                                 out);
+  vit_attention_wmma_w_kernel<80><<<dim3(unsigned((N + kWQ - 1) / kWQ), unsigned(H)), 256, 0, st>>>(qkv, N, H, D,
+                                                                                                   scale, out);
+  UH_CHECK_LAUNCH();
+}
+void vit_attention_wmma128(const bf16* qkv, int N, int H, float scale, bf16* out, hipStream_t st) {
+  if (N <= 0) return;
+  vit_attention_wmma_w_kernel<128><<<dim3(unsigned((N + kWQ - 1) / kWQ), unsigned(H)), 256, 0, st>>>(qkv, N, H, 128,
+                                                                                                    scale, out);
   UH_CHECK_LAUNCH();
 }
 void vit_add_pos_bilinear(bf16* x, const bf16* table, int edge, int gh, int gw, int C, hipStream_t st) {

@@ -42,6 +42,11 @@ struct ServerConfig {
   // pad), the tower's rows, M-RoPE positions from the block's rows x cols.
   std::function<void(const vision::Hy4Patches&, std::vector<uint16_t>&)> encode_hy4_image;
   vision::Hy4VisionConfig hy4_vision;
+  // NemoChonk Nano: mistral-common's block per image (image_token rows with image_break / image_end), the encoder's
+  // rows with the break / end embeddings in place.
+  std::function<void(const vision::NemoChonkPixels&, std::vector<uint16_t>&)> encode_nemochonk_image;
+  int32_t image_break = -1, image_end = -1;
+  vision::NemoChonkVisionConfig nemochonk_vision;
   // Extra plain-text endpoints (path -> handler), e.g. the routing histogram.
   std::vector<std::pair<std::string, std::function<std::string()>>> extra_get, extra_post;
 };
