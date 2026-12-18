@@ -1,0 +1,30 @@
+NemoChonk Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview, rev 9cd610c), 2026-12-18, build 508f64a.
+The Radeon 8060S iGPU alone (HIP_VISIBLE_DEVICES=2); radiance-qwen4 serving on both R9700s meanwhile.
+
+== One sequence, unholy-nemochonk-test --bench N --chunk 4096 --decode 16 (no drafts; last row's logits) ==
+prefill: 4096 tokens in 1.99 s, 2055 tok/s
+decode: 53.9 ms/token over 16 tokens at 4096 context
+prefill: 8192 tokens in 4.02 s, 2036 tok/s
+decode: 54.0 ms/token over 16 tokens at 8192 context
+prefill: 16384 tokens in 8.19 s, 2000 tok/s
+decode: 54.2 ms/token over 16 tokens at 16384 context
+prefill: 32768 tokens in 17.05 s, 1922 tok/s
+decode: 54.6 ms/token over 16 tokens at 32768 context
+
+Greedy, drafted vs plain (unholy-nemochonk-test --spec 256, code prompt, 32k-token shortlist draft head):
+drafted: 79 steps, accepted drafts per step 0/1/2/3: 9/11/12/47 (3.23 tokens a step), 6.32 s (40.3 tok/s; drafting 0.58 s)
+the continuations agree on the first 256 of 256 tokens
+
+Kernel time at 16k (rocprofv3, 8.2 s): bf16 GEMMs 3.65 s, MXFP4 expert GEMMs 2.12, sparse attention 0.56,
+gated DeltaProduct 0.54, expert activation 0.37, wide residual 0.46, top-k 0.14, fp32-output GEMMs (router) 0.11.
+
+== Served (unholy serve --port 8300 --max-model-len 131072 --kv-tokens 262144 --max-num-seqs 4 --spec-drafts 3;
+   4096-token steps), one request at a time, unique prompts (source code), the server's request lines ==
+prompt 11221, completion 1 | queue 0.00 s, ttft 5.97 s, prefill 1880.9 tok/s
+prompt 33771, completion 1 | queue 0.00 s, ttft 18.83 s, prefill 1793.5 tok/s
+prompt 65325, completion 1 | queue 0.00 s, ttft 38.48 s, prefill 1697.6 tok/s
+Decode, 1024 tokens, MTP up to 3 drafts verified while their cumulative confidence is >= 0.3:
+code (an ISO 8601 duration parser with tests), temperature 0:
+  prompt 43, completion 1024 | ttft 0.16 s, decode 30.3 tok/s | drafts 572/976 accepted (58.6%), 2.38 tok/step
+prose (a 300-word story), temperature 1:
+  prompt 38, completion 1024 | ttft 0.15 s, decode 20.8 tok/s | drafts 328/989 accepted (33.2%), 1.58 tok/step

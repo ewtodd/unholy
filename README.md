@@ -1,11 +1,12 @@
 # unholy
 <!---->
-A from-scratch serving engine for **DeepSeek-V4-Flash**, **GLM-5.3-Flash** and **Hy4 flash** on a single desktop
-machine.
-It runs them across two AMD Radeon AI PRO R9700 cards and the Radeon 8060S iGPU of a Ryzen AI Max+ 395
+A from-scratch serving engine for **DeepSeek-V4-Flash**, **GLM-5.3-Flash**, **Hy4 flash** and **NemoChonk Nano**
+on a single desktop machine.
+It runs the first three across two AMD Radeon AI PRO R9700 cards and the Radeon 8060S iGPU of a Ryzen AI Max+ 395
 ("Strix Halo"): DeepSeek-V4-Flash at native precision (MXFP4 routed experts, fp8 dense weights, bf16 KV),
 GLM-5.3-Flash as an EXL3 4.05-bit quant, Hy4 flash from Tencent's FP8 release (fp8 dense weights, bf16 KV; routed
-experts in fp8, or in NVFP4 from AngelSlim's 4-bit build).
+experts in fp8, or in NVFP4 from AngelSlim's 4-bit build). NemoChonk Nano (Mistral's, 95B with 7B active) runs at
+its release's precision on the iGPU alone, so the cards stay free for another server.
 It serves an
 OpenAI-compatible API with vLLM-style continuous batching, prefix caching, speculative decoding with
 each checkpoint's own drafter, image input, and contexts up to 1M tokens.
@@ -51,7 +52,11 @@ compressed indexer picks; 512 routed experts with 16 active in a 1536-wide laten
 the Engram tables in bf16. Those stay on the NVMe (61 GB as unholy packs them, fp8 with a scale per row): each step
 reads its rows there while the cards run. Its routed experts are 149 GB in fp8, or 84 GB in AngelSlim's NVFP4
 build.
-Each is more than the 64 GB of VRAM, so the planner splits the layers between
+NemoChonk Nano (40 blocks: 32 gated DeltaProduct mixers, a linear recurrence with 3 Householder steps a token, and
+8 of sparse MQA over the 2048 positions an fp8 indexer picks; 28 latent MoE layers with 512 routed experts, 10
+active; three residual streams; one MTP layer) is 63 GB on disk, MXFP4 experts and bf16 for the rest, and ~60 GB
+loaded: it fits the iGPU's memory with ~10 GB of KV for 1M tokens.
+The other three are each more than the 64 GB of VRAM, so the planner splits the layers between
 the two cards (the diagram shows DeepSeek-V4-Flash; GLM-5.3-Flash splits at layer 23, Hy4 flash at 20).
 Each layer's dense weights, caches and its most-used ("hot") experts live on its card;
 the hot set is chosen from routing histograms measured on real traffic, and fills the VRAM left after
@@ -62,7 +67,7 @@ the cards compute the other half's attention.
 <!---->
 ## Performance
 <!---->
-Measured on that machine, behind the PCIe switch. All three through `unholy serve` with their production
+Measured on that machine, behind the PCIe switch. The three split models through `unholy serve` with their production
 settings: DeepSeek-V4-Flash on 2026-11-03 (`docs/bench/perf-dsv4-2026-11-03.txt`), GLM-5.3-Flash on 2026-10-24
 (`docs/bench/compare-perf-dsv4-glm-2026-10-24.txt`), Hy4 flash on 2026-11-21 (`docs/bench/perf-hy4-2026-11-21.txt`):
 <!---->
@@ -71,6 +76,13 @@ settings: DeepSeek-V4-Flash on 2026-11-03 (`docs/bench/perf-dsv4-2026-11-03.txt`
 | prefill, one request, unique text (time to first token) | 1837 tok/s at 8k, 2187 at 32k, 2194 at 128k, 1929 at 512k (266 s) | 1037 tok/s at 8k, 1249 at 32k, 1425 at 128k, 1476 at 512k (355 s) | 983 tok/s at 4k, 1197 at 34k, 1200 at 144k, 1174 at 586k (499 s) |
 | decode, one stream, production drafting | 37-41 tok/s to 128k, 35-37 at 256-512k (DSpark, 5 drafts, 55-86% accepted) | 24-25 tok/s from 8k to 512k (MTP, 1 draft, 75-94% accepted) | 53-54 tok/s to 144k, 38 at 586k; on chat prompts 41-45, 62-64 on short reasoning (DFly2, 5 drafts, 36-59% of the verified accepted) |
 | GSM8K chat, engine-batch, 1 / 2 / 4 / 8 requests | 42.0 / 53.9 / 64.3 / 74.8 tok/s | 25.8 / 32.1 / 36.5 / 50.2 tok/s | 47.9 / 63.3 / 81.4 / 93.7 tok/s (served: the same 48 requests over HTTP) |
+<!---->
+NemoChonk Nano on the iGPU alone, with Radiance serving on the cards meanwhile (2026-12-18,
+`docs/bench/perf-nemochonk-2026-12-18.txt`): served prefill (time to first token, one request, unique text) 1881
+tok/s at 11k, 1794 at 34k, 1698 at 65k; one sequence in 4096-token steps (`unholy-nemochonk-test --bench`) 2055 tok/s
+at 4k, 2036 at 8k, 2000 at 16k, 1922 at 32k. Decode 54 ms a step from 4k to 32k without drafts (18.5 tok/s); with
+the MTP layer's drafts (up to 3) served at 30 tok/s on code at temperature 0 (2.4 tokens a step) and 21 on prose at
+temperature 1 (1.6).
 <!---->
 DeepSeek-V4-Flash's own curves (`unholy-curve`, one sequence in 4096-token chunks, 2026-11-03): prefill 2540 tok/s
 averaged over 0-64k, 2349 over 0-256k; decode without speculation 34.4 tok/s at 4k depth, 32.1 at 64k, 29.9 at
@@ -93,7 +105,9 @@ Hy4 flash with a 1M-token pool (requests up to 1M tokens), 2048-token steps, NVF
 and a routing log that keeps its hot experts following the traffic. With the release's fp8 experts instead (fewer
 of them fit on the cards: a predicted 55% of the routing there instead of 73%; drafts verified to a cumulative 0.4),
 Hy4 flash decodes at 29-39 tok/s on chat prompts and 43-50 on short reasoning (the same build on a dev server with
-the production flags). Depth curves are in `docs/bench/`.
+the production flags); NemoChonk Nano with a 1M-token pool shared by up to 8 requests of up to 1M tokens,
+4096-token steps, MTP drafts (up to 3, verified while their cumulative confidence is at least 0.3) and 32 snapshots.
+Depth curves are in `docs/bench/`.
 <!---->
 ## Accuracy
 <!---->
@@ -129,6 +143,14 @@ an fp32 run as the reference's own bf16 run. DFly2's drafts match an independent
 and greedy decoding gives the same tokens with drafts as without. Like the others, its outputs depend on the
 expert placement at the noise level.
 <!---->
+NemoChonk Nano is checked against a plain PyTorch forward written from Mistral's vLLM implementation
+(github.com/mistral/Mistral5-NemoChonk-Preview) with the release's numerics (MXFP8 rounding of the scaled bf16
+weights at load, MXFP8 activations, fp8 KV and indexer; `tools/ref/nemochonk_oracle`, on the CPU). The served path
+is at its noise floor: KL 3.3e-3 and 98.7% top-1 on 1024 positions of code, where the oracle differs from its fp32
+twin by 4.5e-3 / 98.6%; 5.4-5.6e-3 and 97.7-98.1% on 4096 positions, floor 5.4e-3 / 97.9%. Its tokenizer (tekken)
+and chat format match mistral-common on 28124 strings and 3003 conversations, and greedy decoding gives the same
+tokens with MTP drafts as without.
+<!---->
 Every optimized kernel has a reference kernel next to it (`src/kernels/ref_*.hip`), and its test compares
 against that reference: bit-identical where the math allows, ulp-level where it doesn't (`tools/kernel_test`).
 <!---->
@@ -141,12 +163,15 @@ against that reference: bit-identical where the math allows, ulp-level where it 
     `unholy_first_token{_seconds,s}_total` that llmtop reads);
   - request features: SSE streaming with keepalives, tool calls, reasoning (`reasoning` and
     `reasoning_content`; `reasoning_effort` none/low/high/max, low/high/max for GLM-5.3-Flash, which
-    always thinks, and none/high for Hy4 flash), stop strings, logprobs, usage with `cached_tokens`;
+    always thinks, none/high for Hy4 flash and low/high/max for NemoChonk Nano), stop strings, logprobs, usage
+    with `cached_tokens`;
   - optional API key (`--api-key` or `UNHOLY_API_KEY`).
 - **The chat formats and tokenizers, matching the references exactly**: a PCRE2 BPE tokenizer
   identical to Hugging Face's; the DSV4 template with its streaming tool-call / reasoning parser,
   checked against the reference on thousands of generated conversations; GLM-5.3-Flash's template and a
-  parser following vLLM's GLM-4.7 one; Hy4 flash's template and parser, checked against the transformers template.
+  parser following vLLM's GLM-4.7 one; Hy4 flash's template and parser, checked against the transformers template;
+  NemoChonk Nano's tekken tokenizer and v15 instruct format with its reasoning and tool-call markers, identical to
+  mistral-common's.
 - **Scheduling as in vLLM**, configured the same way: one KV pool of `--kv-tokens` positions in
   256-token pages, `--max-model-len`, `--max-num-seqs`.
   - Continuous batching with chunked prefill and recompute preemption.
@@ -155,22 +180,24 @@ against that reference: bit-identical where the math allows, ulp-level where it 
     `--long-prefill-token-threshold` is available.
   - Two steps in flight, so the cards and the iGPU overlap.
 - **Prefix caching**: pages named by chained token hashes and refcounted, with LRU eviction.
-  All three
+  All four
   keep per-sequence state outside the paged cache (DSV4: the sliding window and compressor rings; GLM: the
   delta-attention recurrent states, ~148 MB a sequence; Hy4: the window rings and the indexer's partial
-  groups, ~18 MB).
+  groups, ~18 MB; NemoChonk: the DeltaProduct states and conv windows, ~28 MB).
   That
   state is snapshotted to pinned host memory at page boundaries, so a cached prefix is resumed exactly.
   With `--snapshot-dir DIR --disk-snapshots N` the least recently used snapshots spill to a preallocated file
   on a disk (O_DIRECT, one I/O thread; a disk hit is read back while other requests run), so the pinned
-  RAM can stay small (`--prefix-snapshots 2`) and many more prefixes stay resumable.
+  RAM can stay small (`--prefix-snapshots 2`) and many more prefixes stay resumable (not yet for NemoChonk Nano).
 - **Speculative decoding** with each checkpoint's drafter: DeepSeek-V4-Flash's 3-stage DSpark block drafter,
   its drafts filtered by its confidence head; GLM-5.3-Flash's MTP layer, one draft per step, with the
   recurrent state rolled back when the draft is rejected; Hy4 flash's DFly2, a 5-layer block drafter over the
   target's own KV rows and indexer picks, 5 drafts per step, verified while the drafter's cumulative
   probability for them holds (at least 0.2 with NVFP4 experts, 0.4 with fp8), with the window rings, indexer
-  tails and n-gram history rolled back for rejected ones. Drafts are verified with exact speculative
-  sampling, so outputs are distributed exactly as without them.
+  tails and n-gram history rolled back for rejected ones; NemoChonk Nano's MTP layer applied up to 3 deep, its
+  drafts through a 32768-token shortlist of the head (`data/nemochonk_draft_shortlist.txt`), verified while
+  their cumulative confidence is at least 0.3, with the recurrent states rolled back. Drafts are verified with
+  exact speculative sampling, so outputs are distributed exactly as without them.
 - **Vision**: images in chat messages (data URLs; JPEG, PNG, WebP), preprocessed on the CPU bit-exactly
   as the reference does, and encoded by the model's ViT on the iGPU. DeepSeek-V4-Flash's blocks (up to 384
   tokens) encode in under a second. GLM-5.3-Flash's images run up to 8000 tokens, encoded with the release's
@@ -178,10 +205,12 @@ against that reference: bit-identical where the math allows, ulp-level where it 
   8000. Its image tokens are causal, so an image may span prefill steps and prefix-cache pages. Hy4 flash's
   images (up to 4160 tokens, 2048 x 2048) are preprocessed bit-exactly as transformers' processor does
   (torch's antialiased bicubic), encoded on the iGPU (85 ms for 640 x 480) and positioned with the model's
-  three-plane M-RoPE.
+  three-plane M-RoPE. NemoChonk Nano's vision encoder is not loaded yet: requests with images are refused.
 - **Contexts to 1M tokens**: DeepSeek-V4-Flash with bf16 KV only, by design; GLM-5.3-Flash keeps its DSA
   latent in fp8 (e4m3, a power-of-two scale per 64 values); Hy4 flash with bf16 KV, its attention reading at
-  most 2048 picked positions or a 512-token window per layer.
+  most 2048 picked positions or a 512-token window per layer; NemoChonk Nano with its reference's fp8 K and V
+  values held as bf16 (no decode in the attention, 9.2 KB a token over its 8 attention layers), reading at most
+  2048 picked positions.
 - **Engram** (Hy4 flash): the n-gram memory tables (61 GB) stay on the NVMe. A pool of reader threads fetches a
   step's rows, one read per head, all in flight together, while the cards run the layers before each memory's;
   that layer waits on a device-side flag. (A decode step's 128 reads take ~0.5 ms uncached.)
@@ -238,6 +267,15 @@ unholy serve --model /path/to/glm53-flash-exl3-4.05bpw \
   --served-model-name glm53 --host 0.0.0.0 --port 8250
 ```
 <!---->
+NemoChonk Nano (the release's directory, on the iGPU alone; `HIP_VISIBLE_DEVICES` naming only the iGPU):
+<!---->
+```sh
+HIP_VISIBLE_DEVICES=2 unholy serve --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 4096 \
+  --prefix-snapshots 32 --spec-drafts 3 \
+  --served-model-name nemochonk-nano --host 0.0.0.0 --port 8280
+```
+<!---->
 Hy4 flash (the FP8 release; its Engram pack, made once by `tools/ref/hy4_engram_pack.py`, in the model
 directory's sibling `hy4-flash-engram` or at `--engram DIR`; without `--experts-gguf` it serves the release's fp8
 experts):
@@ -276,7 +314,8 @@ This is not a general-purpose engine:
   cold experts.
   The planner sizes everything from what the devices report, but the split itself is
   fixed.
-- It needs roughly 100-120 GB of iGPU-visible memory (GTT) beyond the cards' 64 GB.
+- It needs roughly 100-120 GB of iGPU-visible memory (GTT) beyond the cards' 64 GB; NemoChonk Nano, which uses
+  the iGPU alone, ~75 GB of it with a 1M-token pool.
 - Hy4 flash reads its Engram tables from an SSD: ~128 random 4 KB reads per generated token, 128 per prompt
   token, so an NVMe that keeps many reads in flight.
 - Transfers follow the rules measured on this platform (`DECISIONS.md`, 2026-10-11): the reading side
@@ -291,11 +330,11 @@ This is not a general-purpose engine:
 | | |
 |---|---|
 | `src/engine` | scheduler and paged cache (`engine`), placement planner, the resident multi-device model, sampler |
-| `src/model` | checkpoint loading, the DSV4 forward pass, the vision tower, GLM-5.3-Flash (`glm5*`: reference and fast paths), Hy4 flash (`hy4*`: the forward, DFly2, Engram, the vision tower) |
-| `src/kernels` | HIP kernels: WMMA GEMMs (fp8, bf16, MXFP4, EXL3), sparse attention, the fp4 indexer, hyper-connections, MoE dispatch, DSpark, ViT, GLM's delta attention and DSA (`glm_fast`), Hy4's MLA, indexer, Engram and expert GEMVs (`hy4`); `ref_*` are the reference kernels |
+| `src/model` | checkpoint loading, the DSV4 forward pass, the vision tower, GLM-5.3-Flash (`glm5*`: reference and fast paths), Hy4 flash (`hy4*`: the forward, DFly2, Engram, the vision tower), NemoChonk Nano's configuration (`nemochonk`; its forward is `src/engine/nemochonk_model`) |
+| `src/kernels` | HIP kernels: WMMA GEMMs (fp8, bf16, MXFP4, EXL3), sparse attention, the fp4 indexer, hyper-connections, MoE dispatch, DSpark, ViT, GLM's delta attention and DSA (`glm_fast`), Hy4's MLA, indexer, Engram and expert GEMVs (`hy4`), NemoChonk's DeltaProduct, sparse MQA, indexer and register-B GEMMs (`nemochonk`); `ref_*` are the reference kernels |
 | `src/server`, `src/text`, `src/vision` | HTTP/OpenAI layer, tokenizer and chat format, image preprocessing |
 | `tools/` | `unholy`, `unholy-probe`, benchmarks (`unholy-bench`, `unholy-curve`), tests, the reference/oracle scripts (`tools/ref`), and the scripts for the dev box (`tools/box`) and the model comparison (`tools/compare`) |
-| `data/` | expert routing profiles for the planner |
+| `data/` | expert routing profiles for the planner, NemoChonk Nano's draft shortlist |
 | `DESIGN.md` | the target and the shape of the system |
 | `DECISIONS.md` | dated decisions with their measurements: why each piece is the way it is |
 | `STATUS.md` | what's done and what's open |
@@ -326,6 +365,9 @@ under their own license.
 Hy4 flash's math follows the transformers implementation (huggingface/transformers#50903) and Tencent's release,
 with vLLM's Hy4 support for DFly2 and the image path; its weights are Tencent's, under the Tencent Hy license, and
 the NVFP4 experts are AngelSlim's build of them.
+NemoChonk Nano's math follows Mistral's vLLM implementation (github.com/mistral/Mistral5-NemoChonk-Preview,
+Apache-2.0) and mistral-common's tokenizer and chat format (Apache-2.0), without copying code; its weights are
+Mistral AI's, under the Mistral 5 ecosystem open-weight license.
 <!---->
 The design also draws on these projects, without copying code: gufo (MIT), antirez ds4.c (MIT),
 exllamav3 (MIT), Strata (MIT), llama.cpp / ggml and the llama-halo-hybrid ds4-hybrid branch (MIT),
