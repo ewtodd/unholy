@@ -208,9 +208,6 @@ struct Options {
   bool decode_split = false;
 };
 
-// The serving loop every model family shares: the engine over `model`, the periodic stats line, the OpenAI
-// server (`extras` adds the family's server settings once the engine exists) and the signal thread.
-// eos: the end-of-sequence tokens (empty: the tokenizer's EOS).
 // The prefix store's key (--snapshot-dir): what computed its entries, so entries computed differently are never read
 // (they are swept by age and budget). Bump kStoreVersion when a change alters cached values beyond the noise level (a
 // new cache layout, different numerics); a new build or expert placement alone keeps the key.
@@ -240,6 +237,9 @@ std::string store_key(const engine::StepModel& model, const std::string& family,
   return fmt("%s-%016llx", family.c_str(), (unsigned long long)h);
 }
 
+// The serving loop every model family shares: the engine over `model`, the periodic stats line, the OpenAI
+// server (`extras` adds the family's server settings once the engine exists) and the signal thread.
+// eos: the end-of-sequence tokens (empty: the tokenizer's EOS); family, store_ident: the prefix store's key.
 int run_server(engine::StepModel& model, const text::Tokenizer& tok, const text::ChatFormat& chat, Options& o,
                int max_seq, sigset_t sigs, const std::function<void(server::ServerConfig&)>& extras,
                const std::vector<int32_t>& eos, const std::string& family, const std::string& store_ident) {

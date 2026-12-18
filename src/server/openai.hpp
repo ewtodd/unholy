@@ -55,7 +55,7 @@ class OpenAIServer {
   // fmt: the model family's chat template and completion parser (outlives the server).
   OpenAIServer(engine::Engine& eng, const text::Tokenizer& tok, const text::ChatFormat& fmt, ServerConfig cfg);
   ~OpenAIServer();
-  // Blocks until stop().
+  // Blocks until stop(). stop() may come first (a signal during loading): run() then returns at once.
   void run();
   void stop();
 

@@ -2,6 +2,7 @@
 #include "server/metrics.hpp"
 
 #include <httplib.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 
 #include "text/chat_format.hpp"
@@ -258,6 +260,7 @@ engine::SamplingParams generation_config_defaults(const std::string& model_dir, 
 // ---- the server ---------------------------------------------------------------------------------
 
 struct OpenAIServer::Impl {
+  std::atomic<bool> stopping{false}, done{false};  // stop() asked; run() returned
   engine::Engine& eng;
   const text::Tokenizer& tok;
   const text::ChatFormat& fmt;
@@ -756,6 +759,13 @@ struct OpenAIServer::Impl {
     svr.new_task_queue = [n = size_t(std::max(4, cfg.threads))] { return new httplib::ThreadPool(n, n); };
     svr.set_read_timeout(3600, 0);
     svr.set_write_timeout(3600, 0);
+    // httplib sets SO_REUSEPORT only: a restart within a minute of a server that answered requests could not bind
+    // while its connections were in TIME_WAIT (systemd's restart after a crash, a quick llm-mode switch back).
+    svr.set_socket_options([](socket_t sock) {
+      const int one = 1;
+      setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+      setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    });
     svr.set_payload_max_length(size_t(512) << 20);
     svr.set_default_headers({{"Access-Control-Allow-Origin", "*"},
                              {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
@@ -832,10 +842,20 @@ OpenAIServer::OpenAIServer(engine::Engine& eng, const text::Tokenizer& tok, cons
 OpenAIServer::~OpenAIServer() = default;
 
 void OpenAIServer::run() {
-  if (!impl_->svr.listen(impl_->cfg.host, impl_->cfg.port))
+  const bool ok = impl_->stopping || impl_->svr.listen(impl_->cfg.host, impl_->cfg.port);
+  impl_->done = true;
+  if (!ok && !impl_->stopping)
     throw std::runtime_error("cannot listen on " + impl_->cfg.host + ":" + std::to_string(impl_->cfg.port));
 }
 
-void OpenAIServer::stop() { impl_->svr.stop(); }
+// httplib's stop() does nothing before listen() runs, so a stop that comes first (a SIGTERM while the model loads)
+// would leave the server listening for good: keep stopping until run() has returned.
+void OpenAIServer::stop() {
+  impl_->stopping = true;
+  while (!impl_->done) {
+    impl_->svr.stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
 
 }  // namespace unholy::server

@@ -136,6 +136,19 @@ int main(int argc, char** argv) {
     scfg.model_name = "hy4-flash";
     scfg.threads = 8;
     scfg.default_max_tokens = 8;
+    {  // A stop that comes before run() (a signal while the model loads): run() returns at once, stop() then too.
+      server::ServerConfig early_cfg = scfg;
+      early_cfg.port = port + 1;
+      server::OpenAIServer early(eng, tok, text::hy4_chat_format(), early_cfg);
+      std::thread stopper([&] { early.stop(); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const auto t0 = std::chrono::steady_clock::now();
+      early.run();
+      stopper.join();
+      const bool ok = std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1);
+      std::printf("%-44s %s\n", "stop before run", ok ? "ok" : "FAIL");
+      failures += !ok;
+    }
     server::OpenAIServer srv(eng, tok, text::hy4_chat_format(), scfg);
     std::thread server_thread([&] { srv.run(); });
     struct Stopper {
