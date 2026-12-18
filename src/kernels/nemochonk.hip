@@ -464,49 +464,52 @@ __global__ __launch_bounds__(64) void gdp_recurrent_kernel(const float* qn, cons
   for (int d = 0; d < KQ; ++d) sh[d] = s[d];
 }
 
-// The recurrence straight from the conv output and the decay / beta projection (no prep pass): one block of 128
-// threads per (head, half of the 64 value rows), 4 lanes a row. Per tile of TT tokens the block loads the head's q and
-// N keys (bf16), its rows' values and the gate logits, L2-normalizes q (times K^-0.5) and the keys in LDS (fp32, eps
-// 1e-6 inside the root, as nc_gdp_prep) and takes the gates (exp(-exp(A_log) softplus(d + dt_bias)), sigmoid(b));
-// the next tile loads into registers meanwhile. The per-token arithmetic is gdp_recurrent_kernel's.
+// The conv, the prep and the recurrence in one pass, from the projection's output x and the decay / beta logits: one
+// block of 8 waves per (head, half of the 64 value rows). Waves 4-7 prepare tile k + 1 (TT tokens) while waves 0-3
+// run tile k's recurrence, one barrier a tile, the LDS double-buffered. Preparing: wave w takes vector w (q, then the
+// N keys), lane l its channels [4 l, 4 l + 4), and the value channel j of thread j < N x 32; the raw inputs load a tile
+// ahead into registers and the conv's last 3 inputs stay there from tile to tile (from the conv state at the start);
+// the conv (bf16(silu(.)), as nc_gdp_conv), then q / keys L2-normalized over the wave (fp32, eps 1e-6 inside the root;
+// q times K^-0.5) and the gates (exp(-exp(A_log) softplus(d + dt_bias)), sigmoid(b)). The recurrence: 4 lanes a value
+// row, gdp_recurrent_kernel's arithmetic. The conv state is not written here (gdp_conv_state_kernel, after: the two
+// blocks of a head read the q / key part).
 template <int N>
-__global__ __launch_bounds__(128) void gdp_fused_kernel(const bf16* __restrict__ y, int C, int voff,
+__global__ __launch_bounds__(256) void gdp_fused_kernel(const bf16* __restrict__ x, int ldx, int C, int voff,
+                                                        const bf16* __restrict__ cstate, const bf16* __restrict__ cw,
                                                         const bf16* __restrict__ db, const float* __restrict__ a_log,
                                                         const float* __restrict__ dt_bias, float* state, bf16* o,
                                                         NcBatch b, int H, NcBackup bak) {
   constexpr int K = 128, V = 64, ROWS = 32, KQ = 32, TT = 8, NVEC = 1 + N;
-  constexpr int QK8 = TT * NVEC * K / 8 / 128;  // uint4 (8 bf16) loads of q / keys per thread and tile
-  constexpr int NVL = (TT * N * ROWS + 127) / 128;
-  // [token][q, k_0 .. k_N-1][dim], normalized; dim e at (e % 32) * 4 + e / 32, so the 4 lanes of a row (each
-  // reading its own 32 dims) hit 4 different banks.
-  __shared__ float sv4[TT][NVEC][K];
-  __shared__ float sb[TT][N], se[TT], sv[TT][N][ROWS];
-  const int h = blockIdx.x >> 1, vg = blockIdx.x & 1, tid = threadIdx.x;
-  const int v = vg * ROWS + (tid >> 2), q = tid & 3;
+  static_assert(NVEC <= 4 && N * ROWS <= 128, "gdp_fused_kernel: N <= 3");
+  // [buffer][token][q, k_0 .. k_N-1][dim], normalized; dim e at (e % 32) * 4 + e / 32, so the 4 lanes of a value row
+  // (each reading its own 32 dims) hit 4 different banks.
+  __shared__ float sv4[2][TT][NVEC][K];
+  __shared__ float sb[2][TT][N], se[2][TT], sv[2][TT][N][ROWS];
+  const int h = blockIdx.x >> 1, vg = blockIdx.x & 1;
+  const bool producer = threadIdx.x >= 128;
+  const int tid = threadIdx.x & 127;
   const NcChunk ch = b.c[blockIdx.y];
-  float* sh = state + ((size_t(ch.slot) * H + h) * V + v) * K + q * KQ;
-  float s[KQ];
-#pragma unroll
-  for (int d = 0; d < KQ; ++d) s[d] = ch.fresh ? 0.0f : sh[d];
+  const int nt = (ch.n + TT - 1) / TT;
+
+  // preparing waves
+  const int qvec = tid >> 5, qd = (tid & 31) * 4;
+  const int qcol = qvec == 0 ? h * K + qd : H * K + (h * N + qvec - 1) * K + qd;
+  const int vn = tid / ROWS, vr = tid % ROWS;
+  const int vcol = voff + (h * N + vn) * V + vg * ROWS + vr;
+  const bool has_q = qvec < NVEC, has_v = tid < N * ROWS;
+  float wq[4][4], wv[4], hq[3][4], hv[3];
+  uint2 rq[TT];
+  bf16 rv[TT];
+  float rd = 0.0f, rb[N];
   const float al = -expf(a_log[h]), dtb = dt_bias[h];
   const int ldb = H + H * N;
-  uint4 rq[QK8];
-  float rv[NVL], rd = 0.0f, rb[N];
-  const auto load = [&](int t0) {
-    const int m = min(TT, ch.n - t0);
+  const auto load = [&](int k) {
+    const int t0 = k * TT, m = min(TT, ch.n - t0);
 #pragma unroll
-    for (int j = 0; j < QK8; ++j) {  // chunk f: token f / (NVEC K / 8), vector, 8 dims
-      const int f = tid + 128 * j, i = f / (NVEC * K / 8), r = f % (NVEC * K / 8), vec = r / (K / 8), d8 = r % (K / 8);
-      const size_t row = size_t(ch.t0 + t0 + i) * C;
-      const size_t col = vec == 0 ? size_t(h) * K : size_t(H) * K + (size_t(h) * N + vec - 1) * K;
-      rq[j] = i < m ? *reinterpret_cast<const uint4*>(y + row + col + d8 * 8) : uint4{0, 0, 0, 0};
-    }
-#pragma unroll
-    for (int j = 0; j < NVL; ++j) {
-      const int f = tid + 128 * j, i = f / (N * ROWS), n = (f / ROWS) % N, r = f % ROWS;
-      rv[j] = f < TT * N * ROWS && i < m
-                  ? bf16_to_f32(y[size_t(ch.t0 + t0 + i) * C + voff + size_t(h * N + n) * V + vg * ROWS + r])
-                  : 0.0f;
+    for (int i = 0; i < TT; ++i) {
+      const bf16* row = x + size_t(ch.t0 + t0 + i) * ldx;
+      rq[i] = has_q && i < m ? *reinterpret_cast<const uint2*>(row + qcol) : uint2{0, 0};
+      rv[i] = has_v && i < m ? row[vcol] : bf16(0);
     }
     if (tid < m) {
       const size_t t = size_t(ch.t0 + t0 + tid);
@@ -515,55 +518,67 @@ __global__ __launch_bounds__(128) void gdp_fused_kernel(const bf16* __restrict__
       for (int n = 0; n < N; ++n) rb[n] = bf16_to_f32(db[t * ldb + H + h * N + n]);
     }
   };
-  if (ch.n > 0) load(0);
-  for (int t0 = 0; t0 < ch.n; t0 += TT) {
-    const int m = min(TT, ch.n - t0);
-    __syncthreads();
+  const auto prepare = [&](int k) {
+    const int buf = k & 1, m = min(TT, ch.n - k * TT);
 #pragma unroll
-    for (int j = 0; j < QK8; ++j) {
-      const int f = tid + 128 * j;
-      float* dst = &sv4[0][0][0] + (f * 8 / K) * K;
-      const int e0 = f * 8 % K;
-      const uint32_t w[4] = {rq[j].x, rq[j].y, rq[j].z, rq[j].w};
+    for (int i = 0; i < TT; ++i) {
+      if (i >= m) break;
+      if (has_q) {  // wave-uniform
+        const float xt[4] = {bf16_to_f32(uint16_t(rq[i].x)), bf16_to_f32(uint16_t(rq[i].x >> 16)),
+                             bf16_to_f32(uint16_t(rq[i].y)), bf16_to_f32(uint16_t(rq[i].y >> 16))};
+        float y[4], ss = 0.0f;
 #pragma unroll
-      for (int x = 0; x < 8; ++x) {
-        const int e = e0 + x;
-        dst[(e % 32) * 4 + e / 32] = bf16_to_f32(uint16_t(w[x >> 1] >> ((x & 1) * 16)));
+        for (int j = 0; j < 4; ++j) {
+          float acc = wq[j][0] * hq[0][j];
+          acc = fmaf(wq[j][1], hq[1][j], acc);
+          acc = fmaf(wq[j][2], hq[2][j], acc);
+          acc = fmaf(wq[j][3], xt[j], acc);
+          y[j] = bf16_to_f32(f32_to_bf16(silu(acc)));
+          ss = fmaf(y[j], y[j], ss);
+          hq[0][j] = hq[1][j];
+          hq[1][j] = hq[2][j];
+          hq[2][j] = xt[j];
+        }
+        const float r = rsqrtf(warp_sum(ss) + 1e-6f) * (qvec == 0 ? 0.08838834764831845f : 1.0f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int e = qd + j;
+          sv4[buf][i][qvec][(e % 32) * 4 + e / 32] = y[j] * r;
+        }
+      }
+      if (has_v) {
+        const float xt = bf16_to_f32(rv[i]);
+        float acc = wv[0] * hv[0];
+        acc = fmaf(wv[1], hv[1], acc);
+        acc = fmaf(wv[2], hv[2], acc);
+        acc = fmaf(wv[3], xt, acc);
+        sv[buf][i][vn][vr] = bf16_to_f32(f32_to_bf16(silu(acc)));
+        hv[0] = hv[1];
+        hv[1] = hv[2];
+        hv[2] = xt;
       }
     }
+    if (tid < m) {
+      se[buf][tid] = expf(al * softplus(rd + dtb));
 #pragma unroll
-    for (int j = 0; j < NVL; ++j) {
-      const int f = tid + 128 * j;
-      if (f < TT * N * ROWS) (&sv[0][0][0])[f] = rv[j];
+      for (int n = 0; n < N; ++n) sb[buf][tid][n] = sigm(rb[n]);
     }
-    if (tid < TT) {
-      se[tid] = expf(al * softplus(rd + dtb));
-#pragma unroll
-      for (int n = 0; n < N; ++n) sb[tid][n] = sigm(rb[n]);
-    }
-    __syncthreads();
-    if (t0 + TT < ch.n) load(t0 + TT);
-    // L2 norms: vector (token, which) of TT x NVEC; 4 lanes a vector, 32 dims each
-    for (int vec = tid >> 2; vec < TT * NVEC; vec += 32) {
-      float* x = &sv4[0][0][0] + size_t(vec) * K + q;
-      float ss = 0.0f;
-#pragma unroll
-      for (int d = 0; d < KQ; ++d) ss = fmaf(x[4 * d], x[4 * d], ss);
-      ss += xor_lane<1>(ss);
-      ss += xor_lane<2>(ss);
-      const float r = rsqrtf(ss + 1e-6f) * (vec % NVEC == 0 ? 0.08838834764831845f : 1.0f);
-#pragma unroll
-      for (int d = 0; d < KQ; ++d) x[4 * d] *= r;
-    }
-    __syncthreads();
+  };
+
+  // recurrence waves
+  const int v = vg * ROWS + (tid >> 2), q = tid & 3;
+  float* sh = state + ((size_t(ch.slot) * H + h) * V + v) * K + q * KQ;
+  float s[KQ];
+  const auto run = [&](int k) {
+    const int buf = k & 1, t0 = k * TT, m = min(TT, ch.n - t0);
     for (int i = 0; i < m; ++i) {
       const size_t t = size_t(ch.t0 + t0 + i);
-      const float e = se[i];
+      const float e = se[buf][i];
 #pragma unroll
       for (int d = 0; d < KQ; ++d) s[d] *= e;
 #pragma unroll
       for (int n = 0; n < N; ++n) {
-        const float* kk = &sv4[i][1 + n][q];
+        const float* kk = &sv4[buf][i][1 + n][q];
         float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
         for (int d = 0; d < KQ; d += 2) {
@@ -573,11 +588,11 @@ __global__ __launch_bounds__(128) void gdp_fused_kernel(const bf16* __restrict__
         float mem = a0 + a1;
         mem += xor_lane<1>(mem);
         mem += xor_lane<2>(mem);
-        const float delta = (sv[i][n][tid >> 2] - mem) * sb[i][n];
+        const float delta = (sv[buf][i][n][tid >> 2] - mem) * sb[buf][i][n];
 #pragma unroll
         for (int d = 0; d < KQ; ++d) s[d] = fmaf(kk[4 * d], delta, s[d]);
       }
-      const float* qq = &sv4[i][0][q];
+      const float* qq = &sv4[buf][i][0][q];
       float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
       for (int d = 0; d < KQ; d += 2) {
@@ -594,9 +609,73 @@ __global__ __launch_bounds__(128) void gdp_fused_kernel(const bf16* __restrict__
         for (int d = 0; d < KQ; ++d) bk[d] = s[d];
       }
     }
-  }
+  };
+
+  if (producer) {
+    const bf16* sc = cstate + size_t(ch.slot) * 3 * C;
 #pragma unroll
-  for (int d = 0; d < KQ; ++d) sh[d] = s[d];
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+      for (int tap = 0; tap < 4; ++tap) wq[j][tap] = has_q ? bf16_to_f32(cw[size_t(qcol + j) * 4 + tap]) : 0.0f;
+#pragma unroll
+      for (int i = 0; i < 3; ++i) hq[i][j] = has_q && !ch.fresh ? bf16_to_f32(sc[size_t(i) * C + qcol + j]) : 0.0f;
+    }
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) wv[tap] = has_v ? bf16_to_f32(cw[size_t(vcol) * 4 + tap]) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) hv[i] = has_v && !ch.fresh ? bf16_to_f32(sc[size_t(i) * C + vcol]) : 0.0f;
+    if (nt > 0) {
+      load(0);
+      prepare(0);
+      if (nt > 1) load(1);
+    }
+  } else {
+#pragma unroll
+    for (int d = 0; d < KQ; ++d) s[d] = ch.fresh ? 0.0f : sh[d];
+  }
+  __syncthreads();
+  for (int k = 0; k < nt; ++k) {
+    if (producer) {
+      if (k + 1 < nt) {
+        prepare(k + 1);
+        if (k + 2 < nt) load(k + 2);
+      }
+    } else {
+      run(k);
+    }
+    __syncthreads();
+  }
+  if (!producer)
+#pragma unroll
+    for (int d = 0; d < KQ; ++d) sh[d] = s[d];
+}
+
+// The conv state after a chunk (its last 3 inputs, with the old state when shorter) and the verify backups (the state
+// after each of the first ch.save tokens), as gdp_conv_kernel leaves them: one thread per channel.
+__global__ void gdp_conv_state_kernel(const bf16* x, int ldx, bf16* state, NcBatch b, int C, NcBackup bak) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  const NcChunk ch = b.c[blockIdx.y];
+  bf16* sc = state + size_t(ch.slot) * 3 * C;
+  bf16 h[3];
+  for (int i = 0; i < 3; ++i) h[i] = ch.fresh ? bf16(0) : sc[size_t(i) * C + c];
+  const int sv = min(ch.save, ch.n);
+  for (int t = 0; t < sv; ++t) {
+    h[0] = h[1];
+    h[1] = h[2];
+    h[2] = x[size_t(ch.t0 + t) * ldx + c];
+    for (int i = 0; i < 3; ++i) bak.conv[((size_t(ch.slot) * bak.rows + t) * 3 + i) * C + c] = h[i];
+  }
+  if (ch.n - sv >= 3) {
+    for (int i = 0; i < 3; ++i) h[i] = x[size_t(ch.t0 + ch.n - 3 + i) * ldx + c];
+  } else {
+    for (int t = sv; t < ch.n; ++t) {
+      h[0] = h[1];
+      h[1] = h[2];
+      h[2] = x[size_t(ch.t0 + t) * ldx + c];
+    }
+  }
+  for (int i = 0; i < 3; ++i) sc[size_t(i) * C + c] = h[i];
 }
 
 // One block of V threads per (token, head).
@@ -1473,18 +1552,23 @@ void nc_gdp_recurrent(const float* qn, const float* kn, const float* eg, const f
   UH_CHECK_LAUNCH();
 }
 
-void nc_gdp_fused(const bf16* y, int C, int voff, const bf16* db, const float* a_log, const float* dt_bias,
-                  float* state, bf16* o, const NcBatch& b, int H, int N, hipStream_t st, const NcBackup& bak) {
-  if (N < 1 || N > 4) throw std::runtime_error("nc_gdp_fused: N 1..4");
+void nc_gdp_fused(const bf16* x, int ldx, int C, int voff, bf16* conv_state, const bf16* conv_w, const bf16* db,
+                  const float* a_log, const float* dt_bias, float* state, bf16* o, const NcBatch& b, int H, int N,
+                  hipStream_t st, const NcBackup& bak) {
+  if (N < 1 || N > 3) throw std::runtime_error("nc_gdp_fused: N 1..3");
+  if (ldx % 4) throw std::runtime_error("nc_gdp_fused: ldx % 4");
   if (b.n <= 0) return;
   const dim3 grid(H * 2, b.n);
-  const auto go = [&](auto kern) { kern<<<grid, 128, 0, st>>>(y, C, voff, db, a_log, dt_bias, state, o, b, H, bak); };
+  const auto go = [&](auto kern) {
+    kern<<<grid, 256, 0, st>>>(x, ldx, C, voff, conv_state, conv_w, db, a_log, dt_bias, state, o, b, H, bak);
+  };
   switch (N) {
     case 1: go(gdp_fused_kernel<1>); break;
     case 2: go(gdp_fused_kernel<2>); break;
-    case 3: go(gdp_fused_kernel<3>); break;
-    default: go(gdp_fused_kernel<4>); break;
+    default: go(gdp_fused_kernel<3>); break;
   }
+  UH_CHECK_LAUNCH();
+  gdp_conv_state_kernel<<<dim3(cdiv(size_t(C), 256), b.n), 256, 0, st>>>(x, ldx, conv_state, b, C, bak);
   UH_CHECK_LAUNCH();
 }
 
