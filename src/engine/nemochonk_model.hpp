@@ -90,8 +90,9 @@ class NemoChonkModel : public StepModel {
   void copy_state(int slot, int snap, bool to_snapshot);
   void forward(const StepInput& in);
   void gdp_mixer(const Block& b, int gi, int T, const kernels::NcBatch& batch);
+  // bf16_kv: the K / V rows are bf16 (fq8_kv: holding their fp8 rounding, the trunk's; else as computed, MTP's).
   void attn_mixer(const Block& b, const kernels::NcPaged& kv, const kernels::NcPaged& ix, bool bf16_kv, int T,
-                  int max_pos, const int32_t* rslot, const int32_t* rpos);
+                  int max_pos, const int32_t* rslot, const int32_t* rpos, bool fq8_kv = false);
   // The MTP layer over M rows (token ids, positions, slots on the device; h [M][dim] the hidden states it reads):
   // writes its cache rows, leaves its final-normed output in mout_.
   void mtp_rows(int M, int max_pos, const int32_t* ids, const int32_t* pos, const int32_t* slot, const uint16_t* h);

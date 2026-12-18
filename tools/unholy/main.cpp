@@ -502,7 +502,7 @@ int serve_nemochonk(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan
   if (kv_tokens <= 0) kv_tokens = o.num_pages > 0 ? (long long)(o.num_pages) * geo.page_tokens : 2LL * geo.max_seq;
   geo.num_pages = int((kv_tokens + geo.page_tokens - 1) / geo.page_tokens);
   const double kv_gb = double(geo.num_pages) * geo.page_tokens * c.n_attn *
-                       (kernels::kNcKvRowBytes + kernels::kNcIdxRowBytes) / 1e9;
+                       (kernels::kNcKvRowBytesBf16 + kernels::kNcIdxRowBytes) / 1e9;
   std::printf("geometry: kv pool %lld tokens (%d pages, %.1f GB), up to %d tokens per request, %d requests at once; "
               "step %d tokens; %d prefix snapshots\n",
               (long long)(geo.num_pages) * geo.page_tokens, geo.num_pages, kv_gb, geo.max_seq, o.max_slots,

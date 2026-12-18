@@ -614,11 +614,11 @@ __global__ void gated_norm_kernel(const bf16* o, const bf16* gate, int ldg, cons
 // One block of 128 threads per row: wave w -> part w / 2 (K, V), group w % 2 (128 values), 4 values a lane.
 __global__ __launch_bounds__(128) void kv_write_kernel(const bf16* x, int ldx, int koff, int voff,
                                                        const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                                                       bool bf16_rows) {
+                                                       bool bf16_rows, bool fq8) {
   const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int part = w >> 1, group = w & 1;
   const bf16* src = x + size_t(t) * ldx + (part ? voff : koff) + group * 128 + lane * 4;
-  if (bf16_rows) {  // [K bf16 256][V bf16 256], as computed
+  if (bf16_rows && !fq8) {  // [K bf16 256][V bf16 256], as computed
     bf16* dst = reinterpret_cast<bf16*>(paged_row(kv, row_slot[t], pos[t])) + part * 256 + group * 128 + lane * 4;
     for (int i = 0; i < 4; ++i) dst[i] = src[i];
     return;
@@ -632,6 +632,12 @@ __global__ __launch_bounds__(128) void kv_write_kernel(const bf16* x, int ldx, i
   const float scale = pow2_up(amax / 448.0f);
   const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
   uint8_t* row = paged_row(kv, row_slot[t], pos[t]);
+  if (bf16_rows) {  // the fp8 values (e4m3 times the power-of-two scale), stored exactly as bf16
+    bf16* dst = reinterpret_cast<bf16*>(row) + part * 256 + group * 128 + lane * 4;
+    for (int i = 0; i < 4; ++i)
+      dst[i] = f32_to_bf16(e4m3_to_f32(f32_to_e4m3(fminf(fmaxf(v[i] * inv, -448.0f), 448.0f))) * scale);
+    return;
+  }
   uint8_t* dst = row + part * 256 + group * 128 + lane * 4;
   for (int i = 0; i < 4; ++i) dst[i] = f32_to_e4m3(fminf(fmaxf(v[i] * inv, -448.0f), 448.0f));
   if (lane == 0) reinterpret_cast<float*>(row + 512)[part * 2 + group] = scale;
@@ -1377,9 +1383,9 @@ void nc_gated_norm(const bf16* o, const bf16* gate, int ldg, const bf16* w, floa
 }
 
 void nc_kv_write(const bf16* x, int ldx, int koff, int voff, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                 int T, hipStream_t st, bool bf16_rows) {
+                 int T, hipStream_t st, bool bf16_rows, bool fq8) {
   if (T <= 0) return;
-  kv_write_kernel<<<T, 128, 0, st>>>(x, ldx, koff, voff, row_slot, pos, kv, bf16_rows);
+  kv_write_kernel<<<T, 128, 0, st>>>(x, ldx, koff, voff, row_slot, pos, kv, bf16_rows, fq8);
   UH_CHECK_LAUNCH();
 }
 

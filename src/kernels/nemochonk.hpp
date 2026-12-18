@@ -96,8 +96,10 @@ constexpr int kNcKvRowBytesBf16 = 1024;  // the MTP layer's (no fp8 KV): [K bf16
 constexpr int kNcIdxRowBytes = 132;  // [k e4m3 128][f32 scale]
 // The rows' K and V (bf16, columns koff / voff of x, stride ldx) into the cache: per 128 values, scale = amax / 448
 // rounded up to a power of two, e4m3 of x / scale.
+// bf16_rows: [K bf16 256][V bf16 256] rows instead (kNcKvRowBytesBf16), the values as computed, or with fq8 their
+// fp8 rounding (e4m3 times the power-of-two scale, exact in bf16): the fp8 cache's values without decoding them.
 void nc_kv_write(const bf16* x, int ldx, int koff, int voff, const int32_t* row_slot, const int32_t* pos, NcPaged kv,
-                 int T, hipStream_t st, bool bf16_rows = false);
+                 int T, hipStream_t st, bool bf16_rows = false, bool fq8 = false);
 // The indexer's keys: LayerNorm(kw[t][0..127]; w, b, eps) rounded to bf16, then e4m3 with one power-of-two scale
 // (rounded up from max(amax, 1e-10) / 448) per row, into the index cache.
 void nc_idx_k_write(const bf16* kw, int ldk, const bf16* w, const bf16* b, float eps, const int32_t* row_slot,

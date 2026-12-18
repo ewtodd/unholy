@@ -232,7 +232,7 @@ NemoChonkModel::NemoChonkModel(const model::NemoChonkConfig& c, const Checkpoint
   }
   const size_t rows = size_t(g_.num_pages) * g_.page_tokens;
   for (int i = 0; i < c_.n_attn; ++i) {
-    kv_pool_.push_back(buf(rows * k::kNcKvRowBytes));
+    kv_pool_.push_back(buf(rows * k::kNcKvRowBytesBf16));  // the fp8 values, stored as bf16 (no decode on reads)
     idx_pool_.push_back(buf(rows * k::kNcIdxRowBytes));
   }
   tables_ = buf(S * max_pages_per_seq() * 4);
@@ -541,10 +541,10 @@ void NemoChonkModel::forward(const StepInput& in) {
     if (cb.attention)  // the mixer's output -> y_
       attn_mixer(b,
                  k::NcPaged{ptr<uint8_t>(kv_pool_[size_t(cb.attn)]), ptr<int32_t>(tables_), max_pages_per_seq(),
-                            g_.page_tokens, k::kNcKvRowBytes},
+                            g_.page_tokens, k::kNcKvRowBytesBf16},
                  k::NcPaged{ptr<uint8_t>(idx_pool_[size_t(cb.attn)]), ptr<int32_t>(tables_), max_pages_per_seq(),
                             g_.page_tokens, k::kNcIdxRowBytes},
-                 false, T, max_pos, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_));
+                 true, T, max_pos, ptr<int32_t>(row_slot_), ptr<int32_t>(pos_), true);
     else gdp_mixer(b, cb.gdp, T, batch);
     k::nc_wide_write(X, T, D, ptr<bf16>(y_), D, nullptr, 0,
                      k::NcWrite{{b.attn.write[0], b.attn.write[1], b.attn.write[2]},
@@ -763,11 +763,11 @@ void NemoChonkModel::gdp_mixer(const Block& b, int gi, int T, const kernels::NcB
 }
 
 void NemoChonkModel::attn_mixer(const Block& b, const kernels::NcPaged& kv, const kernels::NcPaged& ix, bool bf16_kv,
-                                int T, int max_pos, const int32_t* rslot, const int32_t* rpos) {
+                                int T, int max_pos, const int32_t* rslot, const int32_t* rpos, bool fq8_kv) {
   const int D = c_.dim, Q = c_.attn_qkv(), KW = c_.idx_dim + c_.idx_heads;
   lin(ptr<bf16>(xq_), D, ptr<bf16>(b.qkv), ptr<bf16>(qkv_), Q, T, Q, D, st_);
   const int koff = c_.heads * c_.head_dim, voff = koff + c_.head_dim;
-  k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, rslot, rpos, kv, T, st_, bf16_kv);
+  k::nc_kv_write(ptr<bf16>(qkv_), Q, koff, voff, rslot, rpos, kv, T, st_, bf16_kv, fq8_kv);
   // indexer keys (every row), queries and selection (rows past the top-k only)
   lin(ptr<bf16>(xn_), D, ptr<bf16>(b.kw), ptr<bf16>(kwo_), KW, T, KW, D, st_);
   k::nc_idx_k_write(ptr<bf16>(kwo_), KW, ptr<bf16>(b.k_norm_w), ptr<bf16>(b.k_norm_b), c_.idx_eps, rslot, rpos, ix, T,
