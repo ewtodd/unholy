@@ -1009,6 +1009,97 @@ __global__ __launch_bounds__((TM / WM) * (TN / WN) * 32) void gemm_kernel(const 
 #endif
 }
 
+// Register-B tiles (mx_gemm_rb_kernel's design, bf16 weights): a block of 8 waves takes 128 rows x 128 columns, wave
+// w the 16 columns [16 w, 16 w + 16) for all 128 rows. Per 64-wide K slab the rows' A goes through LDS (double-
+// buffered); each wave loads its columns' weights straight into registers (half-wave h the K values [32 h, 32 h + 32),
+// the halves swapped across with v_permlanex16), the next slab's A and B loading meanwhile. Each output is one WMMA
+// chain over K in 16-wide steps from zero: the same bits as gemm_kernel.
+template <typename TOut>
+__global__ __launch_bounds__(256) void gemm_rb_kernel(const bf16* __restrict__ A, int lda, const bf16* __restrict__ W,
+                                                      TOut* __restrict__ C, int ldc, int M, int N, int K, int GM) {
+#if defined(UH_GFX11)
+  constexpr int BM = 128, BN = 128, KS = 64, AS = KS + 8;
+  __shared__ alignas(16) uint16_t sA[2][BM][AS];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, bc = lane & 15, bh = lane >> 4;
+  const int nm = (M + BM - 1) / BM, nn = (N + BN - 1) / BN, bid = blockIdx.x;
+  const int first = bid / (GM * nn) * GM, gm = min(GM, nm - first), within = bid % (GM * nn);
+  const int m0 = (first + within % gm) * BM, n0 = (within / gm) * BN;
+  const int n = n0 + wave * 16 + bc;
+  uint4 ra[4], rw[4];
+  const auto load = [&](int k0) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * 256, r = idx >> 3, c = (idx & 7) * 8;
+      ra[q] = m0 + r < M ? *reinterpret_cast<const uint4*>(A + size_t(m0 + r) * lda + k0 + c) : uint4{0, 0, 0, 0};
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      rw[q] = n < N ? *reinterpret_cast<const uint4*>(W + size_t(n) * K + k0 + 32 * bh + 8 * q) : uint4{0, 0, 0, 0};
+  };
+  const auto store_a = [&](int b) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * 256, r = idx >> 3, c = (idx & 7) * 8;
+      *reinterpret_cast<uint4*>(&sA[b][r][c]) = ra[q];
+    }
+  };
+  float8_t acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[i][e] = 0.0f;
+  load(0);
+  store_a(0);
+  __syncthreads();
+  const int nk = K / KS;
+  for (int kt = 0; kt < nk; ++kt) {
+    const int b = kt & 1;
+    // this slab's B: h[0] = K values 0-31, h[1] = 32-63 of the lane's column (bf16 pairs)
+    uint32_t h[2][16];
+    {
+      const uint32_t d[16] = {rw[0].x, rw[0].y, rw[0].z, rw[0].w, rw[1].x, rw[1].y, rw[1].z, rw[1].w,
+                              rw[2].x, rw[2].y, rw[2].z, rw[2].w, rw[3].x, rw[3].y, rw[3].z, rw[3].w};
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const uint32_t o = __builtin_amdgcn_permlanex16(d[i], d[i], 0x76543210u, 0xfedcba98u, false, false);
+        h[0][i] = bh ? o : d[i];
+        h[1][i] = bh ? d[i] : o;
+      }
+    }
+    if (kt + 1 < nk) load((kt + 1) * KS);
+#pragma unroll
+    for (int ks = 0; ks < KS / 16; ++ks) {
+      const uint32_t* hb = &h[ks >> 1][(ks & 1) * 8];
+      const uint4 b0 = {hb[0], hb[1], hb[2], hb[3]}, b1 = {hb[4], hb[5], hb[6], hb[7]};
+      const bf16x16_t bv = __builtin_shufflevector(__builtin_bit_cast(bf16x8_t, b0), __builtin_bit_cast(bf16x8_t, b1), 0,
+                                                   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint16_t* pa = &sA[b][i * 16 + bc][ks * 16];
+        const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(pa), a1 = *reinterpret_cast<const bf16x8_t*>(pa + 8);
+        const bf16x16_t av = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av, bv, acc[i]);
+      }
+    }
+    if (kt + 1 < nk) {
+      store_a(b ^ 1);
+      __syncthreads();
+    }
+  }
+  if (n >= N) return;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int m = m0 + i * 16 + 2 * e + bh;
+      if (m < M) {
+        if constexpr (sizeof(TOut) == 2) C[size_t(m) * ldc + n] = f32_to_bf16(acc[i][e]);
+        else C[size_t(m) * ldc + n] = acc[i][e];
+      }
+    }
+#endif
+}
+
 // The tile configurations (UNHOLY_NC_GEMM_CFG picks one for experiments).
 struct GemmCfg {
   int tm, tn, threads;
@@ -1029,6 +1120,7 @@ GemmCfg launch_gemm(int cfg, const bf16* a, int lda, const bf16* w, TOut* c, int
     case 5: return go(gemm_kernel<TOut, 128, 128, 64, 64, 32>, 128, 128, 128);
     case 6: return go(gemm_kernel<TOut, 64, 128, 32, 32, 64>, 64, 128, 256);
     case 7: return go(gemm_kernel<TOut, 256, 64, 64, 32, 32>, 256, 64, 256);
+    case 8: return go(gemm_rb_kernel<TOut>, 128, 128, 256);
     default: return go(gemm_kernel<TOut, 128, 128, 64, 32, 32>, 128, 128, 256);
   }
 }
@@ -1042,11 +1134,13 @@ int gemm_cfg(int M) {
   }();
   return v >= 0 ? v : M >= 512 ? 3 : 0;
 }
-// K >= 8192 (the dense MLPs' down projection) at prefill M: 128 x 64 tiles with 64-wide K slabs (unholy-nc-gemm-test
-// at M 4096: 17.9 vs 14.4 TFLOPS).
+// K % 64 == 0: the register-B kernel at every M (each wave's weights straight into registers, only A through LDS;
+// unholy-nc-gemm-test over the model's shapes, the same bits: M 4096 26.5 -> 32.3 TFLOPS on the GDP projection,
+// 14.5 -> 20.6 on the dense MLPs' K 12288 down projection; M 2048 21.4 -> 28.2 overall; M 64 4.5 -> 7.7; M 16
+// 0.9 -> 2.0).
 int gemm_cfg_for(int M, int K) {
   const int v = gemm_cfg(M);
-  return v == 3 && K >= 8192 && K % 64 == 0 && std::getenv("UNHOLY_NC_GEMM_CFG") == nullptr ? 1 : v;
+  return K % 64 == 0 && std::getenv("UNHOLY_NC_GEMM_CFG") == nullptr ? 8 : v;
 }
 int gemm_tm(int cfg) { return cfg == 3 || cfg == 7 ? 256 : cfg == 6 ? 64 : 128; }
 
