@@ -20,7 +20,7 @@ The bar to beat, all measured on this class of hardware:
 
 Target: decode well above gufo's ~18-21 and prefill at or above its ~1,137, at a
 quant better than UD-IQ2_XXS. Prefill is the priority (the owner's floors: prefill
->300 tok/s, decode >15 tok/s at 2 users; every number labelled with context depth).
+>1,000 tok/s at depth, decode >20 tok/s at 2 users; every number labelled with context depth).
 
 ## Why this is winnable
 
