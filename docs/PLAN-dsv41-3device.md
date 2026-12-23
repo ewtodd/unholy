@@ -106,6 +106,35 @@ quality; an independent port re-measures at MXFP8 for this reason. Q5_K/Q6_K are
 The 2.9-3 bpw figure above is the experts only; the Engram is separate and points at the
 original high-precision shards on SSD.
 
+## Relationship to Hy4 flash (the template)
+
+Hy4 flash is the same family as V4.1 and unholy already serves it across the two cards
+and the APU (`engine/hy4_resident.hpp`): hyper-connection streams, gated MLA, an indexed
+(sparse) plus sliding-window attention split, a latent MoE with a shared expert, an Engram
+read from the SSD, hot experts on the cards and cold ones on the APU with a per-conversation
+decayed expert cache, two steps in flight, a drafter, and vision. V4.1 is an extension of
+that path, not a new engine. The work is the deltas:
+
+- **CED:** 20 encoder + 20 decoder layers; the decoder runs only over the prompt's last
+  ~140 positions (Hy4 has no encoder/decoder split).
+- **Router:** sqrt-softplus, top-6 of 384 (Hy4: sigmoid + bias, top-16 of 512).
+- **Expert format:** native MXFP4 / EXL3 ~2.9-3 bpw (Hy4: fp8 e4m3).
+- **Engram:** V4.1's n-gram memory on layers 1 and 14, MXFP8, 24 rows/token (Hy4: bi/trigram
+  96-value rows on layers 1/11/21/31).
+- **Indexer:** V4.1's two-level hierarchical candidate pool, top-k 512 (Hy4 recalls 511 of
+  the 4-token groups past 2048).
+- **Drafter:** DSpark, in-checkpoint (Hy4: DFly2).
+- **MLA dims:** q_lora 1280, o_lora 1024, head_dim 512.
+- **An SSD expert tier:** V4.1's routed experts (~200 GB at the target quant) exceed the
+  APU plus cards, so the coldest tail streams from SSD. Hy4's experts all fit on the APU,
+  so this tier is new infrastructure the Hy4 cache does not have.
+- **Vision:** the DeepSeek-ViT tower (Hy4 has its own vision path to adapt).
+
+Keep the Hy4 engine's scheduler, prefix store, StepModel and 3-device orchestration. Build
+the V4.1 model path and the SSD expert tier against the M0 oracle. Do not inherit the
+retired DSV4 engine's numbers (see the engine-trust note); treat it and the mined engines
+as references.
+
 ## The three-device split (the core of the work)
 
 This is the unholy-specific part. Initial placement, to be tuned by a search like
@@ -182,11 +211,12 @@ Measure KL/top-1 of the EXL3 target (and the UD-Q4_K_XL fallback) against the or
 confirm the reported ~0.011 and settle the resident/streamed split. Exit: oracle
 reproduces DeepSeek's generation; the EXL3 target confirmed or the fallback chosen.
 
-**M1: V4.1 decodes on the resident engine, APU-heavy (the first measurable win).**
-New V4.1 model code (40 layers, 384 experts, sqrt-softplus router, MLA, Engram, CED) on
-the retired engine's scheduler, prefix store, indexer, MoE dispatch and DSpark. Place
-attention/dense/hot-experts on the cards, the bulk on the APU. Run at a quant that fits.
-Exit: KL/top-1 against the oracle; decode beats gufo's ~18-21. This proves the split.
+**M1: V4.1 decodes on the Hy4 engine's 3-device path (the first measurable win).**
+The V4.1 model code (CED, sqrt-softplus router, MLA, Engram, the hierarchical indexer) on
+the Hy4 resident engine's scheduler, prefix store, expert cache and card/APU orchestration.
+Place attention/dense/hot-experts on the cards, the bulk on the APU. Run at a quant that
+fits without the SSD tier first. Exit: KL/top-1 against the oracle; decode beats gufo's
+~18-21. This proves the split on V4.1.
 
 **M2: the expert-streaming tier (the better-quant enabler).**
 The NVMe + /stream store with skip-unpicked, heat placement, next-layer prefetch, split
@@ -199,8 +229,9 @@ fp8 GEMMs for attention/dense on the cards; peer-VRAM all-reduce between them; t
 prefill; CED/YoCo. Exit: prefill at or above gufo's ~1,137; the prefill techniques land.
 
 **M4: DSpark, vision, serving.**
-DSpark tuning; the vision tower if in scope; llm-mode, maitred and prefix-store
-integration. Exit: served end to end; concurrency checks; production-ready.
+DSpark tuning; the DeepSeek-ViT vision tower (in scope), adapted from Hy4's vision path;
+llm-mode, maitred and prefix-store integration. Exit: served end to end with images;
+concurrency checks; production-ready.
 
 ## Correctness gates and known traps
 
@@ -223,12 +254,16 @@ integration. Exit: served end to end; concurrency checks; production-ready.
   a risk.
 - **Engine trust:** the retired engine's code and numbers are treated as unverified until
   the M0 oracle confirms them.
-- **Service windows:** every GPU milestone needs the serving mode stopped.
+- **GPUs:** available arbitrarily (owner), so no service-window constraint. The production
+  mode is stopped for a run and restored after.
 
 ## Decisions
 
 - Quant: settled. EXL3 ~2.9-3 bpw for the routed experts (Mia-AiLab), Engram at native
   MXFP8. UD-Q4_K_XL (native MXFP4, lossless) is the fallback if EXL3 stalls; M0 confirms.
-- Scope: text-only first, or include the vision tower from the start?
-- Service windows for the GPU milestones.
-- How much of the retired engine to keep versus rebuild, pending the M0 oracle.
+- Scope: includes vision (the DeepSeek-ViT tower), adapted from Hy4's vision path.
+- GPUs: available arbitrarily; no service-window constraint on the milestones.
+- Retired engine: keep the Hy4 engine's scheduler, prefix store, StepModel and 3-device
+  orchestration; build the V4.1 model path and the SSD expert tier against the M0 oracle.
+  The retired DSV4 engine and the mined engines are references, not a base; no inherited
+  number is trusted until the oracle reproduces it.
