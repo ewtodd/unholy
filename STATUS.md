@@ -136,6 +136,11 @@ Measured 2026-12-24 (`docs/bench/perf-hy41-2026-12-24.txt`), FP8 experts on the 
   4k / 131k. Served with DFly2.1: decode 51.5, 41.1, 57.6 tok/s on code, prose and reasoning; two concurrent
   256-token requests 59.2 tok/s aggregate. Accuracy is much lower than fp8: mean KL 2.65e-1 / 92.25% top-1
   against the BF16 oracle, so it is a speed option, not the quality default.
+- AngelSlim SPARK-4Bit NVFP4 GGUF (`AngelSlim/Hy4.1-flash-GGUF`, 162.5 GB): all-NVFP4 KL 9.94e-2 / 94.28%
+  top-1, 24.9 s load, 48.9 tok/s at 2 users; APU-only NVFP4 with `--expert-cache 32` KL 3.26e-2 / 96.51%
+  top-1, 34.3 s load, 37.2 / 40.5 / 54.2 tok/s decode and 51.3 tok/s at 2 users. The expert cache now fills
+  BF16-release card slots through `hy4_bf16_block_fp8`. The 2026-12-24 `/etc/nixos` config selects APU-only
+  NVFP4 plus cache 32.
 - load takes ~65-73 s (including BF16 expert quantization and the Engram mapping).
 
 Accuracy (2026-12-24, transformers PR #50903 head `aac86b4`, `code1024`, 1032 positions): engine with fp8
@@ -145,10 +150,9 @@ Engram embeddings always get the per-vector fp8 round trip, and RoPE cos/sin sta
 
 Open items:
 
-- [ ] No NVFP4 GGUF for Hy4.1 and no per-conversation expert cache; `--mxfp4` closes the speed gap without
-      the old models' quality (see above). A better 4-bit expert path (NVFP4 or expert cache) is still open.
-- [ ] The production `hy4` llm-mode on e-workstation still launches the retired Hy4 flash weights; it needs to
-      be pointed at `/scratch/models/hy4.1-flash` with `--spec-drafts 7` (the engine now rejects Hy4 flash).
+- [ ] The `/etc/nixos` Hy4.1 changes are written but not deployed; the running `hy4` llm-mode still launches the
+      old deployed binary and retired Hy4 flash weights until e-workstation is switched.
+- [ ] A published Hy4.1 FP8 checkpoint (standard block-FP8 experts, BF16 dense) has not been generated yet.
 
 ## NemoChonk Nano
 

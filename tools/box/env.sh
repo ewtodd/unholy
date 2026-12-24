@@ -18,9 +18,10 @@
 : "${PROFILE:=$BOX_TREE/data/expert_profile_hy4_mixed.txt}"
 : "${BUILD:=$BOX_TREE/build}"  # another tree's build: BUILD=/work/<tree>/build
 
-# The hy4 instance's flags (e-workstation /etc/nixos, without host / port / name / snapshot directory).
-# Hy4.1 flash has no NVFP4 GGUF yet: fp8 experts on the cards and APU, DFly2.1 drafts.
-SERVE_FLAGS=(--kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048
+# The hy4.1 instance's flags (e-workstation /etc/nixos, without host / port / name / snapshot directory).
+# The cards' hot experts stay fp8 from the BF16 release; the APU's cold ones come from SPARK-4Bit NVFP4.
+SERVE_FLAGS=(--apu-experts-gguf /scratch/models/hy4.1-flash-angelslim/Hy4.1-flash-SPARK-4Bit.gguf --expert-cache 32
+             --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048
              --prefix-snapshots 64 --spec-drafts 7)
 
 # run_dir LABEL: a fresh directory for one run's outputs.

@@ -83,7 +83,9 @@ average over a 524k run; plain decode 24.4 to 21.0 tok/s at 4k to 524k. Served w
 per step; served prefill is 849 / 956 / 1051 tok/s at 4k / 32k / 146k tokens; two concurrent 256-token requests
 reach 35.4 tok/s aggregate. With `--mxfp4 1` (MXFP4 experts) prefill is 2033 tok/s at 33k, served decode is
 51.5 / 41.1 / 57.6 tok/s on the same prompts, and two concurrent requests reach 59.2 tok/s aggregate, at a much
-lower accuracy (mean KL 0.265, 92.25% top-1 against the BF16 oracle).
+lower accuracy (mean KL 0.265, 92.25% top-1 against the BF16 oracle). AngelSlim's SPARK-4Bit NVFP4 GGUF with
+APU-only placement plus `--expert-cache 32` gives 37.2 / 40.5 / 54.2 tok/s decode, 51.3 tok/s at 2 users, and
+KL 3.26e-2 / 96.51% top-1 against the BF16 oracle.
 <!---->
 NemoChonk Nano on the iGPU alone, with Radiance serving on the cards meanwhile (2026-12-18,
 `docs/bench/perf-nemochonk-2026-12-18.txt`): served prefill (time to first token, one request, unique text) 1881

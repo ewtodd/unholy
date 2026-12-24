@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "kernels/glm_fast.hpp"
+#include "kernels/hy4.hpp"
 #include "kernels/ref.hpp"
 #include "model/loader.hpp"
 #include "rt/hip.hpp"
@@ -413,6 +414,16 @@ void Hy4ResidentModel::start_expert_cache(const std::vector<std::vector<double>>
     ch.filler[kc] = std::thread([this, kc] {
       Cache& ch = *cache_;
       rt::DeviceGuard g(card_[kc].dev);
+      int probe = -1;
+      for (int L = 0; L < c_.n_layers; ++L)
+        if (!c_.is_dense(L)) {
+          probe = L;
+          break;
+        }
+      const bool bf16_src =
+          probe >= 0 &&
+          ch.ck->at("model.layers." + std::to_string(probe) + ".mlp.experts.gate_up_proj").dtype == model::DType::BF16;
+      rt::DeviceBuffer bfstage(card_[kc].dev, bf16_src ? 2 * (ch.parts.bytes[0] + ch.parts.bytes[2]) : 16);
       for (;;) {
         ExpertCachePolicy::Swap s;
         {
@@ -425,18 +436,42 @@ void Hy4ResidentModel::start_expert_cache(const std::vector<std::vector<double>>
         bool ok = true;
         try {
           const std::string m = "model.layers." + std::to_string(s.layer) + ".mlp.experts.";
-          const char* names[4] = {"gate_up_proj", "gate_up_proj_scale_inv", "down_proj", "down_proj_scale_inv"};
-          model::TensorInfo t[4];
-          std::vector<model::Uploader::Item> items;
-          for (int j = 0; j < 4; ++j) {
-            t[j] = ch.ck->at(m + names[j]);
-            t[j].offset += size_t(s.expert) * ch.parts.bytes[j];
-            t[j].nbytes = ch.parts.bytes[j];
-            items.push_back({&t[j], ch.slots[kc][size_t(s.slot)].part[j]});
+          const uint8_t* sp = bfstage.as<uint8_t>();
+          if (bf16_src) {  // Hy4.1's BF16 release has no scale_inv; quantize the slot as the model loader does
+            const size_t gu_bf = 2 * ch.parts.bytes[0], dn_bf = 2 * ch.parts.bytes[2];
+            model::TensorInfo tg = ch.ck->at(m + "gate_up_proj");
+            tg.offset += size_t(s.expert) * gu_bf;
+            tg.nbytes = gu_bf;
+            model::TensorInfo td = ch.ck->at(m + "down_proj");
+            td.offset += size_t(s.expert) * dn_bf;
+            td.nbytes = dn_bf;
+            std::vector<model::Uploader::Item> items{{&tg, const_cast<uint8_t*>(sp)},
+                                                     {&td, const_cast<uint8_t*>(sp) + gu_bf}};
+            ch.up[kc]->upload_many(std::move(items), ch.copy_st[kc]);
+            ch.up[kc]->sync();
+            UH_CHECK(hipStreamSynchronize(ch.copy_st[kc]));
+            auto& slot = ch.slots[kc][size_t(s.slot)];
+            k::hy4_bf16_block_fp8(reinterpret_cast<const kernels::bf16*>(sp), static_cast<uint8_t*>(slot.part[0]),
+                                  static_cast<kernels::bf16*>(slot.part[1]), int(2 * c_.moe_inter), int(c_.latent),
+                                  ch.copy_st[kc]);
+            k::hy4_bf16_block_fp8(reinterpret_cast<const kernels::bf16*>(sp + gu_bf),
+                                  static_cast<uint8_t*>(slot.part[2]), static_cast<kernels::bf16*>(slot.part[3]),
+                                  int(c_.latent), int(c_.moe_inter), ch.copy_st[kc]);
+            UH_CHECK(hipStreamSynchronize(ch.copy_st[kc]));
+          } else {
+            const char* names[4] = {"gate_up_proj", "gate_up_proj_scale_inv", "down_proj", "down_proj_scale_inv"};
+            model::TensorInfo t[4];
+            std::vector<model::Uploader::Item> items;
+            for (int j = 0; j < 4; ++j) {
+              t[j] = ch.ck->at(m + names[j]);
+              t[j].offset += size_t(s.expert) * ch.parts.bytes[j];
+              t[j].nbytes = ch.parts.bytes[j];
+              items.push_back({&t[j], ch.slots[kc][size_t(s.slot)].part[j]});
+            }
+            ch.up[kc]->upload_many(std::move(items), ch.copy_st[kc]);
+            ch.up[kc]->sync();
+            UH_CHECK(hipStreamSynchronize(ch.copy_st[kc]));
           }
-          ch.up[kc]->upload_many(std::move(items), ch.copy_st[kc]);
-          ch.up[kc]->sync();
-          UH_CHECK(hipStreamSynchronize(ch.copy_st[kc]));
         } catch (const std::exception& e) {
           ok = false;
           std::fprintf(stderr, "expert cache: filling layer %d expert %d failed: %s\n", s.layer, s.expert, e.what());

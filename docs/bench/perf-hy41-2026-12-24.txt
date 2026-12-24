@@ -54,3 +54,12 @@ decode 26.7 / 26.3 / 26.1 tok/s at 4k / 33k / 131k.
 Served --mxfp4 1 with DFly2.1 (7 drafts, temperature 0): decode 51.5, 41.1, 57.6 tok/s on code, prose, reasoning
 (66.8%, 45.6%, 50.1% drafts accepted, 2.82, 2.24, 3.67 tokens per step);
 two concurrent 256-token requests: 59.2 tok/s aggregate.
+
+SPARK-4Bit NVFP4 GGUF, 2026-12-24 (AngelSlim/Hy4.1-flash-GGUF, 162.5 GB, all target experts type 40;
+code1024 against the BF16 oracle):
+all-NVFP4 (--experts-gguf): mean KL 9.94e-2, top-1 94.28%; load 24.9 s; served decode 46.4 / 39.1 / 60.0 tok/s
+on code / prose / reasoning (50.7 / 37.1 / 50.8% accepted), two concurrent 256-token requests 48.9 tok/s aggregate.
+APU-only NVFP4 with --expert-cache 32: mean KL 3.26e-2, top-1 96.51%; load 34.3 s; expert cache 113 swaps,
+0 failed in the 1032-token test; served decode 37.2 / 40.5 / 54.2 tok/s (64.6 / 51.1 / 53.0% accepted),
+two concurrent 256-token requests 51.3 tok/s aggregate.
+BF16 expert-cache fill now quantizes the card slot with hy4_bf16_block_fp8 when the checkpoint has no scale_inv.
