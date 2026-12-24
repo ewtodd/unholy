@@ -1,10 +1,11 @@
 # unholy
 <!---->
-A from-scratch serving engine for **Hy4 flash** and **NemoChonk Nano** on a single desktop machine.
-It runs Hy4 flash across two AMD Radeon AI PRO R9700 cards and the Radeon 8060S iGPU of a Ryzen AI Max+ 395
-("Strix Halo"), from Tencent's FP8 release (fp8 dense weights, bf16 KV; routed experts in fp8, or in NVFP4 from
-AngelSlim's 4-bit build). NemoChonk Nano (Mistral's, 95B with 7B active) runs at its release's precision on the iGPU
-alone, so the cards stay free for another server.
+A from-scratch serving engine for **Hy4.1 flash** and **NemoChonk Nano** on a single desktop machine.
+Hy4.1 flash runs across two AMD Radeon AI PRO R9700 cards and the Radeon 8060S iGPU of a Ryzen AI Max+ 395
+("Strix Halo") from Tencent's BF16 release; its routed experts are quantized to e4m3 with bf16 128x128 scales at
+load (or MXFP4 with `--mxfp4 1`), bf16 KV. Hy4 flash was retired from main on 2026-12-24. NemoChonk Nano
+(Mistral's, 95B with 7B active) runs at its release's precision on the iGPU alone, so the cards stay free for
+another server.
 It serves an
 OpenAI-compatible API with vLLM-style continuous batching, prefix caching, speculative decoding with
 each checkpoint's own drafter, image input, and contexts up to 1M tokens.
@@ -61,8 +62,8 @@ the rest, and ~64 GB loaded with the ViT: it fits the iGPU's memory with ~10 GB 
 <!---->
 ## Performance
 <!---->
-Measured on that machine, behind the PCIe switch. Hy4 flash through `unholy serve` with the production settings of
-2026-11-21 (NVFP4 experts everywhere; `docs/bench/perf-hy4-2026-11-21.txt`):
+Measured on that machine, behind the PCIe switch. Hy4 flash (retired 2026-12-24) through `unholy serve` with the
+production settings of 2026-11-21 (NVFP4 experts everywhere; `docs/bench/perf-hy4-2026-11-21.txt`):
 <!---->
 | | Hy4 flash |
 |---|---|
@@ -74,6 +75,15 @@ Since 2026-12-02 production keeps the release's fp8 experts on the cards and NVF
 decode (one stream, drafts on, the mean over code, prose and reasoning prompts), against 37.9 with fp8 everywhere and
 52.2 with NVFP4, at an accuracy between the two; the per-conversation expert cache makes decode steps 4-9% shorter
 (DECISIONS 2026-12-02).
+<!---->
+Hy4.1 flash, measured 2026-12-24 with the BF16 experts quantized to fp8 at load, no NVFP4 and no expert cache
+(`docs/bench/perf-hy41-2026-12-24.txt`): prefill 1711 tok/s at 33k, 1240 at 98k, 1170 at 295k and 1181 tok/s
+average over a 524k run; plain decode 24.4 to 21.0 tok/s at 4k to 524k. Served with DFly2.1 (7 drafts) decode is
+30.2, 30.6 and 38.4 tok/s on code, prose and reasoning prompts, with 45-64% of drafts accepted and 2.3-3.9 tokens
+per step; served prefill is 849 / 956 / 1051 tok/s at 4k / 32k / 146k tokens; two concurrent 256-token requests
+reach 35.4 tok/s aggregate. With `--mxfp4 1` (MXFP4 experts) prefill is 2033 tok/s at 33k, served decode is
+51.5 / 41.1 / 57.6 tok/s on the same prompts, and two concurrent requests reach 59.2 tok/s aggregate, at a much
+lower accuracy (mean KL 0.265, 92.25% top-1 against the BF16 oracle).
 <!---->
 NemoChonk Nano on the iGPU alone, with Radiance serving on the cards meanwhile (2026-12-18,
 `docs/bench/perf-nemochonk-2026-12-18.txt`): served prefill (time to first token, one request, unique text) 1881
@@ -100,6 +110,11 @@ bit-exact with transformers' processor, and the image path (ViT, the rows in the
 an fp32 run as the reference's own bf16 run. DFly2's drafts match an independent PyTorch version of the drafter,
 and greedy decoding gives the same tokens with drafts as without. Its outputs depend on the expert placement at the
 noise level (the cards' and the iGPU's kernels sum in different orders).
+<!---->
+Hy4.1 flash has been compared against transformers' Hy4.1 implementation (PR #50903 head `aac86b4`): with fp8
+experts against the BF16 oracle mean KL 4.70e-2 / 96.12% top-1 at 1032 positions, and against an oracle with the
+same fp8 expert quantization 1.57e-2 / 97.97%. The drafter (DFly2.1) has been run end to end with 45-67% drafts
+accepted but has not yet been compared against a PyTorch reference.
 <!---->
 NemoChonk Nano is checked against a plain PyTorch forward written from Mistral's vLLM implementation
 (github.com/mistral/Mistral5-NemoChonk-Preview) with the release's numerics (MXFP8 rounding of the scaled bf16

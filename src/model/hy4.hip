@@ -133,6 +133,57 @@ Hy4Config Hy4Config::from_hf(const gufo::json::Value& top) {
   if (int(c.sparse.size()) != c.n_layers || int(c.dense.size()) != c.n_layers)
     throw std::runtime_error("config: layer type lists do not match num_hidden_layers");
   if (c.n_engram() > 4) throw std::runtime_error("config: more than 4 Engram memories");
+  // The drafter's fields live at the top level, next to text_config. Hy4 flash omits most of them; its defaults are
+  // DFly2 (block 6, slot-0 fusion, hidden correction). Hy4.1 flash has a block of 8, fuse012, logit correction and
+  // the confidence head.
+  if (const auto* nl = top.find("dfly_num_hidden_layers"); nl && nl->is_number()) {
+    auto dnum = [&](const char* key, double d) { return float(num_or(top, key, d)); };
+    auto dflag = [&](const char* key, bool d) {
+      const auto* v = top.find(key);
+      return v ? v->as_bool() : d;
+    };
+    auto dstr = [&](const char* key, const char* d) {
+      const auto* v = top.find(key);
+      return v && v->is_string() ? v->get_str() : std::string(d);
+    };
+    Hy4DflyConfig& d = c.dfly;
+    d.layers = int(nl->as_double());
+    const auto* tl = top.find("dfly_target_kv_layers");
+    if (!tl) throw std::runtime_error("config: missing dfly_target_kv_layers");
+    for (const auto& e : tl->items()) d.target.push_back(int(e.as_double()));
+    const auto* il = top.find("dfly_target_index_layer");
+    if (!il) throw std::runtime_error("config: missing dfly_target_index_layer");
+    int i = 0;
+    for (const auto& e : il->items()) {
+      if (int(e.as_double()) != d.target.at(size_t(i++)))
+        throw std::runtime_error("config: drafter KV and index layers differ");
+    }
+    if (d.layers <= 0 || d.layers != int(d.target.size())) throw std::runtime_error("config: drafter layer count");
+    d.mask = int(dnum("dfly_mask_token_id", c.pad));
+    d.inter = int(dnum("dfly_intermediate_size", 9216));
+    d.drafts = int(dnum("dfly_block_size", 6)) - 1;
+    d.sample_from_anchor = dflag("dfly_sample_from_anchor", false);
+    d.post_proj_norm = dflag("dfly_attn_post_proj_norm", true);
+    const std::string fusion = dstr("dfly_mtp_fusion", "slot0");
+    d.fuse012 = fusion == "fuse012" || dflag("dfly_use_mtp_fuse012", false);
+    if (fusion != "slot0" && fusion != "fuse012") throw std::runtime_error("config: unknown dfly mtp fusion");
+    d.logit_correction = dflag("dfly_enable_logit_correction", false);
+    d.hidden_correction = dflag("dfly_enable_hidden_correction", !d.logit_correction);
+    d.lc_rank = int(dnum("dfly_logit_correction_rank", 0));
+    d.lc_inter = int(dnum("dfly_logit_correction_intermediate_size", c.dim));
+    d.lc_slots = int(dnum("dfly_logit_correction_num_slots", d.drafts));
+    d.conf_head = dflag("dfly_enable_confidence_head", false);
+    d.conf_with_lc = dflag("dfly_confidence_head_with_lc", false);
+    d.has_own_lm_head = dflag("dfly_has_own_lm_head", false);
+    if (!d.logit_correction)
+      throw std::runtime_error("config: Hy4 flash (DFly2) was retired from this build; it serves Hy4.1 flash "
+                               "(DFly2.1, dfly_enable_logit_correction)");
+    d.hidden_correction = false;
+    d.rows = d.drafts + (d.sample_from_anchor ? 0 : 1);
+    if (d.drafts < 1 || d.drafts + 1 > kHy4MaxVerify)
+      throw std::runtime_error("config: drafter block exceeds the verify backups");
+    if (d.lc_rank <= 0 || d.lc_slots < d.drafts) throw std::runtime_error("config: bad dfly logit correction");
+  }
   return c;
 }
 
@@ -199,6 +250,15 @@ struct LoadCtx {
   void bf16(const std::string& name, DevTensor& d) {
     d = upload(name);
     if (d.dtype != DType::BF16) throw std::runtime_error(name + ": expected bf16");
+  }
+  // A linear kept in bf16 even when the rest of the load keeps the release's fp8 weights (logit correction's
+  // out_proj is read by linear_f32).
+  Hy4Linear linear_bf16(const std::string& prefix) {
+    const bool old = keep_fp8;
+    keep_fp8 = false;
+    Hy4Linear l = linear(prefix);
+    keep_fp8 = old;
+    return l;
   }
   void f32(const std::string& name, DevTensor& d) {
     d = upload(name);
@@ -504,6 +564,8 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
     const size_t E = size_t(c.n_experts), I = c.moe_inter, Lt = c.latent;
     const size_t gu_b = 2 * I * Lt, gus_b = (2 * I / 128) * (Lt / 128) * 2, dn_b = Lt * I,
                  dns_b = (Lt / 128) * (I / 128) * 2;
+    const bool src_bf16 = ck.at(m + "experts.gate_up_proj").dtype == DType::BF16;
+    const size_t gu_bf = 2 * gu_b, dn_bf = 2 * dn_b;  // the BF16 release's staging bytes
     const size_t mw = I * Lt / 2, ms = I * Lt / 32;  // one matrix's codes / scales (all three are 1536 x 1536)
     std::vector<int> here;
     for (size_t e = 0; e < E; ++e)
@@ -521,10 +583,10 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
       uint8_t* base = w.experts.as<uint8_t>();
       constexpr size_t kBatch = 32;
       rt::DeviceBuffer stage(dev, kBatch * (gu_b + gus_b + dn_b + dns_b)), tmp(dev, mw + ms);
+      rt::DeviceBuffer bfstage(dev, src_bf16 ? kBatch * (gu_bf + dn_bf) : 16);
       rt::DeviceGuard g(dev);
       for (size_t b0 = 0; b0 < n; b0 += kBatch) {
         const size_t nb = std::min(kBatch, n - b0);
-        LoadCtx sl{ck, dev, opt.up};
         uint8_t* sb = stage.as<uint8_t>();
         const auto at_of = [&](size_t i, int part) {
           const size_t sizes[4] = {gu_b, gus_b, dn_b, dns_b};
@@ -532,14 +594,32 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
           for (int q = 0; q < part; ++q) o += kBatch * sizes[q];
           return sb + o + i * sizes[part];
         };
-        for (size_t i = 0; i < nb; ++i) {
-          const size_t e = size_t(here[b0 + i]);
-          sl.slice(m + "experts.gate_up_proj", gu_b, e, 1, at_of(i, 0));
-          sl.slice(m + "experts.gate_up_proj_scale_inv", gus_b, e, 1, at_of(i, 1));
-          sl.slice(m + "experts.down_proj", dn_b, e, 1, at_of(i, 2));
-          sl.slice(m + "experts.down_proj_scale_inv", dns_b, e, 1, at_of(i, 3));
+        if (src_bf16) {  // BF16 release: stage the experts, then quantize them into the e4m3 staging slices
+          LoadCtx bl{ck, dev, opt.up};
+          uint8_t* bb = bfstage.as<uint8_t>();
+          for (size_t i = 0; i < nb; ++i) {
+            const size_t e = size_t(here[b0 + i]);
+            bl.slice(m + "experts.gate_up_proj", gu_bf, e, 1, bb + i * gu_bf);
+            bl.slice(m + "experts.down_proj", dn_bf, e, 1, bb + kBatch * gu_bf + i * dn_bf);
+          }
+          bl.run(st, {});
+          for (size_t i = 0; i < nb; ++i) {
+            k::hy4_bf16_block_fp8(reinterpret_cast<const uint16_t*>(bb + i * gu_bf), at_of(i, 0),
+                                  reinterpret_cast<uint16_t*>(at_of(i, 1)), int(2 * I), int(Lt), st);
+            k::hy4_bf16_block_fp8(reinterpret_cast<const uint16_t*>(bb + kBatch * gu_bf + i * dn_bf), at_of(i, 2),
+                                  reinterpret_cast<uint16_t*>(at_of(i, 3)), int(Lt), int(I), st);
+          }
+        } else {
+          LoadCtx sl{ck, dev, opt.up};
+          for (size_t i = 0; i < nb; ++i) {
+            const size_t e = size_t(here[b0 + i]);
+            sl.slice(m + "experts.gate_up_proj", gu_b, e, 1, at_of(i, 0));
+            sl.slice(m + "experts.gate_up_proj_scale_inv", gus_b, e, 1, at_of(i, 1));
+            sl.slice(m + "experts.down_proj", dn_b, e, 1, at_of(i, 2));
+            sl.slice(m + "experts.down_proj_scale_inv", dns_b, e, 1, at_of(i, 3));
+          }
+          sl.run(st, {});
         }
-        sl.run(st, {});
         for (size_t i = 0; i < nb; ++i) {
           const size_t idx = b0 + i, e = size_t(here[idx]);
           uint8_t* dst[6];
@@ -640,7 +720,61 @@ Hy4LayerWeights load_hy4_layer(const Checkpoint& ck, const Hy4Config& c, int lay
     UH_CHECK(hipMemcpy(w.tab.data(), tab.data(), tab.size() * sizeof(void*), hipMemcpyHostToDevice));
     UH_CHECK(hipMemcpy(w.resident.data(), res.data(), E, hipMemcpyHostToDevice));
   }
-  if (!w.dense && opt.load_experts && !opt.mxfp4 && !opt.experts_gguf) {
+  if (!w.dense && opt.load_experts && !opt.mxfp4 && !opt.experts_gguf &&
+      ck.at(m + "experts.gate_up_proj").dtype == DType::BF16) {
+    // Tencent's BF16 release (Hy4.1 flash): the experts are bf16, without block scales. Quantize them once at load
+    // into the same e4m3 + bf16 128x128 layout as the FP8 release, so every downstream kernel is unchanged.
+    const size_t E = size_t(c.n_experts), I = c.moe_inter, Lt = c.latent;
+    const size_t gu_b = 2 * I * Lt, gus_b = (2 * I / 128) * (Lt / 128) * 2, dn_b = Lt * I,
+                 dns_b = (Lt / 128) * (I / 128) * 2;
+    const size_t gu_bf = gu_b * 2, dn_bf = dn_b * 2;
+    std::vector<int> here;
+    for (size_t e = 0; e < E; ++e)
+      if (!opt.expert_mask || (*opt.expert_mask)[e]) here.push_back(int(e));
+    const size_t n = here.size();
+    const size_t o_gus = align256(n * gu_b), o_dn = o_gus + align256(n * gus_b), o_dns = o_dn + align256(n * dn_b);
+    const size_t total = o_dns + align256(n * dns_b);
+    if (n) w.experts = rt::DeviceBuffer(dev, total);
+    uint8_t* base = w.experts.as<uint8_t>();
+    std::vector<const void*> tab(4 * E, nullptr);
+    std::vector<uint8_t> res(E, 0);
+    constexpr size_t kBatch = 8;
+    if (n) {
+      rt::DeviceBuffer stage(dev, kBatch * (gu_bf + dn_bf));
+      for (size_t b0 = 0; b0 < n; b0 += kBatch) {
+        const size_t nb = std::min(kBatch, n - b0);
+        LoadCtx sl{ck, dev, opt.up};
+        uint8_t* sb = stage.as<uint8_t>();
+        for (size_t i = 0; i < nb; ++i) {
+          const size_t e = size_t(here[b0 + i]);
+          sl.slice(m + "experts.gate_up_proj", gu_bf, e, 1, sb + i * gu_bf);
+          sl.slice(m + "experts.down_proj", dn_bf, e, 1, sb + kBatch * gu_bf + i * dn_bf);
+        }
+        sl.run(st, {});
+        for (size_t i = 0; i < nb; ++i) {
+          const size_t idx = b0 + i, e = size_t(here[idx]);
+          uint8_t* gw = base + idx * gu_b, *dw = base + o_dn + idx * dn_b;
+          auto* gs = reinterpret_cast<uint16_t*>(base + o_gus + idx * gus_b);
+          auto* ds = reinterpret_cast<uint16_t*>(base + o_dns + idx * dns_b);
+          k::hy4_bf16_block_fp8(reinterpret_cast<const uint16_t*>(sb + i * gu_bf), gw, gs, int(2 * I), int(Lt), st);
+          k::hy4_bf16_block_fp8(reinterpret_cast<const uint16_t*>(sb + kBatch * gu_bf + i * dn_bf), dw, ds,
+                                int(Lt), int(I), st);
+          tab[e] = gw;
+          tab[E + e] = gs;
+          tab[2 * E + e] = dw;
+          tab[3 * E + e] = ds;
+          res[e] = 1;
+        }
+        UH_CHECK(hipStreamSynchronize(st));
+      }
+    }
+    w.n_resident = int(n);
+    w.tab = rt::DeviceBuffer(dev, tab.size() * sizeof(void*));
+    w.resident = rt::DeviceBuffer(dev, E);
+    rt::DeviceGuard g(dev);
+    UH_CHECK(hipMemcpy(w.tab.data(), tab.data(), tab.size() * sizeof(void*), hipMemcpyHostToDevice));
+    UH_CHECK(hipMemcpy(w.resident.data(), res.data(), E, hipMemcpyHostToDevice));
+  } else if (!w.dense && opt.load_experts && !opt.mxfp4 && !opt.experts_gguf) {
     const size_t E = size_t(c.n_experts), I = c.moe_inter, Lt = c.latent;
     const size_t gu_b = 2 * I * Lt, gus_b = (2 * I / 128) * (Lt / 128) * 2, dn_b = Lt * I,
                  dns_b = (Lt / 128) * (I / 128) * 2;
@@ -721,33 +855,31 @@ bool hy4_has_dfly(const Checkpoint& ck) { return ck.find("model.dfly_layers.0.se
 size_t hy4_dfly_bytes(const Checkpoint& ck) {
   size_t b = ck.at("model.embed_tokens.weight").nbytes;
   for (const auto& t : ck.tensors())
-    if (t.name.rfind("model.dfly_layers.", 0) == 0 && t.name.find("confidence_head") == std::string::npos)
-      b += t.nbytes;  // fp8 kept; kv_b split per head (the original dropped)
+    if (t.name.rfind("model.dfly_layers.", 0) == 0) b += t.nbytes;  // kv_b is split per head (the original dropped)
   return b;
 }
 
 Hy4DflyWeights load_hy4_dfly(const Checkpoint& ck, const Hy4Config& c, int dev, hipStream_t st) {
-  const auto& cfg = ck.config();
-  const auto ints = [&](const char* key) {
-    std::vector<int> v;
-    const auto* a = cfg.find(key);
-    if (!a) throw std::runtime_error(std::string("config: missing ") + key);
-    for (const auto& e : a->items()) v.push_back(int(e.as_double()));
-    return v;
-  };
+  const Hy4DflyConfig& d = c.dfly;
+  if (!d.present()) throw std::runtime_error("dfly: the checkpoint config has no drafter");
   Hy4DflyWeights w;
-  w.target = ints("dfly_target_kv_layers");
-  if (ints("dfly_target_index_layer") != w.target) throw std::runtime_error("dfly: KV and index layers differ");
-  const int n = int(cfg.member_double("dfly_num_hidden_layers"));
-  w.mask_id = int(cfg.member_double("dfly_mask_token_id"));
-  if (n != int(w.target.size()) || n <= 0) throw std::runtime_error("dfly: layer count");
+  w.target = d.target;
+  w.mask_id = d.mask;
+  w.drafts = d.drafts;
+  w.rows = d.rows;
+  w.slot_offset = d.sample_from_anchor ? 0 : 1;
+  w.logit = true;  // DFly2.1 only (Hy4 flash's DFly2 was retired)
+  w.conf = d.conf_head && d.logit_correction;
+  w.conf_with_lc = w.conf && d.conf_with_lc;
+  w.fuse012 = d.fuse012;
+  w.rank = d.lc_rank;
   for (int t : w.target)
     if (t < 0 || t >= c.n_layers || !c.is_sparse(t)) throw std::runtime_error("dfly: target layers must be sparse");
-  if (const auto* lw = cfg.find("dfly_context_local_window"); lw && !lw->is_null() && lw->as_double() != 0)
-    throw std::runtime_error("dfly: a local window is not supported");
+
   LoadCtx lc{ck, dev};
   lc.keep_fp8 = true;
-  std::vector<DevTensor> kvb(static_cast<size_t>(n)), sinks16(static_cast<size_t>(n));
+  const int n = d.layers;
+  std::vector<DevTensor> kvb{size_t(n)}, sinks16{size_t(n)};
   w.layers.resize(size_t(n));
   for (int i = 0; i < n; ++i) {
     Hy4DflyLayer& L = w.layers[size_t(i)];
@@ -772,12 +904,32 @@ Hy4DflyWeights load_hy4_dfly(const Checkpoint& ck, const Hy4Config& c, int dev, 
   lc.bf16(f + "mtp_fusion.enorm.weight", w.enorm);
   lc.bf16(f + "mtp_fusion.hnorm.weight", w.hnorm);
   lc.bf16(f + "mtp_fusion.gate", w.fgate);
+  if (d.fuse012) {
+    lc.bf16(f + "mtp_fusion.gate1", w.gate1);
+    lc.bf16(f + "mtp_fusion.gate2", w.gate2);
+  }
   w.eh = lc.linear(f + "mtp_fusion.eh_proj");
-  lc.bf16(f + "hidden_correction.hidden_norm.weight", w.c_hnorm);
-  lc.bf16(f + "hidden_correction.embed_norm.weight", w.c_enorm);
-  w.cg = lc.linear(f + "hidden_correction.gate_proj");
-  w.cu = lc.linear(f + "hidden_correction.up_proj");
-  w.cd = lc.linear(f + "hidden_correction.down_proj");
+  // DFly2.1's low-rank correction is added to the target's logits as a matrix product, so its weights must be bf16
+  // even in an fp8 checkpoint. Hy4 flash's hidden correction (DFly2) was retired.
+  lc.bf16(f + "logit_correction.hidden_norm.weight", w.c_hnorm);
+  lc.bf16(f + "logit_correction.embed_norm.weight", w.c_enorm);
+  w.cg = lc.linear_bf16(f + "logit_correction.gate_proj");
+  w.cu = lc.linear_bf16(f + "logit_correction.up_proj");
+  w.cd = lc.linear_bf16(f + "logit_correction.down_proj");
+  w.lc_out = lc.linear_bf16(f + "logit_correction.out_proj");
+  lc.bf16(f + "logit_correction.slot_scale", w.slot_scale);
+  if (w.slot_scale.shape.size() != 1 || w.slot_scale.shape[0] != d.drafts)
+    throw std::runtime_error("dfly: unexpected logit slot scales");
+  if (w.cg.out != d.lc_inter || w.cu.out != d.lc_inter || w.cd.out != d.lc_rank ||
+      w.lc_out.out != c.vocab || w.lc_out.in != d.lc_rank)
+    throw std::runtime_error("dfly: unexpected logit correction shapes");
+  if (w.conf) {
+    lc.bf16(f + "confidence_head.proj.weight", w.conf_w);
+    lc.bf16(f + "confidence_head.proj.bias", w.conf_b);
+    const int expected = c.dim + (w.conf_with_lc ? d.lc_rank : 0);
+    if (w.conf_w.shape.size() != 2 || w.conf_w.shape[0] != 1 || w.conf_w.shape[1] != expected)
+      throw std::runtime_error("dfly: unexpected confidence head shape");
+  }
   lc.bf16(f + "final_norm.weight", w.final_norm);
   lc.bf16("model.embed_tokens.weight", w.embed);
   lc.run(st, {});

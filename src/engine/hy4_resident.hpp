@@ -132,8 +132,8 @@ class Hy4ResidentModel final : public StepModel {
   size_t page_bytes() const override;
   void copy_pages(bool to_host, const std::vector<int32_t>& pages, const std::vector<uint8_t*>& host) override;
   bool whole_image_blocks() const override { return false; }
-  int draft_block() const override { return dfly_ ? model::kHy4DraftTokens : 0; }
-  int max_verify() const override { return dfly_ ? model::kHy4DraftRows : 0; }
+  int draft_block() const override { return dfly_ ? c_.draft_tokens() : 0; }
+  int max_verify() const override { return dfly_ ? c_.max_verify() : 0; }
   void draft(const std::vector<RingRestore>& restore, const std::vector<DraftReq>& reqs, std::vector<int32_t>& tokens,
              std::vector<float>& conf) override;
   void set_block_tables(const std::vector<int32_t>& tables) override;

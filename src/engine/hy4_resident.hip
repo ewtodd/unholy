@@ -749,9 +749,9 @@ Hy4ResidentModel::Hy4ResidentModel(const model::Hy4Config& c, const model::Check
       hidden_ = rt::DeviceBuffer(cd.dev, size_t(geo.max_slots) * model::kHy4MaxVerify * c.dim * 2);
       UH_CHECK(hipMemset(hidden_.data(), 0, hidden_.size()));
       hn_rows_ = rt::DeviceBuffer(cd.dev, size_t(max_logit_rows_) * c.dim * 2);
-      dtok_ = rt::DeviceBuffer(cd.dev, size_t(model::kHy4DraftTokens) * geo.max_slots * 8);  // tokens, then conf
+      dtok_ = rt::DeviceBuffer(cd.dev, size_t(c_.draft_tokens()) * geo.max_slots * 8);  // tokens, then conf
       UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&dtok_host_),
-                             size_t(model::kHy4DraftTokens) * geo.max_slots * 8, hipHostMallocPortable));
+                             size_t(c_.draft_tokens()) * geo.max_slots * 8, hipHostMallocPortable));
       for (auto& hc : cd.cache)
         if (hc.dsel.data()) dtarget_.push_back(&hc);
       if (dtarget_.size() != dw_.target.size()) throw std::runtime_error("hy4: DFly2 target caches");
@@ -1322,29 +1322,27 @@ void Hy4ResidentModel::draft(const std::vector<RingRestore>& restore, const std:
     }
     model::hy4_dfly_draft(c_, dw_, head_, dtarget_, cd.tables.as<int32_t>(), geo_.max_pages_per_seq,
                           hidden_.as<uint16_t>(), dscr_, dr, dtok_.as<int32_t>(), dst_,
-                          reinterpret_cast<float*>(dtok_.as<int32_t>() + size_t(model::kHy4DraftTokens) * R));
-    UH_CHECK(hipMemcpyAsync(dtok_host_, dtok_.data(), size_t(model::kHy4DraftTokens) * R * 8, hipMemcpyDeviceToHost,
+                          reinterpret_cast<float*>(dtok_.as<int32_t>() + size_t(c_.draft_tokens()) * R));
+    UH_CHECK(hipMemcpyAsync(dtok_host_, dtok_.data(), size_t(c_.draft_tokens()) * R * 8, hipMemcpyDeviceToHost,
                             dst_));
   }
   UH_CHECK(hipEventRecord(drafted_, dst_));
   UH_CHECK(hipStreamSynchronize(dst_));
-  // Confidence: the running product of the drafter's probabilities of its tokens (the chance the drafts up to this
-  // one all hold; the checkpoint's confidence head is unused, as in vLLM and SGLang), so the engine's threshold is a
-  // cumulative one (served, 2026-11-20: product >= 0.15-0.3 45.6-45.7 tok/s vs each draft >= 0.7 ~44, >= 0.5 to 0
-  // ~42.5). UNHOLY_HY4_DFLY_CONF=each: each draft's own probability.
+  // Confidence: the running product of the drafter's probabilities (DFly2's softmax probability, or DFly2.1's
+  // confidence head), so the engine's threshold is a cumulative one. UNHOLY_HY4_DFLY_CONF=each: each draft's own.
   static const bool product = [] {
     const char* e = std::getenv("UNHOLY_HY4_DFLY_CONF");
     return !(e && std::string(e) == "each");
   }();
-  tokens.resize(size_t(R) * model::kHy4DraftTokens);
+  tokens.resize(size_t(R) * c_.draft_tokens());
   conf.resize(tokens.size());
-  const float* cf = reinterpret_cast<const float*>(dtok_host_ + size_t(model::kHy4DraftTokens) * R);
+  const float* cf = reinterpret_cast<const float*>(dtok_host_ + size_t(c_.draft_tokens()) * R);
   for (int r = 0; r < R; ++r) {
     float run = 1.0f;
-    for (int t = 0; t < model::kHy4DraftTokens; ++t) {
-      tokens[size_t(r) * model::kHy4DraftTokens + t] = dtok_host_[size_t(t) * R + r];
+    for (int t = 0; t < c_.draft_tokens(); ++t) {
+      tokens[size_t(r) * c_.draft_tokens() + t] = dtok_host_[size_t(t) * R + r];
       run = product ? run * cf[size_t(t) * R + r] : cf[size_t(t) * R + r];
-      conf[size_t(r) * model::kHy4DraftTokens + t] = run;
+      conf[size_t(r) * c_.draft_tokens() + t] = run;
     }
   }
 }

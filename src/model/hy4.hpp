@@ -1,5 +1,6 @@
-// Hy4 flash (hy_v4_flash, tencent/Hy4-flash-FP8): configuration, device weights, per-sequence state, the Engram
-// store and the layer forward (DESIGN.md, "Hy4 flash").
+// Hy flash (hy_v4_flash: tencent/Hy4-flash and tencent/Hy4.1-flash): configuration, device weights, per-sequence
+// state, the Engram store and the layer forward (DESIGN.md, "Hy4 flash"). The two checkpoints share the backbone;
+// the drafter changed from DFly2 (5 tokens, hidden correction) to DFly2.1 (7 tokens, low-rank logit correction).
 //
 // The architecture, as transformers' modeling_hy_v4_flash.py has it (PR #50903, the oracle in tools/ref/hy4_oracle):
 // 42 layers of hc_mult = 4 identity hyper-connection streams (DeepSeek-V4's pre-mix without the Sinkhorn comb; post
@@ -40,6 +41,22 @@ namespace unholy::model {
 
 class Uploader;
 
+// The checkpoint's drafter (dfly_* fields at the top level of config.json). Hy4 flash has DFly2: a block of 6 rows
+// (bonus + 5), slot-0 fusion and a sequential hidden-correction head. Hy4.1 flash has DFly2.1: a block of 8 (anchor
+// + 7), fuse012, all 7 rows predicted, and a low-rank logit correction read by a confidence head. Backbone layers,
+// KV sharing and the indexer picks are the same; defaults are the Hy4 flash values for checkpoints without the new
+// fields.
+struct Hy4DflyConfig {
+  int layers = 0;
+  int drafts = 5, rows = 6, mask = 0, inter = 9216;
+  bool sample_from_anchor = false, post_proj_norm = true, fuse012 = false;
+  bool hidden_correction = true, logit_correction = false;
+  int lc_rank = 0, lc_inter = 0, lc_slots = 0;
+  bool conf_head = false, conf_with_lc = false, has_own_lm_head = false;
+  std::vector<int> target;
+  bool present() const { return layers > 0; }
+};
+
 struct Hy4Config {
   int vocab = 0, dim = 0, n_layers = 0;
   int q_lora = 0, kv_lora = 0, nope = 0, rope = 0, v_dim = 0;
@@ -55,6 +72,7 @@ struct Hy4Config {
   std::vector<uint8_t> sparse;  // [n_layers] 1 = indexed attention, 0 = sliding window
   std::vector<uint8_t> dense;   // [n_layers] 1 = dense MLP
   std::vector<int> engram;      // [n_layers] index of the layer's Engram memory (0..3), -1 = none
+  Hy4DflyConfig dfly;
 
   // From config.json (the text_config of an HYV4FlashForConditionalGeneration checkpoint, ids from the top level).
   static Hy4Config from_hf(const gufo::json::Value& cfg);
@@ -65,6 +83,9 @@ struct Hy4Config {
   int idx_groups() const { return idx_topk / idx_pool - 1; }       // complete groups a query recalls (511)
   int idx_width() const { return idx_groups() * idx_pool + idx_pool; }  // its selection list (2048)
   int n_engram() const;
+  int draft_tokens() const { return dfly.drafts; }  // tokens one drafter call proposes (5 / 7)
+  int draft_rows() const { return dfly.rows; }      // rows in the draft block (6 / 7)
+  int max_verify() const { return dfly.drafts + 1; }  // drafts plus the target row (6 / 8)
 };
 
 // A linear [out, in]: bf16, or the release's e4m3 with bf16 128x128 scales kept as they are (w8 / s8; the kernels use
@@ -193,11 +214,11 @@ class Hy4Engram {
 // ---- state -------------------------------------------------------------------------------------------------------
 // Sparse layers: rows bf16 [pages][256][576], pooled keys bf16 [pages][64][128], tails bf16 [slots][4][128].
 // Window layers: rings bf16 [slots][512][576].
-// Speculative decoding (kHy4MaxVerify rows per verify chunk): window layers back up the ring rows a verify chunk
-// overwrites (ring_bak [slots][6][576]); sparse layers the indexer tail (tail_bak [slots][4][128]) and the chunk's token
-// keys (vkeys [slots][6][128]); DFly2's index layers (dfly) keep, per slot, the recalled positions of the last 6
-// positions (dsel [slots][6][2048], row pos % 6; dcount [slots][6]).
-constexpr int kHy4MaxVerify = 6;
+// Speculative decoding (up to kHy4MaxVerify rows per verify chunk): window layers back up the ring rows a verify chunk
+// overwrites (ring_bak [slots][8][576]); sparse layers the indexer tail (tail_bak [slots][4][128]) and the chunk's token
+// keys (vkeys [slots][8][128]); DFly's index layers (dfly) keep, per slot, the recalled positions of the last 8
+// positions (dsel [slots][8][2048], row pos % 8; dcount [slots][8]). 8 is DFly2.1's longest chunk.
+constexpr int kHy4MaxVerify = 8;
 struct Hy4Cache {
   int layer = 0, slots = 0, num_pages = 0;
   bool sparse = false;
@@ -301,13 +322,14 @@ constexpr int kHy4DecodeHistTokens = 64;  // steps of up to this many tokens cou
 int hy4_expert_tile_rows(bool mx, int tokens);
 int hy4_max_tiles(const Hy4Config& c, int max_tokens);
 
-// ---- DFly2 (the checkpoint's block drafter; vLLM's `dfly`) ---------------------------------------------------------
-// Per draft step and request: a block of 6 rows at positions anchor .. anchor + 5 (the sampled "bonus" token fused with
-// the target's final hidden state of the last accepted row, then 5 mask tokens) through 5 MLA + dense SwiGLU layers
-// (one residual stream, 32 heads, theta 1e7), each attending to the positions target layer 25 + 4 i recalled for that
-// row (its KV rows) and the block's own rows (causal); then the final norm and, row by row, a hidden-correction MLP
-// that also sees the previous token's embedding, the target's LM head and argmax: 5 draft tokens.
-constexpr int kHy4DraftTokens = 5, kHy4DraftRows = kHy4DraftTokens + 1;
+// ---- DFly / DFly2.1 (the checkpoint's block drafter; vLLM's `dfly`) ------------------------------------------------
+// Per draft step and request: a block of rows at positions anchor .. (the sampled "bonus" token fused with the
+// target's final hidden state of the last accepted row, then mask tokens) through 5 MLA + dense SwiGLU layers (one
+// residual stream, 32 heads, theta 1e7), each attending to the positions target layer 25 + 4 i recalled for that
+// row (its KV rows) and the block's own rows (causal). Hy4 flash then predicts rows 1..5 through a hidden-correction
+// MLP and the target's LM head (5 drafts). Hy4.1 flash predicts rows 0..6 through a low-rank logit correction and
+// reads a confidence head (7 drafts); the checkpoint config decides which path runs.
+constexpr int kHy4DraftTokens = 5, kHy4DraftRows = kHy4DraftTokens + 1;  // Hy4 flash defaults
 struct Hy4DflyLayer {
   Hy4Linear q_a, q_b, kv_a, gate, o, mg, mu, md;
   DevTensor in_norm, post_norm, q_a_norm, kv_a_norm, post_proj_norm, sinks, w_ukT, w_uv;
@@ -317,7 +339,12 @@ struct Hy4DflyWeights {
   std::vector<int> target;  // target layer of each draft layer (its KV rows and its indexer's picks)
   int mask_id = 0;
   DevTensor embed, enorm, hnorm, fgate, c_hnorm, c_enorm, final_norm;
-  Hy4Linear eh, cg, cu, cd;
+  Hy4Linear eh, cg, cu, cd;  // Hy4 flash's hidden correction
+  // DFly2.1: fuse012's two extra gates, the low-rank logit correction and its confidence head.
+  DevTensor gate1, gate2, slot_scale, conf_w, conf_b;
+  Hy4Linear lc_g, lc_u, lc_d, lc_out;
+  int rank = 0, drafts = 0, rows = 0, slot_offset = 0;
+  bool logit = false, conf = false, conf_with_lc = false, fuse012 = false;
 };
 Hy4DflyWeights load_hy4_dfly(const Checkpoint& ck, const Hy4Config& c, int dev, hipStream_t st);
 size_t hy4_dfly_bytes(const Checkpoint& ck);  // its weights and the embedding table it reads

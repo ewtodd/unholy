@@ -206,7 +206,7 @@ void attention(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& cache, co
         if (cache.dsel.data())
           k::hy4_dfly_save_sel(sl, width, b.pos, ch.t0 + ch.n - nsave, nsave,
                                cache.dsel.as<int32_t>() + size_t(ch.slot) * kHy4MaxVerify * 2048,
-                               cache.dcount.as<int32_t>() + size_t(ch.slot) * kHy4MaxVerify, kg, st);
+                               cache.dcount.as<int32_t>() + size_t(ch.slot) * kHy4MaxVerify, kg, kHy4MaxVerify, st);
       };
       if (last / c.idx_pool <= kg) {  // every query recalls all of its groups: dense causal attention
         k::hy4_mla_attn(qp + size_t(ch.t0) * H * R, H, keys, nullptr, 0, 0, b.pos + ch.t0, w.sinks.p<float>(),
@@ -552,14 +552,15 @@ enum DflyBuf : int {
   dIds, dPos, dAnchor, dHistP, dCntP, dLists, dCounts, dX, dResid, dA, dAtt, dMlp, dQr, dQ, dQn, dQa, dQp, dKv, dG,
   dOl, dO, dMg, dMu, dMh, dEin, dE, dHrow, dH, dCat, dF, dRowSel, dHIdx, dHid, dEmb, dHn, dEn, dCat2, dCg, dCu, dCh,
   dCorr, dLogits, dConf, dTiles, dBonus, dAttnWs, dArgmaxWs, dHid5, dCand, dTopkWs, dLse, dTokTmp, dConfTmp, dPickWs,
-  dBufs
+  dDelta, dLow, dBufs
 };
 constexpr int kDflyW = 2048 + 8;  // a row's key list: the history (<= 2048), then the block's rows (<= 6)
 // The head chain's shortlist: the uncorrected rows' top K tokens, among which the corrected logits pick.
 constexpr int kDraftShortlist = 256;
 
 std::vector<size_t> dfly_sizes(const Hy4Config& c, int Rm) {
-  const size_t R = size_t(Rm), N = R * kHy4DraftRows, D = c.dim, H = c.heads_sparse, I = 9216;
+  const int T = c.draft_tokens(), W = c.draft_rows();
+  const size_t R = size_t(Rm), N = R * W, D = c.dim, H = c.heads_sparse, I = 9216;
   std::vector<size_t> z = {
       N * 4, N * 4, R * 4, 8 * R * 8, 8 * R * 8, N * kDflyW * 4, N * 4,      // ids .. counts
       N * D * 2, N * D * 2, N * D * 2, N * D * 2, N * D * 2,                 // x, resid, a, att, mlp
@@ -567,20 +568,24 @@ std::vector<size_t> dfly_sizes(const Hy4Config& c, int Rm) {
       N * H * 256 * 2, N * H * 512 * 2, N * H * 256 * 2,                    // g, ol, o
       N * I * 2, N * I * 2, N * I * 2,                                       // MLP
       R * D * 2, R * D * 2, R * D * 2, R * D * 2, R * 2 * D * 2, R * D * 2,  // fusion
-      kHy4DraftTokens * R * 4, R * 4,                                        // row selections, hidden rows
+      T * R * 4, R * 4,                                                      // row selections, hidden rows
       R * D * 2, R * D * 2, R * D * 2, R * D * 2, R * 2 * D * 2, R * D * 2, R * D * 2, R * D * 2, R * D * 2,
-      size_t(kHy4DraftTokens) * R * c.vocab * 4, size_t(kHy4DraftTokens) * R * 4,  // logits [5R][V], conf [5][R]
+      size_t(T) * R * c.vocab * 4, size_t(T) * R * 4,                        // logits [TR][V], conf [T][R]
       2 * (N / k::kHy4GemvRows + N / k::kHy4TileRows + 2) * sizeof(k::MoeTile), R * 4,  // N rows, R rows
-      k::hy4_attn_split_bytes(c.heads_sparse), kHy4DraftTokens * R * size_t(k::kHy4ArgmaxSlices) * 3 * 4,
+      k::hy4_attn_split_bytes(c.heads_sparse), T * R * size_t(k::kHy4ArgmaxSlices) * 3 * 4,
       // the shortlisted head: the uncorrected rows, their top-K, top-k work, log-sum-exp, argmax outputs
-      kHy4DraftTokens * R * D * 2, kHy4DraftTokens * R * size_t(kDraftShortlist) * 4,
-      k::glm_topk_cand_bytes(kHy4DraftTokens * Rm, c.vocab, kDraftShortlist), kHy4DraftTokens * R * 4,
-      kHy4DraftTokens * R * 4, kHy4DraftTokens * R * 4, k::hy4_draft_pick_bytes(Rm, kDraftShortlist)};
+      T * R * D * 2, T * R * size_t(kDraftShortlist) * 4,
+      k::glm_topk_cand_bytes(T * Rm, c.vocab, kDraftShortlist), T * R * 4,
+      T * R * 4, T * R * 4, k::hy4_draft_pick_bytes(Rm, kDraftShortlist),
+      // DFly2.1: the logit delta and the low-rank correction rows
+      R * c.vocab * 4, size_t(Rm) * size_t(std::max(c.dfly.lc_rank, 1)) * 2};
   if (z.size() != size_t(dBufs)) throw std::logic_error("dfly scratch: buffer list out of date");
   return z;
 }
 
-size_t host_words(int Rm) { return size_t(Rm) * (2 * kHy4DraftRows + 1 + kHy4DraftTokens + 2) + 4 + size_t(Rm) * 20; }
+size_t host_words(const Hy4Config& c, int Rm) {
+  return size_t(Rm) * (2 * c.draft_rows() + 1 + c.draft_tokens() + 2) + 4 + size_t(Rm) * 20;
+}
 
 }  // namespace
 
@@ -616,7 +621,7 @@ Hy4DflyScratch make_hy4_dfly_scratch(const Hy4Config& c, int dev, int max_reqs) 
   rt::DeviceGuard g(dev);
   for (size_t z : dfly_sizes(c, max_reqs)) s.bufs.emplace_back(dev, std::max<size_t>(z, 16));
   UH_CHECK(hipMemset(s.bufs[size_t(dPickWs)].data(), 0, s.bufs[size_t(dPickWs)].size()));  // its counters
-  UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&s.host), host_words(max_reqs) * 4, hipHostMallocPortable));
+  UH_CHECK(hipHostMalloc(reinterpret_cast<void**>(&s.host), host_words(c, max_reqs) * 4, hipHostMallocPortable));
   return s;
 }
 
@@ -628,26 +633,27 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
   if (R == 0) return;
   if (R > s.max_reqs) throw std::runtime_error("dfly: more requests than its scratch");
   if (int(target.size()) != nL) throw std::runtime_error("dfly: target caches");
-  const int N = R * kHy4DraftRows, D = c.dim, H = c.heads_sparse, RW = k::kHy4Row, V = c.vocab, I = w.layers[0].mg.out;
+  const int T = c.draft_tokens(), BR = c.draft_rows(), off = w.slot_offset;
+  const int N = R * BR, D = c.dim, H = c.heads_sparse, RW = k::kHy4Row, V = c.vocab, I = w.layers[0].mg.out;
   const auto buf = [&](DflyBuf b) { return s.bufs[size_t(b)].data(); };
   const auto bb = [&](DflyBuf b) { return static_cast<bf16*>(buf(b)); };
   const auto ib = [&](DflyBuf b) { return static_cast<int32_t*>(buf(b)); };
   // The call's inputs, staged in pinned memory: ids, positions, anchors, head-chain rows, hidden rows, bonus tokens; the
   // history pointers of every draft layer.
   int32_t* hp = s.host;
-  int32_t *ids = hp, *pos = ids + N, *anc = pos + N, *rsel = anc + R, *hidx = rsel + kHy4DraftTokens * R,
+  int32_t *ids = hp, *pos = ids + N, *anc = pos + N, *rsel = anc + R, *hidx = rsel + T * R,
           *bonus = hidx + R;
   uint64_t* ptrs = reinterpret_cast<uint64_t*>(hp + ((bonus + R - hp + 1) & ~1));
   uint64_t *histp = ptrs, *cntp = ptrs + size_t(nL) * R;
   for (int r = 0; r < R; ++r) {
     const auto& q = reqs[size_t(r)];
     const int a = q.anchor, row = (a - 1) % kHy4MaxVerify;
-    for (int j = 0; j < kHy4DraftRows; ++j) {
-      ids[r * kHy4DraftRows + j] = j == 0 ? q.bonus : w.mask_id;
-      pos[r * kHy4DraftRows + j] = q.rope + j;  // rotary positions (the block's slots are the anchor's + j)
+    for (int j = 0; j < BR; ++j) {
+      ids[r * BR + j] = j == 0 ? q.bonus : w.mask_id;
+      pos[r * BR + j] = q.rope + j;  // rotary positions (the block's slots are the anchor's + j)
     }
     anc[r] = a;
-    for (int t = 0; t < kHy4DraftTokens; ++t) rsel[t * R + r] = r * kHy4DraftRows + t + 1;
+    for (int t = 0; t < T; ++t) rsel[t * R + r] = r * BR + t + off;
     hidx[r] = q.slot * kHy4MaxVerify + row;
     bonus[r] = q.bonus;
     for (int L = 0; L < nL; ++L) {
@@ -663,7 +669,7 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
   up(buf(dIds), ids, size_t(N) * 4);
   up(buf(dPos), pos, size_t(N) * 4);
   up(buf(dAnchor), anc, size_t(R) * 4);
-  up(buf(dRowSel), rsel, size_t(kHy4DraftTokens) * R * 4);
+  up(buf(dRowSel), rsel, size_t(T) * R * 4);
   up(buf(dHIdx), hidx, size_t(R) * 4);
   up(buf(dBonus), bonus, size_t(R) * 4);
   up(buf(dHistP), histp, size_t(nL) * R * 8);
@@ -683,7 +689,11 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
   k::rmsnorm_hf(bb(dHrow), D, w.hnorm.p<bf16>(), bb(dH), D, R, D, c.eps, st);
   k::hy4_concat2(bb(dE), bb(dH), bb(dCat), R, D, st);
   linear(w.eh, bb(dCat), 2 * D, bb(dF), D, R, st);
-  k::hy4_gated_add(x, kHy4DraftRows * D, w.fgate.p<bf16>(), bb(dF), R, D, st);
+  k::hy4_gated_add(x, BR * D, w.fgate.p<bf16>(), bb(dF), R, D, st);
+  if (w.fuse012) {  // DFly2.1: the same fused anchor applied to the second and third block rows
+    k::hy4_gated_add(x + D, BR * D, w.gate1.p<bf16>(), bb(dF), R, D, st);
+    k::hy4_gated_add(x + 2 * D, BR * D, w.gate2.p<bf16>(), bb(dF), R, D, st);
+  }
 
   set_dense_tiles_at(tN, N, st, &s.tile_rows[0]);
   bf16 *resid = bb(dResid), *a = bb(dA), *att = bb(dAtt), *mlp = bb(dMlp);
@@ -708,15 +718,15 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
     absorb_q(c, W.w_ukT.p<bf16>(), q, bb(dQn), bb(dQa), bb(dQp), N, H, dpos, nullptr, c.theta_sparse, st);
     k::hy4_dfly_lists(reinterpret_cast<const int32_t* const*>(static_cast<uint64_t*>(buf(dHistP)) + size_t(L) * R),
                       reinterpret_cast<const int32_t* const*>(static_cast<uint64_t*>(buf(dCntP)) + size_t(L) * R),
-                      ib(dAnchor), ib(dLists), ib(dCounts), R, kDflyW, st);
+                      ib(dAnchor), ib(dLists), ib(dCounts), R, BR, kHy4MaxVerify, kDflyW, st);
     for (int r = 0; r < R; ++r) {
       const auto& rq = reqs[size_t(r)];
       k::Hy4Keys keys{target[size_t(L)]->rows.as<bf16>(), tables + size_t(rq.slot) * max_pages, nullptr, nullptr, 0,
-                      kv + size_t(r) * kHy4DraftRows * RW, rq.anchor};
-      k::hy4_mla_attn(bb(dQp) + size_t(r) * kHy4DraftRows * H * RW, H, keys,
-                      ib(dLists) + size_t(r) * kHy4DraftRows * kDflyW, kDflyW, 0, dpos + r * kHy4DraftRows,
-                      W.sinks.p<float>(), bb(dOl) + size_t(r) * kHy4DraftRows * H * c.kv_lora, kHy4DraftRows, scale,
-                      st, ib(dCounts) + r * kHy4DraftRows, static_cast<float*>(buf(dAttnWs)),
+                      kv + size_t(r) * BR * RW, rq.anchor};
+      k::hy4_mla_attn(bb(dQp) + size_t(r) * BR * H * RW, H, keys,
+                      ib(dLists) + size_t(r) * BR * kDflyW, kDflyW, 0, dpos + r * BR,
+                      W.sinks.p<float>(), bb(dOl) + size_t(r) * BR * H * c.kv_lora, BR, scale,
+                      st, ib(dCounts) + r * BR, static_cast<float*>(buf(dAttnWs)),
                       s.bufs[size_t(dAttnWs)].size());
     }
     value_up(c, W.w_uv.p<bf16>(), bb(dOl), g, bb(dO), N, H, st);
@@ -734,58 +744,43 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
   k::hy4_add(mlp, resid, x, size_t(N) * D, st);
   k::rmsnorm_hf(x, D, w.final_norm.p<bf16>(), x, D, N, D, c.eps, st);
 
-  // The head chain: row t + 1 of each block, corrected with the previous token's embedding, through the LM head.
-  // By default one pass of the LM head over all 5 uncorrected rows (logits are linear in the row: lm_head(hid +
-  // delta) = lm_head(hid) + lm_head(delta)), each row's top kDraftShortlist tokens, and per step only those tokens'
-  // corrections (hy4_draft_pick): 2 LM-head passes a step instead of 6. Drafts only (outputs are the verify step's);
-  // UNHOLY_HY4_DFLY_EXACT_HEAD=1: the full head per step, as the reference does.
+  // The head chain: the target's LM head over the block's rows, then DFly2.1's low-rank logit correction added to the
+  // full logits before argmax (vLLM's arithmetic). Hy4 flash's sequential hidden correction was retired.
   set_dense_tiles_at(tR, R, st, &s.tile_rows[1]);
   const int32_t* prev = ib(dBonus);
-  static const bool exact_head = std::getenv("UNHOLY_HY4_DFLY_EXACT_HEAD") != nullptr;
-  if (!exact_head) {
-    const int R5 = kHy4DraftTokens * R;
+  if (w.logit) {
+    const int rank = w.rank, Ilc = w.cg.out;
     float* base = static_cast<float*>(buf(dLogits));
-    bf16* hid5 = bb(dHid5);  // rows t * R + r
-    k::gather_rows(x, ib(dRowSel), hid5, R5, D, st);
-    linear_f32(head.head, hid5, D, base, V, R5, st);
-    k::hy4_argmax_conf(base, R5, V, ib(dTokTmp), static_cast<float*>(buf(dConfTmp)), static_cast<float*>(buf(dArgmaxWs)),
-                       st, static_cast<float*>(buf(dLse)));
-    k::glm_topk(base, V, R5, V, kDraftShortlist, ib(dCand), buf(dTopkWs), st);
-    for (int t = 0; t < kHy4DraftTokens; ++t) {
+    bf16* hid5 = bb(dHid5), *low = bb(dLow);
+    float* delta = static_cast<float*>(buf(dDelta));
+    k::gather_rows(x, ib(dRowSel), hid5, T * R, D, st);
+    linear_f32(head.head, hid5, D, base, V, T * R, st);
+    for (int t = 0; t < T; ++t) {
       const bf16* hid = hid5 + size_t(t) * R * D;
       k::gather_rows(w.embed.p<bf16>(), prev, bb(dEmb), R, D, st);
       k::rmsnorm_hf(hid, D, w.c_hnorm.p<bf16>(), bb(dHn), D, R, D, c.eps, st);
       k::rmsnorm_hf(bb(dEmb), D, w.c_enorm.p<bf16>(), bb(dEn), D, R, D, c.eps, st);
       k::hy4_concat2(bb(dHn), bb(dEn), bb(dCat2), R, D, st);
-      linear(w.cg, bb(dCat2), 2 * D, bb(dCg), D, R, st);
-      linear(w.cu, bb(dCat2), 2 * D, bb(dCu), D, R, st);
-      k::hy4_swiglu(bb(dCg), bb(dCu), D, bb(dCh), R, D, st);
-      linear(w.cd, bb(dCh), D, bb(dHn), D, R, st);  // the correction (delta) of each request's row
-      k::hy4_draft_pick(base + size_t(t) * R * V, static_cast<float*>(buf(dLse)) + t * R,
-                        ib(dCand) + size_t(t) * R * kDraftShortlist, kDraftShortlist, head.head.w.p<bf16>(), bb(dHn),
-                        R, V, D, tokens + t * R, static_cast<float*>(buf(dConf)) + t * R, buf(dPickWs), s.max_reqs,
-                        st);
+      linear(w.cg, bb(dCat2), 2 * D, bb(dCg), Ilc, R, st);
+      linear(w.cu, bb(dCat2), 2 * D, bb(dCu), Ilc, R, st);
+      k::hy4_swiglu(bb(dCg), bb(dCu), Ilc, bb(dCh), R, Ilc, st);
+      linear(w.cd, bb(dCh), Ilc, low, rank, R, st);
+      k::hy4_scale_bf16(low, w.slot_scale.p<bf16>() + t, low, R, rank, st);
+      linear_f32(w.lc_out, low, rank, delta, V, R, st);
+      float* row = base + size_t(t) * R * V;
+      k::hy4_f32_add(row, delta, row, size_t(R) * V, st);
+      k::hy4_argmax_conf(row, R, V, tokens + t * R, static_cast<float*>(buf(dConfTmp)),
+                         static_cast<float*>(buf(dArgmaxWs)), st);
+      if (w.conf)
+        k::hy4_dfly_conf(hid, low, w.conf_w.p<bf16>(), w.conf_b.p<bf16>(),
+                         static_cast<float*>(buf(dConf)) + t * R, R, D, rank, st);
+      else
+        UH_CHECK(hipMemcpyAsync(static_cast<float*>(buf(dConf)) + t * R, buf(dConfTmp), size_t(R) * 4,
+                                hipMemcpyDeviceToDevice, st));
       prev = tokens + t * R;
     }
   }
-  for (int t = 0; exact_head && t < kHy4DraftTokens; ++t) {
-    k::gather_rows(x, ib(dRowSel) + t * R, bb(dHid), R, D, st);
-    k::gather_rows(w.embed.p<bf16>(), prev, bb(dEmb), R, D, st);
-    k::rmsnorm_hf(bb(dHid), D, w.c_hnorm.p<bf16>(), bb(dHn), D, R, D, c.eps, st);
-    k::rmsnorm_hf(bb(dEmb), D, w.c_enorm.p<bf16>(), bb(dEn), D, R, D, c.eps, st);
-    k::hy4_concat2(bb(dHn), bb(dEn), bb(dCat2), R, D, st);
-    linear(w.cg, bb(dCat2), 2 * D, bb(dCg), D, R, st);
-    linear(w.cu, bb(dCat2), 2 * D, bb(dCu), D, R, st);
-    k::hy4_swiglu(bb(dCg), bb(dCu), D, bb(dCh), R, D, st);
-    linear(w.cd, bb(dCh), D, bb(dHn), D, R, st);
-    k::hy4_add(bb(dHid), bb(dHn), bb(dCorr), size_t(R) * D, st);
-    linear_f32(head.head, bb(dCorr), D, static_cast<float*>(buf(dLogits)), V, R, st);
-    k::hy4_argmax_conf(static_cast<float*>(buf(dLogits)), R, V, tokens + t * R,
-                       static_cast<float*>(buf(dConf)) + t * R, static_cast<float*>(buf(dArgmaxWs)), st);
-    prev = tokens + t * R;
-  }
-  if (conf)
-    UH_CHECK(hipMemcpyAsync(conf, buf(dConf), size_t(kHy4DraftTokens) * R * 4, hipMemcpyDeviceToDevice, st));
+  if (conf) UH_CHECK(hipMemcpyAsync(conf, buf(dConf), size_t(T) * R * 4, hipMemcpyDeviceToDevice, st));
 
   // Debug (tools/ref/hy4_dfly_check.py): UNHOLY_HY4_DFLY_DUMP=DIR writes request 0's inputs and outputs of the
   // UNHOLY_HY4_DFLY_DUMP_AT-th call (default 20): the target hidden row, each layer's history positions and their KV
@@ -802,21 +797,21 @@ void hy4_dfly_draft(const Hy4Config& c, const Hy4DflyWeights& w, const Hy4HeadWe
     std::fwrite(p, 1, bytes, f);
     std::fclose(f);
   };
-  std::vector<uint16_t> hrow(static_cast<size_t>(D)), xb(static_cast<size_t>(kHy4DraftRows) * D);
+  std::vector<uint16_t> hrow(static_cast<size_t>(D)), xb(static_cast<size_t>(BR) * D);
   d2h(hrow.data(), buf(dHrow), size_t(D) * 2);
   d2h(xb.data(), buf(dX), xb.size() * 2);
   put("hidden.bin", hrow.data(), hrow.size() * 2);
   put("x.bin", xb.data(), xb.size() * 2);
-  std::vector<int32_t> toks(static_cast<size_t>(kHy4DraftTokens) * R), table(static_cast<size_t>(max_pages));
-  std::vector<float> cf(static_cast<size_t>(kHy4DraftTokens) * R);
+  std::vector<int32_t> toks(static_cast<size_t>(T) * R), table(static_cast<size_t>(max_pages));
+  std::vector<float> cf(static_cast<size_t>(T) * R);
   d2h(toks.data(), tokens, toks.size() * 4);
   d2h(cf.data(), buf(dConf), cf.size() * 4);
   d2h(table.data(), tables + size_t(reqs[0].slot) * max_pages, table.size() * 4);
   std::string meta = "{\"anchor\": " + std::to_string(reqs[0].anchor) + ", \"bonus\": " + std::to_string(reqs[0].bonus) +
                      ", \"tokens\": [";
-  for (int t = 0; t < kHy4DraftTokens; ++t) meta += (t ? ", " : "") + std::to_string(toks[size_t(t) * R]);
+  for (int t = 0; t < T; ++t) meta += (t ? ", " : "") + std::to_string(toks[size_t(t) * R]);
   meta += "], \"conf\": [";
-  for (int t = 0; t < kHy4DraftTokens; ++t) meta += (t ? ", " : "") + std::to_string(cf[size_t(t) * R]);
+  for (int t = 0; t < T; ++t) meta += (t ? ", " : "") + std::to_string(cf[size_t(t) * R]);
   meta += "], \"layers\": [";
   for (int L = 0; L < nL; ++L) {
     int32_t cnt = 0;

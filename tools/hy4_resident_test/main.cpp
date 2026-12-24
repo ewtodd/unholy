@@ -56,7 +56,7 @@ std::string read_text(const std::string& p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = "/scratch/models/hy4-flash-fp8", engram = "/scratch/models/hy4-flash-engram", oracle,
+  std::string model_dir = "/scratch/models/hy4.1-flash", engram = "/scratch/models/hy4.1-flash-engram", oracle,
               profile = "data/expert_profile_hy4_code4k.txt", out_path, experts_gguf, apu_experts_gguf, routing_log;
   int chunk = 512, slots = 1, spec = 0, expert_cache = 0;
   std::string spec_only;
@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < tables.size(); ++i) tables[i] = int32_t(i);
     m.set_block_tables(tables);
 
-    const int V = c.vocab;
+    const int V = c.vocab, T = c.draft_tokens();
     const auto argmax = [&](const float* l) { return int32_t(std::max_element(l, l + V) - l); };
     if (spec > 0) {
       std::vector<float> out;
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
       std::vector<int32_t> plain, gen;
       double t_plain = 0, t_spec = 0, t_draft = 0;
       int steps = 0, accepted = 0;
-      std::vector<int> hist(model::kHy4DraftTokens + 1, 0);
+      std::vector<int> hist(T + 1, 0);
       const auto run_plain = [&]() {
         plain = {prefill()};
         const auto ts = std::chrono::steady_clock::now();
@@ -253,18 +253,18 @@ int main(int argc, char** argv) {
           t_draft += std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
           restores.clear();
           engine::StepInput in;
-          const int n = 1 + model::kHy4DraftTokens;
+          const int n = 1 + T;
           in.chunks.push_back({slot, computed, n, 0});
           in.ids.push_back(gen.back());
-          for (int j = 0; j < model::kHy4DraftTokens; ++j) in.ids.push_back(drafts[size_t(j)]);
+          for (int j = 0; j < T; ++j) in.ids.push_back(drafts[size_t(j)]);
           for (int j = 0; j < n; ++j) in.pos.push_back(computed + j), in.logit_rows.push_back(j);
           in.backup.push_back({slot, computed, n});
           m.step(in, out);
           int a = 0;
-          while (a < model::kHy4DraftTokens && drafts[size_t(a)] == argmax(out.data() + size_t(a) * V)) ++a;
+          while (a < T && drafts[size_t(a)] == argmax(out.data() + size_t(a) * V)) ++a;
           for (int j = 0; j < a; ++j) gen.push_back(drafts[size_t(j)]);
           gen.push_back(argmax(out.data() + size_t(a) * V));
-          if (a < model::kHy4DraftTokens) restores.push_back({slot, computed, computed + 1 + a, computed + n});
+          if (a < T) restores.push_back({slot, computed, computed + 1 + a, computed + n});
           computed += 1 + a;
           ++steps;
           accepted += a;
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
       if (!gen.empty()) {
         std::printf("DFly2: %d steps, %.2f drafts accepted per step (%.1f%%), %.2f tokens per step, %.1f tok/s "
                     "(draft %.1f ms per step)\n", steps, double(accepted) / steps,
-                    100.0 * accepted / (steps * model::kHy4DraftTokens), double(spec - 1) / steps,
+                    100.0 * accepted / (steps * T), double(spec - 1) / steps,
                     (spec - 1) / t_spec, t_draft * 1e3 / steps);
         std::printf("accepted per step:");
         for (size_t i = 0; i < hist.size(); ++i) std::printf(" %zu:%d", i, hist[i]);

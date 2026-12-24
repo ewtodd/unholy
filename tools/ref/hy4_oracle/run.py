@@ -53,6 +53,22 @@ _DTYPES = {
 }
 _NP = {"BF16": np.uint16, "F16": np.uint16, "F32": np.float32, "I32": np.int32, "I64": np.int64, "U8": np.uint8,
        "F8_E4M3": np.uint8}
+QUANT_EXPERTS = False  # --experts-fp8-block: quantize the BF16 release's routed experts as unholy loads them
+
+
+def fp8_block_round(t):
+    """The BF16 experts through unholy's load-time e4m3 + bf16 128x128 quantization (hy4_bf16_block_fp8)."""
+    out = torch.empty_like(t, dtype=torch.bfloat16)
+    for e0 in range(0, t.shape[0], 8):
+        x = t[e0:e0 + 8].float()
+        E, N, K = x.shape
+        xb = x.reshape(E, N // 128, 128, K // 128, 128)
+        amax = xb.abs().amax(dim=(2, 4))
+        scale = (amax / 448.0).to(torch.bfloat16).float()
+        s = scale[:, :, None, :, None]
+        q = (xb / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+        out[e0:e0 + 8] = (q * s).reshape(E, N, K).to(torch.bfloat16)
+    return out
 
 
 class Ckpt:
@@ -92,6 +108,8 @@ class Ckpt:
         dequantized to bf16(w * s) per 128 x 128 block."""
         t = self.raw(name, dev)
         if t.dtype != torch.float8_e4m3fn:
+            if QUANT_EXPERTS and t.dtype == torch.bfloat16 and ".experts." in name and t.dim() == 3:
+                return fp8_block_round(t)
             return t
         s = self.raw(name + "_scale_inv", dev).float()
         out, inp = t.shape[-2], t.shape[-1]
@@ -108,19 +126,33 @@ class Ckpt:
         return res
 
 
-# transformers' conversion mapping for hy_v4_flash (checkpoint name -> module name), reversed.
+# transformers' conversion mapping for hy_v4_flash (checkpoint name -> module name), reversed. This is the
+# hy_v4_flash entry of transformers' conversion_mapping.py as of the Hy4.1 PR head (aac86b4).
 _RENAMES = [
     (".self_attn.sinks", ".self_attn.learnable_sink_param"),
     (".self_attn.gate_proj.weight", ".self_attn.linear_gate.weight"),
+    (".post_self_attn_layernorm.weight", ".self_attn.post_proj_norm.weight"),
     (".post_mlp_layernorm.weight", ".mlp.post_fc2_norm.weight"),
     (".mlp.pre_expert_proj.weight", ".mlp.routed_expert_down_proj.weight"),
     (".mlp.post_expert_proj.weight", ".mlp.routed_expert_up_proj.weight"),
+    (".mlp.post_experts_norm.weight", ".mlp.combine_output_norm.weight"),
+    (".self_attn.indexer.wq_b.weight", ".self_attn.compressed_indexer.query_projection.weight"),
+    (".self_attn.indexer.selector.weights_proj.weight", ".self_attn.compressed_indexer.head_weight_projection.weight"),
+    (".self_attn.indexer.wk.weight", ".self_attn.compressed_indexer.token_key_projection.weight"),
+    (".self_attn.indexer.k_norm.weight", ".self_attn.compressed_indexer.token_key_norm.weight"),
+    (".self_attn.indexer.key_compressor.position_bias", ".self_attn.compressed_indexer.intra_group_ape"),
+    (".self_attn.indexer.key_compressor.gate_proj.weight", ".self_attn.compressed_indexer.key_gate_projection.weight"),
+    (".self_attn.indexer.key_compressor.value_proj.weight", ".self_attn.compressed_indexer.key_value_projection.weight"),
+    (".self_attn.indexer.key_compressor.norm.weight", ".self_attn.compressed_indexer.key_norm.weight"),
     (".attn_hc.fn", ".hc_attn_layer.hc_pre.hc_fn"),
     (".attn_hc.base", ".hc_attn_layer.hc_pre.hc_base"),
     (".attn_hc.scale", ".hc_attn_layer.hc_pre.hc_scale"),
     (".ffn_hc.fn", ".hc_mlp_layer.hc_pre.hc_fn"),
     (".ffn_hc.base", ".hc_mlp_layer.hc_pre.hc_base"),
     (".ffn_hc.scale", ".hc_mlp_layer.hc_pre.hc_scale"),
+    (".hc_head.hc_fn", ".hc_head.hc_head_fn"),
+    (".hc_head.hc_base", ".hc_head.hc_head_base"),
+    (".hc_head.hc_scale", ".hc_head.hc_head_scale"),
 ]
 
 
@@ -173,12 +205,7 @@ def layer_state(layer, L, ck, dev, block, gx=None):
 def fix_buffers(layer, cfg, dev):
     """Non-persistent buffers left on meta by the meta-device construction, rebuilt as _init_weights does."""
     for name, mod in layer.named_modules():
-        if isinstance(mod, hym.HYV4FlashRotaryEmbedding):
-            for lt, fn in mod.rope_init_fns.items():
-                inv, _ = fn(mod.config.per_layer_config[lt], dev, layer_type=lt)
-                setattr(mod, f"{lt}_inv_freq", inv.to(dev))
-                setattr(mod, f"{lt}_original_inv_freq", inv.clone().to(dev))
-        elif isinstance(mod, hym.HYV4FlashEngramEmbedding):
+        if isinstance(mod, hym.HYV4FlashEngramEmbedding):
             mod.offsets = mod.head_offsets().to(dev)
         elif isinstance(mod, hym.HYV4FlashEngramLayer):
             mod.head_vocab_sizes = torch.tensor(mod.config_head_vocab_sizes, device=dev)
@@ -306,8 +333,12 @@ def main():
     ap.add_argument("--dump-layers", default="all", help="'all', 'none' or a comma list")
     ap.add_argument("--attn-fp32", action="store_true", help="fp32 scores / softmax (the noise-floor twin)")
     ap.add_argument("--experts-gguf", default=None, help="comma-separated GGUF shards to take the routed experts from")
+    ap.add_argument("--experts-fp8-block", action="store_true",
+                    help="BF16 release: quantize the routed experts to e4m3 + bf16 128x128 blocks as unholy loads them")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    global QUANT_EXPERTS
+    QUANT_EXPERTS = args.experts_fp8_block
 
     os.makedirs(args.out, exist_ok=True)
     dev = torch.device("cuda", 0)
@@ -318,7 +349,8 @@ def main():
     if args.attn_fp32:
         hym.eager_attention_forward = eager_attention_fp32
     with open(os.path.join(args.ckpt, "config.json")) as f:
-        block = json.load(f)["text_config"]["quantization_config"]["weight_block_size"]
+        # FP8 releases carry quantization_config; the BF16 release (Hy4.1 flash) has no scales to block-dequantize.
+        block = json.load(f)["text_config"].get("quantization_config", {}).get("weight_block_size", [128, 128])
     ck = Ckpt(args.ckpt)
     gx = GgufExperts(args.experts_gguf.split(",")) if args.experts_gguf else None
     dt = torch.bfloat16
@@ -342,7 +374,8 @@ def main():
             if args.dump_layers == "none" else {int(x) for x in args.dump_layers.split(",")})
 
     with torch.no_grad():
-        rope = hym.HYV4FlashRotaryEmbedding(cfg, device=dev)
+        from transformers.masking_utils import create_compression_mask, create_sliding_window_causal_mask
+        rope = hym.HYV4FlashRotaryEmbedding(cfg).to(dev)
         embed = ck.get("model.embed_tokens.weight", dev, block)
         e = embed[ids]
         if image is not None:  # masked_scatter of the image rows over the pad tokens
@@ -351,12 +384,14 @@ def main():
                 raise SystemExit("image rows and pad tokens differ")
             e[pads] = image["rows"].to(e.dtype)
         h = e.unsqueeze(0).unsqueeze(2).expand(-1, -1, cfg.hc_mult, -1).contiguous()  # [1, S, hc, hidden]
+        ple_input_ids = ngram_tokens(ids, cfg.ngram_size, cfg.ple_pad_id).unsqueeze(0)  # [1, S, n]
+        ple_mask = ((ids != full.image_token_id) & (ids != full.video_token_id) & (ids != cfg.ple_pad_id)).unsqueeze(0)
+        # The full-sequence masks the new HYV4FlashTextModel builds (no cache: one call per layer).
+        mask_kwargs = {"config": cfg, "inputs_embeds": e.unsqueeze(0), "attention_mask": None, "cache": None,
+                       "position_ids": None}
+        causal_masks = {"indexed_attention": create_compression_mask(**mask_kwargs),
+                        "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs)}
         del embed, e
-        ngrams = ngram_tokens(ids, cfg.engram_max_ngram_size, cfg.engram_pad_id).unsqueeze(0)  # [1, S, n]
-        emask = ((ids != full.image_token_id) & (ids != full.video_token_id) & (ids != cfg.engram_pad_id)).unsqueeze(0)
-        cache = DynamicCache(config=cfg)
-        pc = args.prefill_chunk or P
-        calls = [(s, min(s + pc, P)) for s in range(0, P, pc)] + [(t, t + 1) for t in range(P, S)]
         routing = {}
 
         for L in range(n_layers):
@@ -374,27 +409,21 @@ def main():
             if isinstance(layer.mlp, hym.HYV4FlashMoE):
                 hook = layer.mlp.gate.register_forward_hook(lambda m, i, o: picks.append(o[2].flatten().cpu()))
 
-            outs = []
-            for s0, s1 in calls:
-                pos = positions[:, :, s0:s1]
-                cos, sin = rope(h, position_ids=pos, layer_type=lt)
-                o = layer(
-                    h[:, s0:s1],
-                    attention_mask=mask_for(lt, s0, s1, cfg.sliding_window, dev, dt),
-                    position_ids=pos,
-                    cache=cache,
-                    use_cache=True,
-                    position_embeddings=(cos, sin),
-                    indexer_position_ids=positions[:, :, :s1],
-                    ngram_tokens=ngrams[:, s0:s1],
-                    engram_mask=emask[:, s0:s1],
-                )
-                outs.append(o)
-            h = torch.cat(outs, 1)
+            cos, sin = rope(h, position_ids=positions, layer_type=lt)
+            h = layer(
+                h,
+                attention_mask=causal_masks[lt],
+                position_ids=positions,
+                cache=None,
+                use_cache=False,
+                position_embeddings=(cos, sin),
+                ple_input_ids=ple_input_ids,
+                ple_mask=ple_mask,
+            )
             if hook is not None:
                 hook.remove()
                 routing[L] = torch.bincount(torch.cat(picks), minlength=cfg.num_local_experts).tolist()
-            del layer, outs
+            del layer
             torch.cuda.empty_cache()
             print(f"layer {L:2d} ({lt:>17s}): load {t_load:5.1f} s  run {time.time() - t0 - t_load:5.1f} s"
                   f"  |h| {h.float().norm():.4e}", flush=True)

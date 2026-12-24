@@ -103,15 +103,16 @@ void hy4_ring_restore(bf16* ring, const bf16* bak, int s0, int from, int to, hip
 // An indexer tail after a partly rejected verify chunk at s0: the tail as it was before the chunk (bak [4][128]) with the
 // accepted positions s0 .. from - 1 (their token keys vk [*][128], row q - s0) applied.
 void hy4_tail_restore(bf16* tail, const bf16* bak, const bf16* vk, int s0, int from, hipStream_t st);
-// DFly2's history lists: for rows [t0, t0 + n) of a chunk (positions pos[t]), the token positions the indexer recalled
+// DFly's history lists: for rows [t0, t0 + n) of a chunk (positions pos[t]), the token positions the indexer recalled
 // (sel [*][w], the valid ones first; null: the chunk attended densely, i.e. every position <= pos[t]) into the slot's
-// ring of the last 6 positions: dst [6][2048] at row pos % 6, counts [6].
+// ring of the last `ring` positions: dst [ring][2048] at row pos % ring, counts [ring]. ring = kHy4MaxVerify.
 void hy4_dfly_save_sel(const int32_t* sel, int w, const int32_t* pos, int t0, int n, int32_t* dst, int32_t* counts,
-                       int groups, hipStream_t st);
+                       int groups, int ring, hipStream_t st);
 // The draft block's key lists: for request r (anchor a_r, history hist_r [2048] with hcount_r entries), row j: the
-// history then positions a_r .. a_r + j. lists [R][6][w], counts [R][6]. hist / hcount per request (device pointers).
+// history then positions a_r .. a_r + j. lists [R][rows][w], counts [R][rows], read from a ring of `ring` rows.
+// hist / hcount per request (device pointers).
 void hy4_dfly_lists(const int32_t* const* hist, const int32_t* const* hcount, const int32_t* anchor, int32_t* lists,
-                    int32_t* counts, int R, int w, hipStream_t st);
+                    int32_t* counts, int R, int rows, int ring, int w, hipStream_t st);
 
 // ---- Compressed indexer -------------------------------------------------------------------------------------------
 // Pooled keys: bf16 [pages][64][128] (one per 4-token group). A slot's last <= 4 token keys sit in a tail (index
@@ -184,6 +185,13 @@ void hy4_draft_pick(const float* base, const float* lse, const int32_t* cand, in
                     const bf16* delta, int R, int V, int D, int32_t* tok, float* conf, void* ws, int ws_rows,
                     hipStream_t st);
 inline size_t hy4_draft_pick_bytes(int R, int K) { return size_t(R) * (K + 1) * 4; }
+// out = x * scale, bf16 steps as the logit correction's slot scale (scale: one device bf16).
+void hy4_scale_bf16(const bf16* x, const bf16* scale, bf16* out, int rows, int dim, hipStream_t st);
+// out = in + add, fp32 rows (the low-rank correction added to a drafter logit row, in place allowed).
+void hy4_f32_add(const float* in, const float* add, float* out, size_t n, hipStream_t st);
+// DFly2.1's confidence: sigmoid(bias + w . [hidden, low]), w bf16 [dim + rank], bias bf16 [1].
+void hy4_dfly_conf(const bf16* hidden, const bf16* low, const bf16* w, const bf16* bias, float* conf, int rows,
+                   int dim, int rank, hipStream_t st);
 // x = bf16(x + bf16(g * f)) per row (DFly2's slot-0 fusion: x embed row, g the fusion gate [dim], f eh_proj's output).
 void hy4_gated_add(bf16* x, int ldx, const bf16* g, const bf16* f, int rows, int dim, hipStream_t st);
 // out [rows][2 dim] = [a, b] (two normalized rows side by side).
@@ -273,5 +281,8 @@ void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st);
 
 // fp8 e4m3 [N][K] x bf16 128x128 scales -> bf16(w * s) [N][K] (the oracle's dequantization of the dense weights).
 void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, hipStream_t st);
+// BF16 weights -> the release's e4m3 codes with one bf16 scale per 128x128 block (s = bf16(amax / 448),
+// q = e4m3(bf16(w / s))): the format the fp8 kernels and the FP8 release's experts use.
+void hy4_bf16_block_fp8(const bf16* w, uint8_t* q, bf16* s, int N, int K, hipStream_t st);
 
 }  // namespace unholy::kernels

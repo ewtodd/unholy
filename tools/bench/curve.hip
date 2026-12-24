@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
   std::string engram_dir, experts_gguf, apu_experts_gguf, routing_log;  // Hy4 flash
   int expert_cache = 0;
   double card_margin_gb = 2.0;
-  bool tp2 = false;
+  bool tp2 = false, mxfp4 = false;
   std::vector<int> probes = {4096, 32768, 131072, 524288}, step_tokens = {1};
   int ctx = 524288, chunk = 4096, dsteps = 8, every = 8;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -63,6 +63,7 @@ int main(int argc, char** argv) {
     else if (a == "--expert-cache") expert_cache = std::stoi(v);
     else if (a == "--card-margin-gb") card_margin_gb = std::stod(v);
     else if (a == "--tp2") tp2 = v != "0";
+    else if (a == "--mxfp4") mxfp4 = v != "0" && v != "off" && v != "false";
     else if (a == "--probes" || a == "--decode-tokens") {
       auto& list = a == "--probes" ? probes : step_tokens;
       list.clear();
@@ -95,10 +96,10 @@ int main(int argc, char** argv) {
       const bool apu_only = !apu_experts_gguf.empty();
       const std::string& gguf_path = apu_only ? apu_experts_gguf : experts_gguf;
       if (!gguf_path.empty()) gguf = model::Checkpoint::open_gguf({gguf_path});
-      if (engram_dir.empty()) {  // serve's default: the model directory's sibling
+      if (engram_dir.empty()) {  // serve's default: the model directory plus -engram
         std::string d = model_dir;
         while (d.size() > 1 && d.back() == '/') d.pop_back();
-        engram_dir = d.substr(0, d.find_last_of('/') + 1) + "hy4-flash-engram";
+        engram_dir = d + "-engram";
       }
       engine::Hy4PlanInput pin;
       pin.cfg = hc.get();
@@ -114,11 +115,12 @@ int main(int argc, char** argv) {
       pin.card_margin = size_t(card_margin_gb * double(1ull << 30));
       pin.nvfp4 = bool(gguf);
       pin.nvfp4_apu_only = apu_only;
+      pin.mxfp4 = mxfp4;
       pin.expert_cache_spares = expert_cache;
       pin.tp2 = tp2;
       const auto plan = engine::make_hy4_plan(pin);
       std::printf("%s", plan.summary().c_str());
-      auto hm = std::make_unique<engine::Hy4ResidentModel>(*hc, *ck, engram_dir, plan, geo, chunk, max_seq, 8, 0, false,
+      auto hm = std::make_unique<engine::Hy4ResidentModel>(*hc, *ck, engram_dir, plan, geo, chunk, max_seq, 8, 0, mxfp4,
                                                            gguf.get(), false, false, apu_only, expert_cache);
       hy4 = hm.get();
       model_ptr = std::move(hm);

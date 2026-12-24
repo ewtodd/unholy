@@ -108,7 +108,7 @@ int usage() {
                "                    [--prefill-order shortest|fcfs] [--long-prefill-token-threshold N]\n"
                "                    [--long-prefill-token-threshold-adaptive 0|1] [--decode-split 0|1]\n"
                "                    [--decode-share F]\n"
-               "                    [--vision 0|1] [--engram DIR]\n"
+               "                    [--vision 0|1] [--engram DIR] [--mxfp4 0|1]\n"
                "                    [--experts-gguf FILE | --apu-experts-gguf FILE [--expert-cache N]] [--tp2 0|1]\n");
   return 2;
 }
@@ -198,6 +198,7 @@ struct Options {
   long long kv_tokens = 0;
   int prefix_snapshots = -1;  // -1: the model's default (Hy4 flash 64, NemoChonk 32)
   int expert_cache = 0;       // Hy4: --expert-cache N spare fp8 slots per card for the per-conversation expert cache
+  bool mxfp4 = false;         // Hy4: convert the routed experts to MXFP4 at load
   bool tp2 = false;           // Hy4: --tp2 1, both cards on every layer (docs/PLAN-hy4-tp2.md)
   std::string snapshot_dir;
   double cache_gb = 150;
@@ -401,9 +402,9 @@ std::string hy4_expert_ident(const Options& o) {
 int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only, sigset_t sigs) {
   const auto tok = text::Tokenizer::load(o.model_dir + "/tokenizer.json");
   const auto c = model::Hy4Config::from_hf(ck->config());
-  // DFly2 drafts 5 tokens per step (--spec-drafts N verifies up to N of them).
+  // DFly2 drafts 5 tokens, DFly2.1 7 (--spec-drafts N verifies up to N of them).
   const bool dfly = o.spec_drafts > 0 && model::hy4_has_dfly(*ck);
-  o.spec_drafts = dfly ? std::min(o.spec_drafts, model::kHy4DraftTokens) : 0;
+  o.spec_drafts = dfly ? std::min(o.spec_drafts, c.draft_tokens()) : 0;
   if (!o.experts_gguf.empty() && !o.apu_experts_gguf.empty())
     throw std::runtime_error("--experts-gguf (every routed expert) or --apu-experts-gguf (the APU's), not both");
   const bool apu_only = !o.apu_experts_gguf.empty();
@@ -414,10 +415,10 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   if (!o.model_name_set) o.scfg.model_name = "hy4-flash";
   if (o.prefix_snapshots < 0) o.prefix_snapshots = 64;
   if (!o.profile_set) o.profile = std::string(UNHOLY_DATA_DIR) + "/expert_profile_hy4_mixed.txt";
-  if (o.engram_dir.empty()) {
+  if (o.engram_dir.empty()) {  // the pack beside the model: <model>-engram
     std::string m = o.model_dir;
     while (m.size() > 1 && m.back() == '/') m.pop_back();
-    o.engram_dir = m.substr(0, m.find_last_of('/') + 1) + "hy4-flash-engram";
+    o.engram_dir = m + "-engram";
   }
   const int max_seq = (o.max_seq + model::kPageTokens - 1) / model::kPageTokens * model::kPageTokens;
   model::CacheGeometry geo;
@@ -434,10 +435,13 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   pin.ck = ck.get();
   pin.nvfp4 = bool(gk);
   pin.nvfp4_apu_only = apu_only;
+  pin.mxfp4 = o.mxfp4;
   if (o.expert_cache > 0 && !apu_only) throw std::runtime_error("--expert-cache needs --apu-experts-gguf");
+  if (o.mxfp4 && (!o.experts_gguf.empty() || !o.apu_experts_gguf.empty()))
+    throw std::runtime_error("--mxfp4 cannot be combined with an experts GGUF");
   pin.expert_cache_spares = o.expert_cache;
   pin.tp2 = o.tp2;
-  const char* formats = !gk ? "FP8" : apu_only ? "FP8 on the cards, NVFP4 (GGUF) on the APU" : "NVFP4 (GGUF)";
+  const char* formats = o.mxfp4 ? "MXFP4" : !gk ? "FP8" : apu_only ? "FP8 on the cards, NVFP4 (GGUF) on the APU" : "NVFP4 (GGUF)";
   pin.usage = engine::load_usage_profile(o.profile, c.n_layers, c.n_experts);
   // --routing-log: the counts earlier runs saved, half of the placement; this run adds its own to the file.
   const auto logged = o.routing_log.empty() ? std::vector<std::vector<uint64_t>>{}
@@ -449,7 +453,7 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   pin.geo = geo;
   pin.max_tokens = o.max_batch;
   pin.max_seq = max_seq;
-  pin.max_logit_rows = std::max(o.max_slots * (dfly ? model::kHy4DraftRows : 1), 8);
+  pin.max_logit_rows = std::max(o.max_slots * (dfly ? c.max_verify() : 1), 8);
   pin.card_margin = size_t(o.card_margin_gb * double(1ull << 30));
   pin.snapshots = o.prefix_snapshots;
   pin.dfly = dfly;
@@ -478,7 +482,7 @@ int serve_hy4(Options& o, std::unique_ptr<model::Checkpoint> ck, bool plan_only,
   const auto t0 = std::chrono::steady_clock::now();
   if (gk) std::printf("routed experts: %s, NVFP4 from %s\n", formats, gguf.c_str());
   engine::Hy4ResidentModel model(c, *ck, o.engram_dir, plan, geo, o.max_batch, max_seq, pin.max_logit_rows,
-                                 plan.snapshots, false, gk.get(), dfly, vision, apu_only, pin.expert_cache_spares);
+                                 plan.snapshots, o.mxfp4, gk.get(), dfly, vision, apu_only, pin.expert_cache_spares);
   if (pin.expert_cache_spares > 0) {  // tuning: engine/expert_cache.hpp's UNHOLY_HY4_CACHE_* variables
     int tick_ms = 100;
     const auto co = engine::expert_cache_options_from_env(tick_ms);
@@ -563,6 +567,7 @@ int serve(int argc, char** argv, bool plan_only) {
     else if (a == "--experts-gguf") o.experts_gguf = v;
     else if (a == "--apu-experts-gguf") o.apu_experts_gguf = v;
     else if (a == "--expert-cache") o.expert_cache = std::stoi(v);
+    else if (a == "--mxfp4") o.mxfp4 = v != "0" && v != "off" && v != "false";
     else if (a == "--tp2") o.tp2 = v != "0" && v != "off" && v != "false";
     else if (a == "--profile") o.profile = v, o.profile_set = true;
     else if (a == "--routing-log") o.routing_log = v;

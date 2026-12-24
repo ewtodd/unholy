@@ -274,6 +274,25 @@ The engine's full forward at 1024 tokens is 5.82e-3 / 97.29% against the oracle,
 per-position profile at 4096. The DFly2 drafts match an independent PyTorch implementation, and greedy
 decoding gives the same tokens with drafts as without.
 
+### Hy4.1 flash
+
+Tencent's `Hy4.1-flash` BF16 release reuses the same backbone. Its config keeps every text field of Hy4 flash, so
+the layer forward, attention layout, MoE router and Engram layer are unchanged. The checkpoint differs in two places:
+
+- The drafter is DFly2.1: a block of 8 (7 drafts, sampled from the anchor row), fuse012 mixing (gates on rows 0,
+  1 and 2 of the block), a low-rank logit correction (`logit_correction.gate_proj`, `up_proj`, `down_proj`,
+  `out_proj`, `slot_scale`) added to the full logits before argmax, and a confidence head over
+  `[hidden, low]`. `Hy4Config::from_hf` reads these fields; `load_hy4_dfly` and `hy4_dfly_draft` dispatch on
+  them. The drafter's block and verify backups grow from 6 to 8 rows.
+- The routed experts are BF16 without block scales. The loader quantizes them once, per 128x128 block, to the FP8
+  release's e4m3 + bf16 scale layout (`hy4_bf16_block_fp8`), so the existing fp8 expert kernels and placement plan
+  run unchanged. The Engram tables are packed by the same `hy4_engram_pack.py` (the hash parameters are identical).
+
+Measured 2026-12-24 on son-of-anton, see `docs/bench/perf-hy41-2026-12-24.txt`: prefill at depth stays above
+1000 tok/s (1181 tok/s average to 524k), and with DFly2.1 decode is 30-38 tok/s on one stream and 35 tok/s
+aggregate at two concurrent requests with fp8 experts everywhere. Accuracy against a Hy4.1 oracle is not yet
+measured.
+
 ## Donors (and their licenses; credited in the README)
 
 | source | license | taken |

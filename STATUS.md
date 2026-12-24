@@ -10,14 +10,16 @@ Live state. Design and targets: `DESIGN.md`; history and evidence: `DECISIONS.md
   runs and snapshots (`tools/box/README.md`).
 - Toolchain: `github:ewtodd/therock-sdk-nix` (ROCm 10.1.0, gfx120X-all dist; fat binaries for
   gfx1201 + gfx1151), available through `nix develop` in that tree.
-- Models served: **Hy4 flash** across both R9700s and the iGPU, **NemoChonk Nano** on the iGPU alone.
-  DeepSeek-V4-Flash and GLM-5.3-Flash were retired from main on 2026-12-18: the tag
-  `deepseek-glm-final` serves them (`tools/retired.sh`), and their weights are in son-of-anton's cold
-  storage (`/cold`, anton's `tank/son-of-anton`).
+- Models served: **Hy4.1 flash** across both R9700s and the iGPU (BF16 release, experts quantized to e4m3
+  at load), **NemoChonk Nano** on the iGPU alone. Hy4 flash (DFly2) was retired from main on 2026-12-24;
+  DeepSeek-V4-Flash and GLM-5.3-Flash were retired on 2026-12-18 (the tag `deepseek-glm-final` serves
+  them, `tools/retired.sh`; their weights are in son-of-anton's cold storage, `/cold`).
 - Weights:
   - Hy4 flash: `/scratch/models/hy4-flash-fp8` (FP8 release, 287 GB), the packed Engram tables
     `/scratch/models/hy4-flash-engram` (61 GB), and AngelSlim's NVFP4 routed experts
     `/scratch/models/hy4-flash-angelslim/Hy4-flash-SPARK-4Bit.gguf` (84 GB).
+  - Hy4.1 flash: `/scratch/models/hy4.1-flash` (BF16 release, 411 GB) and the packed Engram tables
+    `/scratch/models/hy4.1-flash-engram` (61 GB).
   - NemoChonk Nano: `/scratch/models/nemochonk-nano-95b-a7b-preview` (Mistral's release, 63 GB).
 - Production instances of `services.unholy` (e-workstation `/etc/nixos`, the owner deploys): `hy4`
   (served name `hy4-flash`, port 8270, its own llm-mode) and `nemochonk` (`nemochonk-nano`, port 8280,
@@ -114,6 +116,39 @@ older names of `--max-num-seqs`, `--max-model-len` and `--kv-tokens`.
       and 52.2 (NVFP4), accuracy between the two; `--expert-cache 32` moves the cards' FP8 copies with
       the conversations: decode steps 4-9% shorter, 55% of the decode routing on the cards instead of
       48% (DECISIONS 2026-12-02).
+
+## Hy4.1 flash
+
+Tencent's `tencent/Hy4.1-flash` BF16 release is supported by the same engine. The backbone config is identical to
+Hy4 flash; the differences are in the drafter (DFly2.1: 7 drafts, block of 8, fuse012, low-rank logit correction,
+confidence head) and in expert storage (BF16 in the release, quantized to the FP8 release's e4m3 + bf16 128x128
+layout at load). `Hy4Config::from_hf` reads the drafter fields from the checkpoint config, so both releases share
+the same binary.
+
+Measured 2026-12-24 (`docs/bench/perf-hy41-2026-12-24.txt`), FP8 experts on the cards and APU, `--spec-drafts 7`:
+
+- `unholy-curve`, without the drafter: prefill 1711 tok/s at 33k, 1240 at 98k, 1170 at 295k, 1165 at 492k, 1181
+  tok/s average over the 524k run; decode 24.4 / 23.8 / 23.1 / 21.0 tok/s at 4k / 33k / 131k / 524k.
+- served with DFly2.1: decode 30.2, 30.6, 38.4 tok/s on code, prose and reasoning (temperature 0), drafts 45-64%
+  accepted, 2.3-3.9 tokens per step; prefill 849 / 956 / 1051 tok/s at 4k / 32k / 146k tokens; two concurrent
+  256-token requests 35.4 tok/s aggregate.
+- `--mxfp4 1` (MXFP4 experts): curve prefill 2033 tok/s at 33k, 1961 at 131k; decode 26.7 / 26.1 tok/s at
+  4k / 131k. Served with DFly2.1: decode 51.5, 41.1, 57.6 tok/s on code, prose and reasoning; two concurrent
+  256-token requests 59.2 tok/s aggregate. Accuracy is much lower than fp8: mean KL 2.65e-1 / 92.25% top-1
+  against the BF16 oracle, so it is a speed option, not the quality default.
+- load takes ~65-73 s (including BF16 expert quantization and the Engram mapping).
+
+Accuracy (2026-12-24, transformers PR #50903 head `aac86b4`, `code1024`, 1032 positions): engine with fp8
+experts against the BF16 oracle mean KL 4.70e-2 / top-1 96.12%; against an oracle with the same fp8 expert
+quantization 1.57e-2 / 97.97%. Hy4.1's transformers code differs from Hy4's in two ways the engine now follows:
+Engram embeddings always get the per-vector fp8 round trip, and RoPE cos/sin stay fp32.
+
+Open items:
+
+- [ ] No NVFP4 GGUF for Hy4.1 and no per-conversation expert cache; `--mxfp4` closes the speed gap without
+      the old models' quality (see above). A better 4-bit expert path (NVFP4 or expert cache) is still open.
+- [ ] The production `hy4` llm-mode on e-workstation still launches the retired Hy4 flash weights; it needs to
+      be pointed at `/scratch/models/hy4.1-flash` with `--spec-drafts 7` (the engine now rejects Hy4 flash).
 
 ## NemoChonk Nano
 

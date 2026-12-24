@@ -237,7 +237,7 @@ __device__ __forceinline__ void rope_pair(const bf16* src, bf16* dst, int r, int
                                           const int32_t* pos3, const InvFreq& fr) {
   const int ps = pos3 ? pos3[r * 3 + mrope_plane(pr)] : pos[r];
   const float a = __fmul_rn(float(ps), fr.f[pr]);
-  const float c = round_bf16(cosf(a)), s = round_bf16(sinf(a));
+  const float c = cosf(a), s = sinf(a);  // fp32 cos/sin, as Hy4.1's transformers applies them
   const float x0 = bf16_to_f32(src[0]), x1 = bf16_to_f32(src[1]);
   dst[0] = f32_to_bf16(__fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, s)));
   dst[1] = f32_to_bf16(__fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s)));
@@ -576,7 +576,7 @@ __global__ __launch_bounds__(ID) void idx_pool_kernel(const bf16* tk, const bf16
     const int k = d - (ID - 64), pr = k / 2, q0 = p * POOL;
     const int ps = !gr.rows ? q0 : q0 >= s0 ? gr.rows[(q0 - s0) * 3 + mrope_plane(pr)] : gr.g0[mrope_plane(pr)];
     const float a = __fmul_rn(float(ps), fr.f[pr]);
-    const float c = round_bf16(cosf(a)), s = round_bf16(sinf(a));
+    const float c = cosf(a), s = sinf(a);  // fp32 cos/sin, as Hy4.1's transformers applies them
     const float x0 = sp[d & ~1], x1 = sp[d | 1];
     out = (k & 1) == 0 ? __fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, s)) : __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
   }
@@ -812,9 +812,9 @@ __global__ void tail_restore_kernel(bf16* tail, const bf16* bak, const bf16* vk,
 
 // One block per saved row.
 __global__ void dfly_save_sel_kernel(const int32_t* sel, int w, const int32_t* pos, int t0, int n, int32_t* dst,
-                                     int32_t* counts, int groups) {
+                                     int32_t* counts, int groups, int ring) {
   const int t = t0 + blockIdx.x;
-  const int p = pos[t], r = p % 6;
+  const int p = pos[t], r = p % ring;
   int32_t* out = dst + size_t(r) * 2048;
   int cnt;
   if (sel) {
@@ -828,17 +828,52 @@ __global__ void dfly_save_sel_kernel(const int32_t* sel, int w, const int32_t* p
 }
 
 __global__ void dfly_lists_kernel(const int32_t* const* hist, const int32_t* const* hcount, const int32_t* anchor,
-                                  int32_t* lists, int32_t* counts, int w) {
-  const int r = blockIdx.x / 6, j = blockIdx.x % 6;
+                                  int32_t* lists, int32_t* counts, int rows, int ring, int w) {
+  const int r = blockIdx.x / rows, j = blockIdx.x % rows;
   const int hc = *hcount[r], a = anchor[r];
-  int32_t* out = lists + (size_t(r) * 6 + j) * w;
+  int32_t* out = lists + (size_t(r) * rows + j) * w;
   for (int i = threadIdx.x; i < w; i += blockDim.x) {
     int v = -1;
     if (i < hc) v = hist[r][i];
     else if (i - hc <= j) v = a + (i - hc);
     out[i] = v;
   }
-  if (threadIdx.x == 0) counts[r * 6 + j] = hc + j + 1;
+  if (threadIdx.x == 0) counts[size_t(r) * rows + j] = hc + j + 1;
+}
+
+// DFly2.1's logit correction: multiply the low-rank rows by one bf16 slot scale (bf16 multiply, as torch's).
+__global__ void scale_bf16_kernel(const bf16* x, const bf16* scale, bf16* out, int rows, int dim) {
+  const float s = bf16_to_f32(*scale);
+  const size_t n = size_t(rows) * dim;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    out[i] = f32_to_bf16(bf16_to_f32(x[i]) * s);
+}
+
+// Add a correction to fp32 logits (in place allowed).
+__global__ void f32_add_kernel(const float* in, const float* add, float* out, size_t n) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    out[i] = in[i] + add[i];
+}
+
+// DFly2.1's confidence head: sigmoid(bias + w . [hidden, low]) per request, one block per request.
+__global__ __launch_bounds__(256) void dfly_conf_kernel(const bf16* hidden, const bf16* low, const bf16* w,
+                                                         const bf16* bias, float* conf, int dim, int rank) {
+  const int r = blockIdx.x;
+  __shared__ float red[8];
+  float acc = 0.0f;
+  for (int d = threadIdx.x; d < dim; d += blockDim.x)
+    acc = fmaf(bf16_to_f32(hidden[size_t(r) * dim + d]), bf16_to_f32(w[d]), acc);
+  for (int d = threadIdx.x; d < rank; d += blockDim.x)
+    acc = fmaf(bf16_to_f32(low[size_t(r) * rank + d]), bf16_to_f32(w[dim + d]), acc);
+  acc = warp_sum(acc);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  if (lane == 0) red[warp] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float v = bf16_to_f32(*bias);
+    for (int i = 0; i < 8; ++i) v += red[i];
+    conf[r] = sigmoidf(v);
+  }
 }
 
 // Slice s of row r: its max, the max's first index and sum(exp(x - max)) -> ws[(r * S + s) * 3 ..].
@@ -1525,6 +1560,33 @@ __global__ void dequant_fp8_kernel(const uint8_t* w, const bf16* s, bf16* out, i
   }
 }
 
+// One block (128 rows x 128 columns) per workgroup: the release's blockwise fp8 quantization of bf16 weights.
+__global__ __launch_bounds__(256) void bf16_block_fp8_kernel(const bf16* w, uint8_t* q, bf16* s, int K) {
+  __shared__ float red[8];
+  const int r0 = blockIdx.x * 128, c0 = blockIdx.y * 128, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  float amax = 0.0f;
+  for (int i = tid; i < 128 * 128; i += 256) {
+    const float v = bf16_to_f32(w[size_t(r0 + i / 128) * K + c0 + i % 128]);
+    amax = fmaxf(amax, fabsf(v));
+  }
+  amax = warp_max(amax);
+  if (lane == 0) red[warp] = amax;
+  __syncthreads();
+  if (tid == 0) {
+    float m = 0.0f;
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, red[i]);
+    s[size_t(blockIdx.x) * (K / 128) + blockIdx.y] = f32_to_bf16(round_bf16(m / 448.0f));
+    red[0] = round_bf16(m / 448.0f);
+  }
+  __syncthreads();
+  const float scale = red[0];
+  for (int i = tid; i < 128 * 128; i += 256) {
+    const size_t at = size_t(r0 + i / 128) * K + c0 + i % 128;
+    const float v = bf16_to_f32(w[at]);
+    q[at] = scale > 0.0f ? f32_to_e4m3(fminf(fmaxf(v / scale, -448.0f), 448.0f)) : 0;
+  }
+}
+
 int grid1d(size_t n) { return int(std::min<size_t>((n + 255) / 256, 8192)); }
 
 }  // namespace
@@ -1731,16 +1793,16 @@ void hy4_tail_restore(bf16* tail, const bf16* bak, const bf16* vk, int s0, int f
 }
 
 void hy4_dfly_save_sel(const int32_t* sel, int w, const int32_t* pos, int t0, int n, int32_t* dst, int32_t* counts,
-                       int groups, hipStream_t st) {
+                       int groups, int ring, hipStream_t st) {
   if (n <= 0) return;
-  dfly_save_sel_kernel<<<n, 256, 0, st>>>(sel, w, pos, t0, n, dst, counts, groups);
+  dfly_save_sel_kernel<<<n, 256, 0, st>>>(sel, w, pos, t0, n, dst, counts, groups, ring);
   UH_CHECK_LAUNCH();
 }
 
 void hy4_dfly_lists(const int32_t* const* hist, const int32_t* const* hcount, const int32_t* anchor, int32_t* lists,
-                    int32_t* counts, int R, int w, hipStream_t st) {
+                    int32_t* counts, int R, int rows, int ring, int w, hipStream_t st) {
   if (R <= 0) return;
-  dfly_lists_kernel<<<R * 6, 256, 0, st>>>(hist, hcount, anchor, lists, counts, w);
+  dfly_lists_kernel<<<size_t(R) * rows, 256, 0, st>>>(hist, hcount, anchor, lists, counts, rows, ring, w);
   UH_CHECK_LAUNCH();
 }
 
@@ -1763,6 +1825,25 @@ void hy4_draft_pick(const float* base, const float* lse, const int32_t* cand, in
   auto* scores = reinterpret_cast<float*>(count + ws_rows);
   draft_pick_kernel<<<dim3(unsigned((K + 7) / 8), unsigned(R)), 256, 0, st>>>(base, lse, cand, K, head, delta, V, D,
                                                                                tok, conf, scores, count);
+  UH_CHECK_LAUNCH();
+}
+
+void hy4_scale_bf16(const bf16* x, const bf16* scale, bf16* out, int rows, int dim, hipStream_t st) {
+  if (rows <= 0) return;
+  scale_bf16_kernel<<<grid1d(size_t(rows) * dim), 256, 0, st>>>(x, scale, out, rows, dim);
+  UH_CHECK_LAUNCH();
+}
+
+void hy4_f32_add(const float* in, const float* add, float* out, size_t n, hipStream_t st) {
+  if (!n) return;
+  f32_add_kernel<<<grid1d(n), 256, 0, st>>>(in, add, out, n);
+  UH_CHECK_LAUNCH();
+}
+
+void hy4_dfly_conf(const bf16* hidden, const bf16* low, const bf16* w, const bf16* bias, float* conf, int rows,
+                   int dim, int rank, hipStream_t st) {
+  if (rows <= 0) return;
+  dfly_conf_kernel<<<rows, 256, 0, st>>>(hidden, low, w, bias, conf, dim, rank);
   UH_CHECK_LAUNCH();
 }
 
@@ -2001,6 +2082,13 @@ void hy4_dense_tiles(MoeTile* tiles, int rows, int tile_rows, hipStream_t st) {
 
 void hy4_dequant_fp8(const uint8_t* w, const bf16* s, bf16* out, int N, int K, hipStream_t st) {
   dequant_fp8_kernel<<<grid1d(size_t(N) * K), 256, 0, st>>>(w, s, out, N, K);
+  UH_CHECK_LAUNCH();
+}
+
+void hy4_bf16_block_fp8(const bf16* w, uint8_t* q, bf16* s, int N, int K, hipStream_t st) {
+  if (N % 128 || K % 128) throw std::runtime_error("hy4_bf16_block_fp8: N, K % 128");
+  if (N <= 0 || K <= 0) return;
+  bf16_block_fp8_kernel<<<dim3(unsigned(N / 128), unsigned(K / 128)), 256, 0, st>>>(w, q, s, K);
   UH_CHECK_LAUNCH();
 }
 

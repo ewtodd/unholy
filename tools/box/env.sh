@@ -6,22 +6,22 @@
 : "${BOX_DATA:=/work/data}"              # inputs made once: token ids, oracle, request sets, baselines
 : "${BOX_RUNS:=/work/runs}"              # one directory per run: <date>-<label>
 : "${REF_PY:=/work/env/py}"              # python with ROCm torch (tools/box/setup.sh makes it)
-# Hy4 flash (DESIGN.md, "Hy4 flash"): FP8 release (tencent/Hy4-flash-FP8 @ bd0e136), its token ids, the oracle's venv
-: "${HY4_MODEL:=/scratch/models/hy4-flash-fp8}"
-: "${HY4_IDS:=$BOX_DATA/hy4/ids_code32768.bin}"
-: "${HY4_ORACLE:=$BOX_DATA/hy4/oracle/code1024}"
+# Hy4.1 flash (DESIGN.md, "Hy4.1 flash"): BF16 release, its token ids, the oracle's venv (Hy4 flash was retired)
+: "${HY4_MODEL:=/scratch/models/hy4.1-flash}"
+: "${HY4_IDS:=$BOX_DATA/hy4/ids_code32768.bin}"  # tokenizer.json is identical to Hy4 flash's
+: "${HY4_ORACLE:=$BOX_DATA/hy41/oracle/code1024}"
 : "${HY4_PY:=/work/env/hy4/bin/python}"
-: "${HY4_TRANSFORMERS:=ManaEstras/transformers/tar.gz/b865850d05326cf20e306b31f14b0027de802da3}"  # PR #50903 head
-# The scripts' model defaults: Hy4 flash, its token ids and its routing profile (ab.sh, curve.sh, serve.sh).
+: "${HY4_TRANSFORMERS:=ManaEstras/transformers/tar.gz/aac86b4686cb8d29465a21ff9fb40c3c08b82098}"  # PR #50903 head
+# The scripts' model defaults: Hy4.1 flash, its token ids and its routing profile (ab.sh, curve.sh, serve.sh).
 : "${MODEL:=$HY4_MODEL}"
 : "${IDS:=$HY4_IDS}"
 : "${PROFILE:=$BOX_TREE/data/expert_profile_hy4_mixed.txt}"
 : "${BUILD:=$BOX_TREE/build}"  # another tree's build: BUILD=/work/<tree>/build
 
 # The hy4 instance's flags (e-workstation /etc/nixos, without host / port / name / snapshot directory).
-SERVE_FLAGS=(--apu-experts-gguf /scratch/models/hy4-flash-angelslim/Hy4-flash-SPARK-4Bit.gguf --expert-cache 32
-             --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048
-             --prefix-snapshots 64 --spec-drafts 5)
+# Hy4.1 flash has no NVFP4 GGUF yet: fp8 experts on the cards and APU, DFly2.1 drafts.
+SERVE_FLAGS=(--kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048
+             --prefix-snapshots 64 --spec-drafts 7)
 
 # run_dir LABEL: a fresh directory for one run's outputs.
 run_dir() {

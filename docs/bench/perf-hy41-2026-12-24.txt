@@ -1,0 +1,56 @@
+Hy4.1 flash, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Model: /scratch/models/hy4.1-flash (BF16 release, experts quantized to e4m3 + bf16 128x128 at load),
+Engram pack /scratch/models/hy4.1-flash-engram, profile data/expert_profile_hy4_mixed.txt, experts fp8,
+no expert cache, 524288-token curve, chunk 4096, decode steps 8.
+
+Prefill and decode without the drafter (unholy-curve):
+card 0 (dev 0): layers 0-20  dense 7.11 GB  cache 3.84 GB  scratch 3.42 GB  hot experts 2489 (17.62 GB of 17.62 GB budget)
+card 1 (dev 1): layers 21-41  dense 6.91 GB  cache 3.84 GB  scratch 3.42 GB  hot experts 2517 (17.82 GB of 17.82 GB budget)
+apu (dev 2): cold experts 113.16 GB of 129.52 GB free; predicted routing on cards 56.6%
+loaded in 65.6 s; in-flight depth 2
+     depth   chunk_ms prefill_tok/s
+decode at depth 4104: median 40.9 ms/token (24.4 tok/s), min 40.0, max 43.8; submit 2.0 ms
+     32776       2394         1711
+decode at depth 32784: median 41.9 ms/token (23.8 tok/s), min 41.0, max 46.7; submit 2.1 ms
+     65552       3149         1301
+     98320       3302         1240
+    131088       2580         1588
+decode at depth 131096: median 43.4 ms/token (23.1 tok/s), min 42.2, max 46.3; submit 2.1 ms
+    163864       3334         1229
+    196632       3337         1227
+    229400       3451         1187
+    262168       3478         1178
+    294936       3502         1170
+    327704       3509         1167
+    360472       3552         1153
+    393240       3569         1148
+    426008       3592         1140
+    458776       3560         1151
+    491544       3517         1165
+    524288       2968         1372
+decode at depth 524296: median 47.7 ms/token (21.0 tok/s), min 43.9, max 52.0; submit 1.9 ms
+prefill 524264 tokens in 444.0 s: 1181 tok/s average (wall 445.4 s incl. decode probes)
+
+Served with DFly2.1 (--spec-drafts 7, fp8 experts, 1M-token pool, 8 slots, no NVFP4, no expert cache):
+decode (temperature 0, 600 completion tokens unless stopped):
+prompt 45, completion 600 | decode 30.2 tok/s | drafts 343/534 accepted (64.2%), 2.43 tok/step
+prompt 44, completion 600 | decode 30.6 tok/s | drafts 336/740 accepted (45.4%), 2.32 tok/step
+prompt 66, completion 510 | decode 38.4 tok/s | drafts 379/786 accepted (48.2%), 3.89 tok/step
+prefill (unique text, one request at a time):
+prompt 4076, ttft 4.80 s | prefill 849.3 tok/s, decode 33.2 tok/s
+prompt 32091, ttft 33.57 s | prefill 955.9 tok/s, decode 40.1 tok/s
+prompt 145853, ttft 138.80 s | prefill 1050.8 tok/s, decode 29.5 tok/s
+2 concurrent requests, 256 completion tokens each, temperature 0: 35.4 tok/s aggregate.
+
+Accuracy, 2026-12-24 (transformers PR #50903 head aac86b4, layer-streamed, code1024 ids, 1032 positions):
+engine, fp8 experts quantized from the BF16 release, vs BF16 oracle: mean KL 4.70e-2, top-1 96.12%;
+vs an oracle with the same fp8 expert quantization: mean KL 1.57e-2, top-1 97.97%.
+engine --mxfp4 vs BF16 oracle: mean KL 2.65e-1, top-1 92.25% (speed option, not a quality replacement).
+
+MXFP4 experts (--mxfp4 1), 131k curve:
+card 0 hot experts 5458 (20.52 GB), card 1 5511 (20.72 GB), APU cold 37.69 GB; predicted routing on cards 82.8%
+loaded 68.0 s; prefill 2033 tok/s at 33k, 2004 at 65k, 1973 at 98k, 1961 at 131k (1834 tok/s average);
+decode 26.7 / 26.3 / 26.1 tok/s at 4k / 33k / 131k.
+Served --mxfp4 1 with DFly2.1 (7 drafts, temperature 0): decode 51.5, 41.1, 57.6 tok/s on code, prose, reasoning
+(66.8%, 45.6%, 50.1% drafts accepted, 2.82, 2.24, 3.67 tokens per step);
+two concurrent 256-token requests: 59.2 tok/s aggregate.
