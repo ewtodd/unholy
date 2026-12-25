@@ -1,0 +1,35 @@
+Hy4.1 flash indexer top-k and score tiling, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Change: kernels/hy4_topk (12-bit histogram, ordered compaction, bitonic sort) replaces glm_topk for the indexer's
+per-query selection; idx_scores_kernel stages a 64-key pooled tile once per block and loops over the pass's queries
+(grid.y chosen to keep ~256 blocks while staging less). Bit-identical picks and output: the new kernel reproduces
+glm_topk's order (value desc, lowest group asc, -1 padded) and the A/B logits match exactly.
+
+unholy-hy4-topk-test (64 rows, k = 511, ties=0/1, own from 13 to ld-1; all cases 0 of 32704 entries differ):
+  ld       glm_topk    hy4_topk    speedup
+  16384    0.142 ms    0.058 ms    2.43x
+  32768    0.227 ms    0.073 ms    3.10x
+  65536    0.416 ms    0.112 ms    3.71x
+  131072   0.757 ms    0.186 ms    4.08x
+  524288   2.864 ms    0.887 ms    3.23x
+
+unholy-curve A/B, Hy4.1 flash, profile data/expert_profile_hy4_mixed.txt, fp8 experts, chunk 4096:
+Base = 8a22c978; new = same tree plus this change. Logs: /work/runs/2026-12-24-hy41-indexer-ab (262k, with --out)
+and /work/runs/2026-12-24-hy41-indexer-ab-524k.
+
+ctx 262144, probes 32768,131072,262144, decode-steps 8:
+  base 262128 tokens in 211.5 s (1239 tok/s); new 211.3 s (1241 tok/s).
+  final chunk 262144: 2701 -> 2584 ms (-117 ms, -4.3%).
+  decode logits, 24 rows (3 probes x 8 steps): max |diff| 0, mean KL 0, top-1 same 1.0000.
+
+ctx 524288, probes 4096,32768,131072,524288, decode-steps 8:
+  base 524264 tokens in 443.8 s (1181 tok/s; wall 445.2 s).
+  new  524264 tokens in 436.8 s (1200 tok/s; wall 438.2 s). +19 tok/s (+1.6%), 7.0 s less.
+  deep chunks (base -> new, ms):
+    360472  3552 -> 3449  (-103, -2.9%)
+    393240  3568 -> 3418  (-150, -4.2%)
+    426008  3590 -> 3395  (-195, -5.4%)
+    458776  3564 -> 3416  (-148, -4.2%)
+    491544  3500 -> 3408  (-92,  -2.6%)
+    524288  2972 -> 2696  (-276, -9.3%)
+  decode unchanged within noise (4k 24.7/24.7, 32k 23.8/24.0, 131k 23.0/23.4, 524k 21.0/21.5 tok/s);
+  same placement on both builds (2489 + 2517 hot experts, 56.6% predicted routing on the cards).

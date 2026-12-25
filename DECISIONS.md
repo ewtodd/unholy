@@ -2149,3 +2149,33 @@ prefill 1362 / 872 / 637 tok/s (first token after 8.5 / 12.7 / 20.1 s). A's long
 (~2.8 s at that depth); the share goes between steps. Hy4 gets the same default: checked on the CPU only so far (the
 cards were radiance's).
 
+
+## 2026-12-24 — Hy4.1 indexer top-k at memory speed (prefill at depth +1.6%)
+
+The indexer's per-query top-511 over the pooled groups read each score row four times through glm_topk's segment
+radix (four 8-bit passes with shared atomics, then a merge) and idx_scores_kernel staged the same 64-key pooled tile
+for every 8 queries. Both were depth-dependent and grew linearly with the context.
+
+Now `hy4_topk` (kernels/hy4.hip) does what NemoChonk's topk_kernel does: one 12-bit histogram pass over the row's
+valid scores [0, pos/4), an ordered compaction of the keys above the k-th's bin, two 10-bit radix passes over the
+bin (LDS candidates when they fit, re-reading the row otherwise), then a bitonic sort of the <= k picks. It
+reproduces glm_topk's order (value descending, lowest group on ties, -1 padded) exactly. idx_scores_kernel keeps one
+block per 64-key tile and loops over the queries, with gridDim.y = min(cdiv(n,8), max(1, cdiv(256, tiles))) so
+shallow chunks still have enough blocks to fill the cards.
+
+Checked: unholy-hy4-topk-test (new; tools/kernel_test/hy4_topk.hip) against glm_topk at ld 16384..524288, ties and
+not, own from 13 to ld-1: 0 of 32704 entries differ in every case; 2.43x (16k), 3.71x (65k), 4.08x (131k), 3.23x
+(524k) faster (0.142 -> 0.058, 0.416 -> 0.112, 0.757 -> 0.186, 2.864 -> 0.887 ms per 64-row call). The first GPU run
+caught a bug in the fallback for a bin larger than the LDS cap (it compared key >> 20 against the 22-bit threshold);
+fixed. A CPU emulation of the kernel then matched the reference over signed, tied and zero rows.
+
+Prefill A/B on son-of-anton (unholy-curve, Hy4.1 flash, fp8 experts, chunk 4096, base 8a22c978 against the same
+tree plus this change; docs/bench/perf-hy41-indexer-2026-12-24.txt):
+- 262k: 211.5 -> 211.3 s; the final chunk 2701 -> 2584 ms; decode logits at 32k/131k/262k (24 rows) max |diff| 0
+  (identical, not just KL-equal).
+- 524k: 443.8 -> 436.8 s, 1181 -> 1200 tok/s (+1.6%); deep chunks 2.9-5.4% shorter (e.g. 426k: 3590 -> 3395 ms).
+  Decode unchanged within noise; placement identical.
+The per-chunk saving scales with depth as the top-k call does (about 0.3 ms at 65k, 0.57 ms at 131k per 64-row
+call, over 6 sparse layers x 64 blocks per card), so the depth gain is real but modest: the top-k was about
+290 ms of a 3.5 s deep chunk per card, not the whole of its 1.1 s depth growth. The rest is idx_scores compute and
+the attention/KV traffic; profile a deep chunk before the next prefill attempt.

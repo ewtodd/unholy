@@ -591,49 +591,322 @@ __global__ void idx_tail_kernel(const bf16* tk, bf16* tail, int s0, int end) {
   tail[(q % POOL) * ID + d] = tk[size_t(q - s0) * ID + d];
 }
 
-// A block of 8 waves covers 8 queries x 64 groups; wave w: query w, its 16 heads x 64 groups in four WMMA chains.
+// A block of 8 waves covers 64 pooled keys x queries of this pass: wave w computes t = blockIdx.y * 8 + w,
+// t + 8 * gridDim.y, ... (each query's 16 heads x 64 groups in four WMMA chains), staging sK once per block.
+// gridDim.y is set by hy4_idx_scores from the tile count, so shallow passes keep enough blocks to fill the card.
 __global__ __launch_bounds__(256) void idx_scores_kernel(const bf16* q, const bf16* hw, float wscale, Hy4Pooled pg,
                                                          const int32_t* pos, float* out, int ld, int n, int npool) {
 #if defined(UH_GFX12)
   __shared__ alignas(16) uint16_t sK[64][ID + 8];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-  const int p0 = blockIdx.x * 64, t = blockIdx.y * 8 + wave;
+  const int p0 = blockIdx.x * 64;
   for (int u = tid; u < 64 * (ID / 8); u += 256) {
     const int pp = u / (ID / 8), d0 = (u % (ID / 8)) * 8;
     uint4 v = {0, 0, 0, 0};
     if (p0 + pp < npool) v = *reinterpret_cast<const uint4*>(pool_row(pg, p0 + pp) + d0);
     *reinterpret_cast<uint4*>(&sK[pp][d0]) = v;
   }
-  const int tq = min(t, n - 1);
-  bf16x8_t qf[ID / 16];
-  float wh[8];
-  {
-    const bf16* qr = q + (size_t(tq) * kHy4IdxHeads + (lane & 15)) * ID + (lane >> 4) * 8;
-#pragma unroll
-    for (int ks = 0; ks < ID / 16; ++ks) qf[ks] = *reinterpret_cast<const bf16x8_t*>(qr + ks * 16);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) wh[e] = bf16_to_f32(hw[size_t(tq) * kHy4IdxHeads + (lane >> 4) * 8 + e]) * wscale;
-  }
   __syncthreads();
-  const int own = t < n ? pos[t] / POOL : 0;
+  for (int t = blockIdx.y * 8 + wave; t < n; t += 8 * gridDim.y) {
+    bf16x8_t qf[ID / 16];
+    float wh[8];
+    {
+      const bf16* qr = q + (size_t(t) * kHy4IdxHeads + (lane & 15)) * ID + (lane >> 4) * 8;
 #pragma unroll
-  for (int ct = 0; ct < 4; ++ct) {
-    float8_t s;
+      for (int ks = 0; ks < ID / 16; ++ks) qf[ks] = *reinterpret_cast<const bf16x8_t*>(qr + ks * 16);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) s[e] = 0.0f;
-#pragma unroll
-    for (int ks = 0; ks < ID / 16; ++ks) {
-      const bf16x8_t kf = *reinterpret_cast<const bf16x8_t*>(&sK[ct * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
-      s = UH_WMMA(qf[ks], kf, s);
+      for (int e = 0; e < 8; ++e) wh[e] = bf16_to_f32(hw[size_t(t) * kHy4IdxHeads + (lane >> 4) * 8 + e]) * wscale;
     }
-    float v = 0.0f;
+    const int own = pos[t] / POOL;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) v = fmaf(wh[e], fmaxf(s[e], 0.0f), v);
-    v += __shfl_xor(v, 16, 32);
-    const int p = p0 + ct * 16 + (lane & 15);
-    if (t < n && lane < 16 && p < npool) out[size_t(t) * ld + p] = p < own ? v : -INFINITY;
+    for (int ct = 0; ct < 4; ++ct) {
+      float8_t s;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) s[e] = 0.0f;
+#pragma unroll
+      for (int ks = 0; ks < ID / 16; ++ks) {
+        const bf16x8_t kf = *reinterpret_cast<const bf16x8_t*>(&sK[ct * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+        s = UH_WMMA(qf[ks], kf, s);
+      }
+      float v = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) v = fmaf(wh[e], fmaxf(s[e], 0.0f), v);
+      v += __shfl_xor(v, 16, 32);
+      const int p = p0 + ct * 16 + (lane & 15);
+      if (lane < 16 && p < npool) out[size_t(t) * ld + p] = p < own ? v : -INFINITY;
+    }
   }
 #endif
+}
+
+// Order-preserving map of fp32 -> uint32 (larger float -> larger key); -inf maps above 0, the invalid key.
+__device__ __forceinline__ uint32_t sort_key(float f) {
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exclusive scan of v over the block's threads in thread order; total: the sum over the block.
+template <int NT>
+__device__ __forceinline__ uint32_t block_exclusive_scan(uint32_t v, uint32_t* wsum, uint32_t& total) {
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  uint32_t incl = v;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const uint32_t o = __shfl_up(incl, off);
+    if (lane >= off) incl += o;
+  }
+  if (lane == 31) wsum[wave] = incl;
+  __syncthreads();
+  uint32_t before = 0;
+  total = 0;
+#pragma unroll
+  for (int w = 0; w < NT / 32; ++w) {
+    const uint32_t s = wsum[w];
+    if (w < wave) before += s;
+    total += s;
+  }
+  __syncthreads();
+  return before + incl - v;
+}
+
+// The bin holding the need-th largest count of hist [NB] counted from the top.
+template <int NT, int NB>
+__device__ __forceinline__ void select_bin(const uint32_t* hist, uint32_t need, uint32_t* wsum, uint32_t* out,
+                                           uint32_t& bin, uint32_t& above) {
+  constexpr int PER = NB / NT;
+  const int hi = NB - int(threadIdx.x) * PER;
+  uint32_t s = 0;
+#pragma unroll
+  for (int j = 1; j <= PER; ++j) s += hist[hi - j];
+  uint32_t total;
+  const uint32_t before = block_exclusive_scan<NT>(s, wsum, total);
+  if (before < need && before + s >= need) {
+    uint32_t cum = before;
+    for (int j = 1; j <= PER; ++j) {
+      const uint32_t h = hist[hi - j];
+      if (cum + h >= need) {
+        out[0] = uint32_t(hi - j);
+        out[1] = cum;
+        break;
+      }
+      cum += h;
+    }
+  }
+  __syncthreads();
+  bin = out[0];
+  above = out[1];
+  __syncthreads();
+}
+
+// Bitonic sort of (keys, pos) [size] by key descending, ties by lowest position (glm_topk's order).
+template <int NT>
+__device__ __forceinline__ void hy4_sort_picks(uint32_t* sel_keys, int32_t* sel_pos, int size, int tid) {
+  for (int len = 2; len <= size; len <<= 1)
+    for (int stride = len >> 1; stride > 0; stride >>= 1) {
+      for (int i = tid; i < size; i += NT) {
+        const int j = i ^ stride;
+        if (j > i) {
+          const bool desc = (i & len) == 0;
+          const bool i_first = sel_keys[i] > sel_keys[j] || (sel_keys[i] == sel_keys[j] && sel_pos[i] < sel_pos[j]);
+          if (desc ? !i_first : i_first) {
+            const uint32_t tk = sel_keys[i];
+            sel_keys[i] = sel_keys[j];
+            sel_keys[j] = tk;
+            const int32_t tp = sel_pos[i];
+            sel_pos[i] = sel_pos[j];
+            sel_pos[j] = tp;
+          }
+        }
+      }
+      __syncthreads();
+    }
+}
+
+// Top k (<= 1024) pooled groups per query, bit-identical to glm_topk: descending by score, ties by lowest index,
+// -1 padded. One block of 256 threads per row, two passes at memory speed over the row's valid scores [0, pos/POOL)
+// with a 12-bit histogram + ordered compaction, then a bitonic sort of the <= k picks.
+constexpr int kHy4TopkThreads = 256, kHy4TopkPerThread = 16, kHy4TopkCap = 1024;
+
+__global__ __launch_bounds__(kHy4TopkThreads) void hy4_topk_kernel(const float* scores, int ld, const int32_t* pos,
+                                                                   int k, int32_t* idx) {
+  constexpr int NT = kHy4TopkThreads, V = kHy4TopkPerThread, TILE = NT * V, CAP = kHy4TopkCap;
+  __shared__ union {
+    uint32_t hist[4096];
+    struct {
+      uint32_t key[CAP];
+      int32_t at[CAP];
+    } cand;
+  } sm;
+  __shared__ uint32_t rh[1024], wsum[NT / 32], sel[2];
+  __shared__ uint32_t sel_keys[1024];
+  __shared__ int32_t sel_pos[1024];
+  const int t = blockIdx.x, own = pos[t] / POOL, n = own, tid = threadIdx.x;
+  int32_t* out = idx + size_t(t) * k;
+  int size = 1;
+  while (size < k) size <<= 1;
+  if (n <= k) {  // every valid group selected, still in glm_topk's order
+    const float* row = scores + size_t(t) * ld;
+    for (int i = tid; i < size; i += NT) {
+      sel_keys[i] = i < n ? sort_key(row[i]) : 0u;
+      sel_pos[i] = i < n ? i : 0x7fffffff;
+    }
+    __syncthreads();
+    hy4_sort_picks<NT>(sel_keys, sel_pos, size, tid);
+    for (int i = tid; i < k; i += NT) out[i] = i < n ? sel_pos[i] : -1;
+    return;
+  }
+  const float* row = scores + size_t(t) * ld;
+  const bool aligned = (ld & 3) == 0;
+  // 16 scores per thread of the tile at e0; keys of invalid positions 0 (never counted, never picked).
+  const auto load = [&](int e0, uint32_t (&key)[V]) {
+    const int e = e0 + tid * V;
+#pragma unroll
+    for (int u = 0; u < V / 4; ++u) {
+      uint32_t k4[4];
+      if (aligned) {
+        float4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (e + 4 * u < n) v = *reinterpret_cast<const float4*>(row + e + 4 * u);
+        k4[0] = sort_key(v.x), k4[1] = sort_key(v.y), k4[2] = sort_key(v.z), k4[3] = sort_key(v.w);
+      } else {
+        for (int j = 0; j < 4; ++j)
+          k4[j] = e + 4 * u + j < n ? sort_key(row[e + 4 * u + j]) : 0u;
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) key[4 * u + j] = e + 4 * u + j < n ? k4[j] : 0u;
+    }
+  };
+  for (int i = tid; i < 4096; i += NT) sm.hist[i] = 0;
+  __syncthreads();
+  for (int e0 = 0; e0 < n; e0 += TILE) {  // pass 1
+    uint32_t key[V];
+    load(e0, key);
+#pragma unroll
+    for (int j = 0; j < V; ++j)
+      if (key[j]) atomicAdd(&sm.hist[key[j] >> 20], 1u);
+  }
+  __syncthreads();
+  uint32_t b, above;
+  select_bin<NT, 4096>(sm.hist, uint32_t(k), wsum, sel, b, above);
+  const uint32_t in_bin = sm.hist[b];
+  __syncthreads();  // hist read: its space becomes the candidates'
+  const bool fits = in_bin <= uint32_t(CAP);
+  // pass 2: above the bin -> sel [0, above) in index order; the bin -> the candidates in index order
+  uint32_t base_a = 0, base_c = 0;
+  for (int e0 = 0; e0 < n; e0 += TILE) {
+    uint32_t key[V];
+    load(e0, key);
+    uint32_t na = 0, nc = 0;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      const uint32_t d = key[j] >> 20;
+      na += key[j] && d > b;
+      nc += key[j] && d == b;
+    }
+    uint32_t total;
+    const uint32_t ex = block_exclusive_scan<NT>(na | (nc << 16), wsum, total);
+    uint32_t oa = base_a + (ex & 0xffffu), oc = base_c + (ex >> 16);
+    const int e = e0 + tid * V;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      if (!key[j]) continue;
+      const uint32_t d = key[j] >> 20;
+      if (d > b) sel_keys[oa++] = key[j], sel_pos[oa - 1] = e + j;
+      else if (d == b) {
+        if (fits) sm.cand.key[oc] = key[j], sm.cand.at[oc] = e + j;
+        ++oc;
+      }
+    }
+    base_a += total & 0xffffu;
+    base_c += total >> 16;
+  }
+  __syncthreads();
+  // the k-th within the bin: bits 19..10, then 9..0
+  const uint32_t need = uint32_t(k) - above;
+  uint32_t d1, above1, d2, above2;
+  for (int i = tid; i < 1024; i += NT) rh[i] = 0;
+  __syncthreads();
+  if (fits) {
+    for (uint32_t i = tid; i < in_bin; i += NT) atomicAdd(&rh[(sm.cand.key[i] >> 10) & 1023u], 1u);
+  } else {
+    for (int e0 = 0; e0 < n; e0 += TILE) {
+      uint32_t key[V];
+      load(e0, key);
+#pragma unroll
+      for (int j = 0; j < V; ++j)
+        if (key[j] && (key[j] >> 20) == b) atomicAdd(&rh[(key[j] >> 10) & 1023u], 1u);
+    }
+  }
+  __syncthreads();
+  select_bin<NT, 1024>(rh, need, wsum, sel, d1, above1);
+  for (int i = tid; i < 1024; i += NT) rh[i] = 0;
+  __syncthreads();
+  const uint32_t hi22 = (b << 10) | d1;
+  if (fits) {
+    for (uint32_t i = tid; i < in_bin; i += NT)
+      if ((sm.cand.key[i] >> 10) == hi22) atomicAdd(&rh[sm.cand.key[i] & 1023u], 1u);
+  } else {
+    for (int e0 = 0; e0 < n; e0 += TILE) {
+      uint32_t key[V];
+      load(e0, key);
+#pragma unroll
+      for (int j = 0; j < V; ++j)
+        if (key[j] && (key[j] >> 10) == hi22) atomicAdd(&rh[key[j] & 1023u], 1u);
+    }
+  }
+  __syncthreads();
+  select_bin<NT, 1024>(rh, need - above1, wsum, sel, d2, above2);
+  const uint32_t kth = (hi22 << 10) | d2, ties = need - above1 - above2;
+  uint32_t base_o = above, base_t = 0;
+  const auto emit = [&](const uint32_t (&key)[V], const int32_t (&at)[V]) {
+    uint32_t ng = 0, ne = 0;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      ng += key[j] > kth && (key[j] >> 20) == b;
+      ne += key[j] == kth;
+    }
+    uint32_t total;
+    const uint32_t ex = block_exclusive_scan<NT>(ng | (ne << 16), wsum, total);
+    const uint32_t tie_before = base_t + (ex >> 16);
+    uint32_t o = base_o + (ex & 0xffffu) + min(ex >> 16, ties > base_t ? ties - base_t : 0u), r = tie_before;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      if (key[j] > kth && (key[j] >> 20) == b) sel_keys[o++] = key[j], sel_pos[o - 1] = at[j];
+      else if (key[j] == kth) {
+        if (r < ties) sel_keys[o++] = key[j], sel_pos[o - 1] = at[j];
+        ++r;
+      }
+    }
+    const uint32_t te = total >> 16;
+    base_o += (total & 0xffffu) + min(te, ties > base_t ? ties - base_t : 0u);
+    base_t += te;
+  };
+  if (fits) {
+    for (uint32_t c0 = 0; c0 < in_bin; c0 += TILE) {
+      uint32_t key[V];
+      int32_t at[V];
+#pragma unroll
+      for (int j = 0; j < V; ++j) {
+        const uint32_t i = c0 + uint32_t(tid * V + j);
+        key[j] = i < in_bin ? sm.cand.key[i] : 0u;
+        at[j] = i < in_bin ? sm.cand.at[i] : 0;
+      }
+      emit(key, at);
+    }
+  } else {
+    for (int e0 = 0; e0 < n && base_o < uint32_t(k); e0 += TILE) {
+      uint32_t key[V];
+      int32_t at[V];
+      load(e0, key);
+#pragma unroll
+      for (int j = 0; j < V; ++j) at[j] = e0 + tid * V + j;
+      emit(key, at);
+    }
+  }
+  for (int i = tid; i < size; i += NT)
+    if (i >= k) sel_keys[i] = 0, sel_pos[i] = 0x7fffffff;
+  __syncthreads();
+  hy4_sort_picks<NT>(sel_keys, sel_pos, size, tid);
+  for (int i = tid; i < k; i += NT) out[i] = sel_pos[i];
 }
 
 __global__ void idx_expand_kernel(const int32_t* groups, const int32_t* pos, int32_t* idx, int n, int k) {
@@ -1721,8 +1994,17 @@ void hy4_idx_pool(const bf16* tk, bf16* tail, const float* wv, const float* wg, 
 void hy4_idx_scores(const bf16* q, const bf16* hw, float wscale, Hy4Pooled pg, const int32_t* pos, float* out, int ld,
                     int n, int npool, hipStream_t st) {
   if (n <= 0 || npool <= 0) return;
-  idx_scores_kernel<<<dim3(cdiv(size_t(npool), 64), cdiv(size_t(n), 8)), 256, 0, st>>>(q, hw, wscale, pg, pos, out,
-                                                                                      ld, n, npool);
+  const int tiles = cdiv(size_t(npool), 64);
+  // Each query block stages sK again: keep ~256 blocks to fill the cards, up to one block per 8 queries.
+  const int yblocks = std::min(cdiv(size_t(n), 8), std::max(1, (256 + tiles - 1) / tiles));
+  idx_scores_kernel<<<dim3(tiles, yblocks), 256, 0, st>>>(q, hw, wscale, pg, pos, out, ld, n, npool);
+  UH_CHECK_LAUNCH();
+}
+
+void hy4_topk(const float* scores, int ld, const int32_t* pos, int k, int32_t* idx, int n, hipStream_t st) {
+  if (n <= 0) return;
+  if (k <= 0 || k > 1024) throw std::runtime_error("hy4_topk: k in 1..1024");
+  hy4_topk_kernel<<<n, kHy4TopkThreads, 0, st>>>(scores, ld, pos, k, idx);
   UH_CHECK_LAUNCH();
 }
 

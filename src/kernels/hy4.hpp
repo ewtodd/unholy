@@ -133,6 +133,10 @@ void hy4_idx_pool(const bf16* tk, bf16* tail, const float* wv, const float* wg, 
 // (roped), hw bf16 [n][16]; out f32 [n][ld]. gfx12 (WMMA).
 void hy4_idx_scores(const bf16* q, const bf16* hw, float wscale, Hy4Pooled pg, const int32_t* pos, float* out, int ld,
                     int n, int npool, hipStream_t st);
+// Top k (<= 1024) of each row's valid scores [0, pos / 4), descending by score, ties by lowest group, -1 padded.
+// Bit-identical to glm_topk (scores, ld, n, ld, k, ...), reading each score row twice at memory speed instead of four
+// radix passes over segments.
+void hy4_topk(const float* scores, int ld, const int32_t* pos, int k, int32_t* idx, int n, hipStream_t st);
 // Selected groups [n][k] (top-k output, -1 padded) -> token positions idx [n][k * 4 + 4]: each valid group's 4 tokens
 // (groups < pos / 4 only), then the query's own group [pos - pos % 4, pos], then -1.
 void hy4_idx_expand(const int32_t* groups, const int32_t* pos, int32_t* idx, int n, int k, hipStream_t st);

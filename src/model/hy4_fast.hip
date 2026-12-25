@@ -219,7 +219,7 @@ void attention(const Hy4Config& c, const Hy4LayerWeights& w, Hy4Cache& cache, co
         const int m = std::min(kHy4IdxBlock, ch.n - q0), t = ch.t0 + q0;
         k::hy4_idx_scores(iq + size_t(t) * IH * ID, iw + size_t(t) * IH, wscale, pg, b.pos + t, isc, npool, m, npool,
                           st);
-        k::glm_topk(isc, npool, m, npool, kg, groups + size_t(t) * kg, s.get(kBufITopk), st);
+        k::hy4_topk(isc, npool, b.pos + t, kg, groups + size_t(t) * kg, m, st);
       }
       k::hy4_idx_expand(groups + size_t(ch.t0) * kg, b.pos + ch.t0, sel + size_t(ch.t0) * width, ch.n, kg, st);
       save(sel);

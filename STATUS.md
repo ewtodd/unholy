@@ -21,10 +21,12 @@ Live state. Design and targets: `DESIGN.md`; history and evidence: `DECISIONS.md
   - Hy4.1 flash: `/scratch/models/hy4.1-flash` (BF16 release, 411 GB) and the packed Engram tables
     `/scratch/models/hy4.1-flash-engram` (61 GB).
   - NemoChonk Nano: `/scratch/models/nemochonk-nano-95b-a7b-preview` (Mistral's release, 63 GB).
-- Production instances of `services.unholy` (e-workstation `/etc/nixos`, the owner deploys): `hy4`
-  (served name `hy4-flash`, port 8270, its own llm-mode) and `nemochonk` (`nemochonk-nano`, port 8280,
-  `devices = "2"`), which runs beside Radiance's Qwen 4 on the cards in llm-mode `mistral`. Disk
-  snapshots go to `/work/unholy-snapshots`, on the SATA array.
+- Production instances of `services.unholy` are defined in `/etc/nixos/hosts/son-of-anton/configuration.nix`
+  on e-workstation (owner deploys to son-of-anton): `hy4.1` (served name `hy4.1-flash`, port 8270, its own
+  llm-mode `hy4.1`) and `nemochonk` (`nemochonk-nano`, port 8280, `devices = "2"`), which runs beside
+  Radiance's Qwen 4 on the cards in llm-mode `mistral`. Disk snapshots go to `/work/unholy-snapshots`,
+  on the SATA array. As of 2026-12-24 17:10 CST, son-of-anton is in llm-mode `hy4.1` and the `hy4.1`
+  instance is active (binary `8a22c978`); `nemochonk` is inactive in that mode.
 
 ## Build / run (on son-of-anton)
 
@@ -39,13 +41,13 @@ nix develop -c bash -c 'cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=$CMAKE
   -DCMAKE_PREFIX_PATH=$ROCM_PATH && ninja -C build'
 ```
 
-Production geometry, written with the CLI's own flag names:
+Production geometry, written with the CLI's own flag names (from `/etc/nixos/hosts/son-of-anton/configuration.nix`):
 
-- `hy4`: `--model /scratch/models/hy4-flash-fp8 --apu-experts-gguf
-  /scratch/models/hy4-flash-angelslim/Hy4-flash-SPARK-4Bit.gguf --expert-cache 32 --kv-tokens 1048576
-  --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048 --spec-drafts 5 --prefix-snapshots 64
-  --snapshot-dir /work/unholy-snapshots/hy4 --cache-gb 150 --cache-days 30
-  --routing-log /work/unholy-snapshots/hy4/routing-log.txt --port 8270`.
+- `hy4.1`: `--model /scratch/models/hy4.1-flash --apu-experts-gguf
+  /scratch/models/hy4.1-flash-angelslim/Hy4.1-flash-SPARK-4Bit.gguf --expert-cache 32 --kv-tokens 1048576
+  --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 2048 --spec-drafts 7 --prefix-snapshots 64
+  --snapshot-dir /work/unholy-snapshots/hy4.1 --cache-gb 150 --cache-days 30
+  --routing-log /work/unholy-snapshots/hy4.1/routing-log.txt --port 8270`.
 - `nemochonk` (`HIP_VISIBLE_DEVICES=2`): `--model /scratch/models/nemochonk-nano-95b-a7b-preview
   --kv-tokens 1048576 --max-model-len 1048576 --max-num-seqs 8 --max-batch-tokens 4096 --prefix-snapshots 32
   --spec-drafts 3 --snapshot-dir /work/unholy-snapshots/nemochonk --cache-gb 150 --cache-days 30 --port 8280`.
@@ -148,10 +150,25 @@ experts against the BF16 oracle mean KL 4.70e-2 / top-1 96.12%; against an oracl
 quantization 1.57e-2 / 97.97%. Hy4.1's transformers code differs from Hy4's in two ways the engine now follows:
 Engram embeddings always get the per-vector fp8 round trip, and RoPE cos/sin stay fp32.
 
+Deployed (2026-12-24 17:10 CST): `/etc/nixos` ba6fad31 (unholy `8a22c978`) is live on son-of-anton in llm-mode
+`hy4.1`. Startup with the routing log gives card 0 layers 0-20 (2138 hot experts, 15.36 GB), card 1 layers 21-41
+(1807, 13.02 GB), APU cold experts 83.58 GB, 49.7% of predicted routing on the cards; with vision loaded,
+card 1's dense weights are 9.42 GB and each card's cache is 7.73 GB (vs 6.91 / 3.84 in `unholy-curve`).
+In served traffic to 101k tokens (prefix hit 97-99%, store ~25.4 GB / 4934 pages / 394 snapshots) decode
+runs 51-58 tok/s with 65-70% of drafts accepted
+and 3.5-4.3 tokens per step, while the expert cache does 449-669 swaps/60 s and has 47.8-57.5% of the picks
+on the cards. `spec_min_conf` is the 0.4 cumulative confidence default (production passes no
+`--spec-min-conf`; `--apu-experts-gguf` leaves `experts_gguf` empty, so `tools/unholy/main.cpp:414` picks 0.4).
+
+Indexer top-k (2026-12-24, `docs/bench/perf-hy41-indexer-2026-12-24.txt`): `hy4_topk` replaces glm_topk for the
+pooled-group selection (12-bit histogram, ordered compaction, bitonic sort; 2.4-4.1x faster at 16k-524k, bit-exact
+in `unholy-hy4-topk-test`) and `idx_scores_kernel` stages a 64-key tile once per block. A/B against `8a22c978`:
+524k curve 443.8 -> 436.8 s (1181 -> 1200 tok/s, +1.6%), deep chunks 2.9-5.4% shorter, decode logits bit-identical
+at 32k/131k/262k. Not committed yet.
+
 Open items:
 
-- [ ] The `/etc/nixos` Hy4.1 changes are written but not deployed; the running `hy4` llm-mode still launches the
-      old deployed binary and retired Hy4 flash weights until e-workstation is switched.
+- [x] The `/etc/nixos` Hy4.1 changes are deployed; `hy4.1` llm-mode serves `hy4.1-flash` from binary `8a22c978`.
 - [ ] A published Hy4.1 FP8 checkpoint (standard block-FP8 experts, BF16 dense) has not been generated yet.
 
 ## NemoChonk Nano
@@ -172,3 +189,38 @@ encoder; KL at the oracle's noise floor for text and images.
 - [x] Decode: fp8 storage of the MXFP8 linears (2026-12-18): bit-identical, 54.2 -> 48.4 ms plain at 32k.
 - [ ] Prefill: the wide residual's write and read in one kernel, attention over the key union of neighbouring rows
       at long contexts; the indexer's histogram in its scoring kernel (one read of the scores less).
+
+## Improvement audit (2026-12-24)
+
+Code audit of both served models against the deployed config above. Gains are estimates from code and existing
+traces, not new measurements, except where a number is quoted from `docs/bench/` or `DECISIONS.md`.
+
+- **Hy4.1 prefill at depth (first target).** Done 2026-12-24: `hy4_topk` replaces `topk_seg_kernel` and
+  `idx_scores_kernel` now shares each 64-key pooled tile across the pass's queries. Measured: 524k curve +1.6%
+  overall, deep chunks 2.9-5.4% shorter, logits bit-identical (see the Hy4.1 section). The audit's estimate that
+  indexer scores + top-k were the whole ~1.1 s depth growth was too high: top-k was ~290 ms per 3.5 s deep chunk
+  per card, and idx_scores compute remains, so profile a deep chunk before the next attempt there. Next:
+  upgrade `fp8_grouped_kernel` (`src/kernels/hy4.hip`) to the `mx_moe.hip` tiling and fuse the gather / SwiGLU /
+  scale epilogues. Served-only prefill loses time to 262k sub-100 B Engram `pread`s per 2048-token step
+  (`src/model/hy4.hip:1077-1102`) competing with BF16 expert-cache fills on `/scratch`.
+- **Hy4.1 decode.** `draft()` (`src/engine/hy4_resident.hip:1320-1365`) puts the whole DFly2.1 compute behind the
+  `drafted_` event that gates card 1's next step (`:1294`) and blocks the host; splitting the shared-state
+  dependency from the drafter compute should hide 5-7 ms/step. Verify rows still scale APU bytes
+  (`DECISIONS.md:1958-1985`, 7.2 ms at 1 row vs 38.5 ms at 8); sweep `--spec-min-conf` above the current 0.4
+  or cap verify rows by APU load. `hy4_mla_attn` uses 16 splits for every `n<=8` chunk, which costs partial
+  traffic and 336 combine launches at 8 requests.
+- **Accuracy.** Load-time FP8 (`hy4_bf16_block_fp8`) is bit-exact to the oracle twin, so the remaining gap is
+  quantization and small arithmetic details. `--mxfp4` from the BF16 release double-quantizes and searches only
+  two exponents (`src/kernels/hy4.hip:1165`): a load-time-only fix, no runtime format change. `rope_parameters`
+  beyond `rope_theta` are ignored (`src/model/hy4.hip:80-86`), and the Engram lookup norm misses one bf16
+  rounding (`src/kernels/hy4.hip:661-683`). Finer card-expert quantization would improve accuracy but changes
+  bit-for-bit layouts, so it needs the owner's approval.
+- **NemoChonk.** Indexer scores re-read all keys per verify/draft row with no key sharing
+  (`src/kernels/nemochonk.hip:768-796`); MTP confidence is normalized over the 32k shortlist rather than the
+  full vocabulary (`src/engine/nemochonk_model.hip:950-959`), inflating acceptance thresholds; KV is stored as
+  fp8-rounded-in-bf16 (1024 B) where the kernel already supports true e4m3 (528 B), bit-identical.
+- **Correctness (shared engine).** Abort or early EOS/stop during a verify chunk leaves `s.computed` and
+  `valid_end` past `s.tokens` (`src/engine/engine.cpp:904-936`), so `hash_pages` (`:292-300`) and
+  `commit_snapshot` (`:1033-1035`) can read past the token vector and register/persist hashes for KV that
+  contains unaccepted drafts. Clamp both to `s.tokens.size()` and skip `commit_snapshot` unless
+  `valid_end == it.end`.
