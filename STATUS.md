@@ -179,6 +179,10 @@ Expert epilogues (2026-12-24, `docs/bench/perf-hy41-epilogue-2026-12-24.txt`): `
 `scale_rows`, `moe_sum` vectorized to 8 columns a thread and SwiGLU bounded to each side's own pair rows. 131k curve
 1804 -> 1859 tok/s (+3.0%, bit-identical); production flags 1921 -> 2020 tok/s (+5.1%).
 
+Attention transpose (2026-12-24, `docs/bench/perf-hy41-attn-transpose-2026-12-24.txt`): `mla_attn_kernel` stages
+sK then transposes to sVt with lanes across keys instead of the 32-way-conflicted per-thread scalar stores.
+131k curve 1861 -> 2072 tok/s (+11.3%, bit-identical).
+
 Open items:
 
 - [x] The `/etc/nixos` Hy4.1 changes are deployed; `hy4.1` llm-mode serves `hy4.1-flash` from binary `8a22c978`.

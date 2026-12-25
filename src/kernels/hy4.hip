@@ -367,13 +367,15 @@ __global__ __launch_bounds__(H * 4) void mla_attn_kernel(const bf16* __restrict_
       uint4 v = {0, 0, 0, 0};
       if (p >= 0) v = *reinterpret_cast<const uint4*>(key_row(keys, p) + d0);
       *reinterpret_cast<uint4*>(&sK[key][d0]) = v;
-      if (d0 < L) {
-        const uint16_t* hv = reinterpret_cast<const uint16_t*>(&v);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sVt[d0 + j][key] = hv[j];
-      }
     }
     __syncthreads();
+    // The latent dims transposed for P V, lanes across keys: the old per-thread sVt[d0 + j][key] writes (dims 8
+    // apart, row stride 24) put all 32 lanes of a warp in one LDS bank. Consecutive keys spread over banks; the
+    // post-score barrier orders these writes before P V reads sVt.
+    for (int u = tid; u < L * KB; u += NT) {
+      const int dim = u / KB, key = u % KB;
+      sVt[dim][key] = sK[key][dim];
+    }
     {
       float8_t s;
 #pragma unroll

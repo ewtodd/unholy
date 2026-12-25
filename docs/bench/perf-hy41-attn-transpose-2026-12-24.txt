@@ -1,0 +1,15 @@
+Hy4.1 sparse/window attention LDS transpose, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Change: mla_attn_kernel (kernels/hy4.hip) no longer transposes each key tile into sVt with per-thread scalar stores
+inside the staging loop: with sVt row stride 24 (16-byte aligned) and lanes stepping dims by 8, every warp's 32 lanes
+hit one LDS bank (32-way conflict, ~8k LDS cycles per 16-key tile). It now stages sK only and transposes sK -> sVt
+in a follow-up pass with lanes across keys (2-way conflicts; the post-score barrier orders it before P V). Same
+data, same WMMA order: bit-identical. A rocprofv3 trace of the 32k curve had mla_attn_kernel<32> at 302 ms and
+<64> at 225 ms per card per chunk (45 ms per sparse <32> call), the largest kernels on the cards after the GEMMs.
+
+A/B on unholy-curve: base = b3498c1, new = b3498c1 + this change. Logs in /work/runs/2026-12-24-hy41-attn-transpose-ab.
+fp8 experts, ctx 131072, chunk 4096, probes 32768,131072, decode 8:
+  base 131064 tokens in 70.4 s (1861 tok/s); new 63.2 s (2072 tok/s): +11.3%.
+  chunks (base -> new ms): 32768 1629->1420 (-12.8%), 65544 2127->1885 (-11.4%), 98312 2170->1943 (-10.5%),
+  131072 1739->1537 (-11.6%).  decode median 43.9/43.8 ms at 131k (noise).
+  ctx 32768 with --out: 17.1 -> 15.5 s (1911 -> 2117 tok/s); decode logits, 8 rows: max |diff| 0, KL 0, top-1
+  1.0000 (bit-identical).

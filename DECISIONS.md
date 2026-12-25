@@ -2251,3 +2251,22 @@ Checked (unholy-curve, base bc1dce7; docs/bench/perf-hy41-epilogue-2026-12-24.tx
 - fp8 experts at 131k, probes 32768/131072: 72.7 -> 70.5 s (1804 -> 1859 tok/s, +3.0%); chunks -2.7% to -3.4%.
   Decode logits (16 rows) max |diff| 0: bit-identical.
 - production flags (APU NVFP4 + cache 32 + routing log): 68.2 -> 64.9 s (1921 -> 2020 tok/s, +5.1%).
+
+## 2026-12-24 — Hy4.1 attention LDS transpose without the 32-way bank conflict (+11.3% prefill)
+
+The 32k curve trace after the epilogue changes had mla_attn_kernel<32> at 302 ms and <64> at 225 ms per card per
+chunk: the largest kernels on the cards. In the key staging loop every thread stored its uint4 key chunk into sK
+and then wrote the 8 bf16 values transposed into sVt[d0 + j][key] as scalar stores. With sVt [512][KB + 8] = stride
+24 uint16 (required for 16-byte row alignment on the WMMA fragment loads) and lanes stepping d0 by 8, the address
+stride between lanes is 8 * 24 * 2 = 384 bytes = 96 words = 0 mod 32: all 32 lanes of a warp hit one LDS bank on
+each of the 8 scalar stores (32-way conflict, ~8k LDS cycles per 16-key tile, matching the ~10.9k cycles/tile
+block time).
+
+mla_attn_kernel now stages sK only, then transposes sK -> sVt in a second pass with lanes across keys (dim = u / KB,
+key = u % KB; 16 keys spread over 8 banks, 2-way conflicts). The transpose runs before the score block; the existing
+post-score __syncthreads orders it before P V reads sVt (no extra barrier).
+
+Checked (unholy-curve, base b3498c1; docs/bench/perf-hy41-attn-transpose-2026-12-24.txt):
+- ctx 131072, fp8 experts: 70.4 -> 63.2 s (1861 -> 2072 tok/s, +11.3%); chunks -10.5% to -12.8%.
+- ctx 32768 with --out: 17.1 -> 15.5 s; decode logits (8 rows) max |diff| 0: bit-identical.
+  Decode timings unchanged within noise; the draft's MLA attention uses the same kernel and should gain too.
