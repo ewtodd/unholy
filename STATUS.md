@@ -175,6 +175,10 @@ Dense bf16 GEMM (2026-12-24, `docs/bench/perf-hy41-bf16-gemm-2026-12-24.txt`): 1
 slabs in `bf16_kernel` (the cards' dense projections, ~850 ms per card per 32k chunk in the trace). 131k curve
 1473 -> 1804 tok/s (+22.5%, bit-identical); production flags 1557 -> 1940 tok/s (+24.6%).
 
+Expert epilogues (2026-12-24, `docs/bench/perf-hy41-epilogue-2026-12-24.txt`): `swiglu_clamp`, `swiglu_clamp2`,
+`scale_rows`, `moe_sum` vectorized to 8 columns a thread and SwiGLU bounded to each side's own pair rows. 131k curve
+1804 -> 1859 tok/s (+3.0%, bit-identical); production flags 1921 -> 2020 tok/s (+5.1%).
+
 Open items:
 
 - [x] The `/etc/nixos` Hy4.1 changes are deployed; `hy4.1` llm-mode serves `hy4.1-flash` from binary `8a22c978`.

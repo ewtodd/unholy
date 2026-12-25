@@ -156,10 +156,10 @@ void hy4_engram_mix(const float* kv, const bf16* bias, const bf16* nk, const bf1
 // ---- MLP / MoE ----------------------------------------------------------------------------------------------------
 // h = bf16(bf16(silu(g)) * u) (the plain MLP: dense layer 0, the shared expert). g / u rows of width I (stride ld).
 void hy4_swiglu(const bf16* g, const bf16* u, int ld, bf16* h, int rows, int I, hipStream_t st);
-// The routed experts' gate: gu [rows][2 I] (gate, then up) -> h = bf16(bf16(silu(min(g, lim))) * clamp(u, +-lim)).
-// rows: *rows_dev when given, else rows.
+// The routed experts' gate: gu [rows][2 I] (gate, then up) -> h = bf16(bf16(silu(min(g, lim))) * clamp(u, +-lim)),
+// rows [*r0_dev, *r1_dev) or [0, rows).
 void hy4_swiglu_clamp(const bf16* gu, bf16* h, int rows, int I, float limit, hipStream_t st,
-                      const int* rows_dev = nullptr);
+                      const int* r0_dev = nullptr, const int* r1_dev = nullptr);
 // y[r] = bf16(y[r] * w[r]) (a routed pair's output times its routing weight), rows [*r0_dev, *r1_dev) or [0, rows).
 void hy4_scale_rows(bf16* y, const float* w, int rows, int dim, hipStream_t st, const int* r0_dev = nullptr,
                     const int* r1_dev = nullptr);
@@ -218,7 +218,8 @@ void hy4_fp8_grouped_gemm(const bf16* xa, int K, const MoeTile* tiles, int ntile
 void hy4_fp8_to_mxfp4(const uint8_t* w, const bf16* s, int kb, int row0, int N, int K, uint8_t* codes, uint8_t* scales,
                       hipStream_t st);
 // h = bf16(bf16(silu(min(g, lim))) * clamp(u, +-lim)) from separate gate / up rows [rows][I].
-void hy4_swiglu_clamp2(const bf16* g, const bf16* u, bf16* h, int rows, int I, float limit, hipStream_t st);
+void hy4_swiglu_clamp2(const bf16* g, const bf16* u, bf16* h, int rows, int I, float limit, hipStream_t st,
+                       const int* r0_dev = nullptr, const int* r1_dev = nullptr);
 
 // Per-head few-row bf16 GEMV (gfx12; false elsewhere, or when the shape doesn't fit, or UNHOLY_HY4_NO_HEADS_GEMV):
 // c[r][hd * c_head + n] = sum_k a[r][hd * a_head + k] . w[hd][n][k] for hd < heads, n < N (N % 32 == 0, K % 32 == 0),

@@ -1,0 +1,20 @@
+Hy4.1 vectorized / row-bounded expert epilogues, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Change: swiglu_clamp_kernel, swiglu_clamp2_kernel, scale_rows_kernel and moe_sum_kernel in kernels/hy4.hip process
+8 columns per thread with uint4 loads/stores instead of scalar bf16 elements (same per-element arithmetic and
+accumulation order), and the SwiGLU kernels take row bounds [*r0_dev, *r1_dev) so each side computes only its own
+pair rows (before, both cards and the APU ran SwiGLU over all P pair rows, 1.6x-2.6x the rows that have data; the
+row bounds were already passed to scale_rows). hy4_experts_dev passes the existing row0_dev/row1_dev to both SwiGLU
+calls. A 32k rocprofv3 trace had swiglu_clamp 227 ms + scale_rows 58 ms on the APU and swiglu 23/25 + scale 11/14 +
+moe_sum 124/127 ms per card.
+
+A/B on unholy-curve: base = bc1dce7, new = bc1dce7 + this change. Logs in /work/runs/2026-12-24-hy41-epilogue-ab
+(fp8 experts) and -prod-ab (production flags). 131k context, 4096-token chunks, probes 32768,131072, decode 8.
+fp8 experts (no GGUF):
+  base 131064 tokens in 72.7 s (1804 tok/s); new 70.5 s (1859 tok/s): +3.0%.
+  chunks (base -> new ms): 32768 1685->1637 (-2.8%), 65544 2195->2123 (-3.3%), 98312 2249->2173 (-3.4%),
+  131072 1788->1740 (-2.7%).  decode logits, 16 rows: max |diff| 0, KL 0, top-1 1.0000 (bit-identical).
+production flags (--apu-experts-gguf SPARK-4Bit --expert-cache 32 --routing-log):
+  base 131064 tokens in 68.2 s (1921 tok/s); new 64.9 s (2020 tok/s): +5.1%.
+  chunks: 32768 1663->1616 (-2.8%), 65544 2133->2031 (-4.8%), 98312 1896->1814 (-4.3%), 131072 1715->1668 (-2.7%).
+  (Expert-cache logits vary by placement between runs; bit-identity is from the no-cache fp8 run, which covers
+  clamp, clamp2, scale_rows and moe_sum in all 42 layers.)

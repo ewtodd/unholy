@@ -1018,43 +1018,86 @@ __global__ void swiglu_kernel(const bf16* g, const bf16* u, int ld, bf16* h, int
   }
 }
 
-__global__ void swiglu_clamp_kernel(const bf16* gu, bf16* h, int rows, int I, float lim, const int* rows_dev) {
-  const int nr = rows_dev ? *rows_dev : rows;
-  const size_t n = size_t(nr) * I;
+// Rows [r0, r1) in chunks of 8 columns (uint4 loads and stores; the same per-element arithmetic).
+__global__ void swiglu_clamp_kernel(const bf16* gu, bf16* h, int rows, int I, float lim, const int* r0_dev,
+                                    const int* r1_dev) {
+  const int r0 = r0_dev ? *r0_dev : 0, r1 = r1_dev ? *r1_dev : rows;
+  const int v = I / 8;
+  const size_t n = size_t(max(0, r1 - r0)) * v;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const size_t r = i / I, c = i % I;
-    const float g = fminf(bf16_to_f32(gu[r * 2 * I + c]), lim);
-    const float u = fminf(fmaxf(bf16_to_f32(gu[r * 2 * I + I + c]), -lim), lim);
-    h[i] = f32_to_bf16(round_bf16(siluf(g)) * u);
+    const size_t r = r0 + i / v;
+    const int c = int(i % v) * 8;
+    const uint4 gv = *reinterpret_cast<const uint4*>(gu + r * 2 * I + c);
+    const uint4 uv = *reinterpret_cast<const uint4*>(gu + r * 2 * I + I + c);
+    const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w}, uw[4] = {uv.x, uv.y, uv.z, uv.w};
+    uint32_t ow[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float g0 = fminf(bf16_to_f32(uint16_t(gw[q])), lim), g1 = fminf(bf16_to_f32(uint16_t(gw[q] >> 16)), lim);
+      const float u0 = fminf(fmaxf(bf16_to_f32(uint16_t(uw[q])), -lim), lim);
+      const float u1 = fminf(fmaxf(bf16_to_f32(uint16_t(uw[q] >> 16)), -lim), lim);
+      ow[q] = uint32_t(f32_to_bf16(round_bf16(siluf(g0)) * u0)) |
+              (uint32_t(f32_to_bf16(round_bf16(siluf(g1)) * u1)) << 16);
+    }
+    *reinterpret_cast<uint4*>(h + r * I + c) = uint4{ow[0], ow[1], ow[2], ow[3]};
   }
 }
 
 __global__ void scale_rows_kernel(bf16* y, const float* w, int rows, int dim, const int* r0_dev, const int* r1_dev) {
   const int r0 = r0_dev ? *r0_dev : 0, r1 = r1_dev ? *r1_dev : rows;
-  const size_t n = size_t(max(0, r1 - r0)) * dim;
+  const int v = dim / 8;
+  const size_t n = size_t(max(0, r1 - r0)) * v;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const size_t r = r0 + i / dim;
-    y[r * dim + i % dim] = f32_to_bf16(bf16_to_f32(y[r * dim + i % dim]) * w[r]);
+    const size_t r = r0 + i / v;
+    const size_t at = r * dim + size_t(i % v) * 8;
+    const float s = w[r];
+    const uint4 v4 = *reinterpret_cast<const uint4*>(y + at);
+    const uint32_t xw[4] = {v4.x, v4.y, v4.z, v4.w};
+    uint32_t ow[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      ow[q] = uint32_t(f32_to_bf16(bf16_to_f32(uint16_t(xw[q])) * s)) |
+              (uint32_t(f32_to_bf16(bf16_to_f32(uint16_t(xw[q] >> 16)) * s)) << 16);
+    *reinterpret_cast<uint4*>(y + at) = uint4{ow[0], ow[1], ow[2], ow[3]};
   }
 }
 
 __global__ void moe_sum_kernel(const bf16* pair_out, const int32_t* pidx, const int* remote0, const int32_t* tok2u,
                                const float* remote, bf16* out, int T, int K, int dim, const int32_t* row_expert,
                                const uint8_t* mine) {
-  const size_t n = size_t(T) * dim;
   const int r0 = remote0 ? *remote0 : 1 << 30;
+  const int v = dim / 8;
+  const size_t n = size_t(T) * v;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const size_t t = i / dim, d = i % dim;
-    float acc = 0.0f;
+    const size_t t = i / v;
+    const int c = int(i % v) * 8;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int j = 0; j < K; ++j) {
       const int p = pidx[t * K + j];
-      if (p < r0 && (!mine || mine[row_expert[p]])) acc += bf16_to_f32(pair_out[size_t(p) * dim + d]);
+      if (p < r0 && (!mine || mine[row_expert[p]])) {
+        const uint4 v4 = *reinterpret_cast<const uint4*>(pair_out + size_t(p) * dim + c);
+        const uint32_t pw[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          acc[2 * q] += bf16_to_f32(uint16_t(pw[q]));
+          acc[2 * q + 1] += bf16_to_f32(uint16_t(pw[q] >> 16));
+        }
+      }
     }
     if (remote && tok2u) {
       const int u = tok2u[t];
-      if (u >= 0) acc += remote[size_t(u) * dim + d];
+      if (u >= 0) {
+        const float* rr = remote + size_t(u) * dim + c;
+        const float4 a = *reinterpret_cast<const float4*>(rr), b = *reinterpret_cast<const float4*>(rr + 4);
+        acc[0] += a.x, acc[1] += a.y, acc[2] += a.z, acc[3] += a.w;
+        acc[4] += b.x, acc[5] += b.y, acc[6] += b.z, acc[7] += b.w;
+      }
     }
-    out[i] = f32_to_bf16(acc);
+    uint32_t ow[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      ow[q] = uint32_t(f32_to_bf16(acc[2 * q])) | (uint32_t(f32_to_bf16(acc[2 * q + 1])) << 16);
+    *reinterpret_cast<uint4*>(out + t * dim + c) = uint4{ow[0], ow[1], ow[2], ow[3]};
   }
 }
 
@@ -1505,12 +1548,28 @@ __global__ void fp8_to_mx_kernel(const uint8_t* w, const bf16* s, int kb, int ro
   }
 }
 
-__global__ void swiglu_clamp2_kernel(const bf16* g, const bf16* u, bf16* h, int rows, int I, float lim) {
-  const size_t n = size_t(rows) * I;
+__global__ void swiglu_clamp2_kernel(const bf16* g, const bf16* u, bf16* h, int rows, int I, float lim,
+                                     const int* r0_dev, const int* r1_dev) {
+  const int r0 = r0_dev ? *r0_dev : 0, r1 = r1_dev ? *r1_dev : rows;
+  const int v = I / 8;
+  const size_t n = size_t(max(0, r1 - r0)) * v;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const float gv = fminf(bf16_to_f32(g[i]), lim);
-    const float uv = fminf(fmaxf(bf16_to_f32(u[i]), -lim), lim);
-    h[i] = f32_to_bf16(round_bf16(siluf(gv)) * uv);
+    const size_t r = r0 + i / v;
+    const int c = int(i % v) * 8;
+    const size_t at = r * I + c;
+    const uint4 gv = *reinterpret_cast<const uint4*>(g + at);
+    const uint4 uv = *reinterpret_cast<const uint4*>(u + at);
+    const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w}, uw[4] = {uv.x, uv.y, uv.z, uv.w};
+    uint32_t ow[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float g0 = fminf(bf16_to_f32(uint16_t(gw[q])), lim), g1 = fminf(bf16_to_f32(uint16_t(gw[q] >> 16)), lim);
+      const float u0 = fminf(fmaxf(bf16_to_f32(uint16_t(uw[q])), -lim), lim);
+      const float u1 = fminf(fmaxf(bf16_to_f32(uint16_t(uw[q] >> 16)), -lim), lim);
+      ow[q] = uint32_t(f32_to_bf16(round_bf16(siluf(g0)) * u0)) |
+              (uint32_t(f32_to_bf16(round_bf16(siluf(g1)) * u1)) << 16);
+    }
+    *reinterpret_cast<uint4*>(h + at) = uint4{ow[0], ow[1], ow[2], ow[3]};
   }
 }
 
@@ -2078,15 +2137,18 @@ void hy4_swiglu(const bf16* g, const bf16* u, int ld, bf16* h, int rows, int I, 
   UH_CHECK_LAUNCH();
 }
 
-void hy4_swiglu_clamp(const bf16* gu, bf16* h, int rows, int I, float limit, hipStream_t st, const int* rows_dev) {
+void hy4_swiglu_clamp(const bf16* gu, bf16* h, int rows, int I, float limit, hipStream_t st, const int* r0_dev,
+                      const int* r1_dev) {
   if (rows <= 0) return;
-  swiglu_clamp_kernel<<<grid1d(size_t(rows) * I), 256, 0, st>>>(gu, h, rows, I, limit, rows_dev);
+  if (I % 8) throw std::runtime_error("hy4_swiglu_clamp: I % 8");
+  swiglu_clamp_kernel<<<grid1d(size_t(rows) * (I / 8)), 256, 0, st>>>(gu, h, rows, I, limit, r0_dev, r1_dev);
   UH_CHECK_LAUNCH();
 }
 
 void hy4_scale_rows(bf16* y, const float* w, int rows, int dim, hipStream_t st, const int* r0_dev, const int* r1_dev) {
   if (rows <= 0) return;
-  scale_rows_kernel<<<grid1d(size_t(rows) * dim), 256, 0, st>>>(y, w, rows, dim, r0_dev, r1_dev);
+  if (dim % 8) throw std::runtime_error("hy4_scale_rows: dim % 8");
+  scale_rows_kernel<<<grid1d(size_t(rows) * (dim / 8)), 256, 0, st>>>(y, w, rows, dim, r0_dev, r1_dev);
   UH_CHECK_LAUNCH();
 }
 
@@ -2094,8 +2156,9 @@ void hy4_moe_sum(const bf16* pair_out, const int32_t* pidx, const int* remote0, 
                  const float* remote, bf16* out, int T, int K, int dim, hipStream_t st, const int32_t* row_expert,
                  const uint8_t* mine) {
   if (T <= 0) return;
-  moe_sum_kernel<<<grid1d(size_t(T) * dim), 256, 0, st>>>(pair_out, pidx, remote0, tok2u, remote, out, T, K, dim,
-                                                          row_expert, mine);
+  if (dim % 8) throw std::runtime_error("hy4_moe_sum: dim % 8");
+  moe_sum_kernel<<<grid1d(size_t(T) * (dim / 8)), 256, 0, st>>>(pair_out, pidx, remote0, tok2u, remote, out, T, K, dim,
+                                                                row_expert, mine);
   UH_CHECK_LAUNCH();
 }
 
@@ -2207,9 +2270,11 @@ void hy4_fp8_to_mxfp4(const uint8_t* w, const bf16* s, int kb, int row0, int N, 
   UH_CHECK_LAUNCH();
 }
 
-void hy4_swiglu_clamp2(const bf16* g, const bf16* u, bf16* h, int rows, int I, float limit, hipStream_t st) {
+void hy4_swiglu_clamp2(const bf16* g, const bf16* u, bf16* h, int rows, int I, float limit, hipStream_t st,
+                       const int* r0_dev, const int* r1_dev) {
   if (rows <= 0) return;
-  swiglu_clamp2_kernel<<<grid1d(size_t(rows) * I), 256, 0, st>>>(g, u, h, rows, I, limit);
+  if (I % 8) throw std::runtime_error("hy4_swiglu_clamp2: I % 8");
+  swiglu_clamp2_kernel<<<grid1d(size_t(rows) * (I / 8)), 256, 0, st>>>(g, u, h, rows, I, limit, r0_dev, r1_dev);
   UH_CHECK_LAUNCH();
 }
 

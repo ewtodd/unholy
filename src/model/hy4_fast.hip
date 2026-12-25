@@ -430,7 +430,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
     }
     lin(xa, Lt, 0, g, I);
     lin(xa, Lt, 1, u, I);
-    k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st);
+    k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st, row0_dev, row1_dev);
     lin(eh, I, 2, out, Lt);
     k::hy4_scale_rows(out, rw, P, Lt, st, row0_dev, row1_dev);
     return;
@@ -452,7 +452,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
     if (!k::hy4_wmma_gemv(0, xa, Lt, Lt, tiles, max_tiles, w.gu_w(), reinterpret_cast<const void* const*>(w.gu_s(E)),
                           gu, 2 * I, 2 * I, st, ntiles_dev, nullptr, P / c.n_active))
       k::hy4_fp8_grouped_gemv(xa, Lt, Lt, tiles, max_tiles, w.gu_w(), w.gu_s(E), gu, 2 * I, 2 * I, st, ntiles_dev);
-    k::hy4_swiglu_clamp(gu, eh, P, I, c.swiglu_limit, st);
+    k::hy4_swiglu_clamp(gu, eh, P, I, c.swiglu_limit, st, row0_dev, row1_dev);
     if (!k::hy4_wmma_gemv(0, eh, I, I, tiles, max_tiles, w.dn_w(E), reinterpret_cast<const void* const*>(w.dn_s(E)),
                           out, Lt, Lt, st, ntiles_dev, nullptr, P / c.n_active))
       k::hy4_fp8_grouped_gemv(eh, I, I, tiles, max_tiles, w.dn_w(E), w.dn_s(E), out, Lt, Lt, st, ntiles_dev);
@@ -467,13 +467,13 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
     if (gemv) {
       k::mx_grouped_gemv(xa, Lt, tiles, max_tiles, w.mx_tab(0, 0, E), w.mx_tab(0, 1, E), g, I, I, st, ntiles_dev,
                          w.mx_tab(1, 0, E), w.mx_tab(1, 1, E), u, rows);
-      k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st);
+      k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st, row0_dev, row1_dev);
       k::mx_grouped_gemv(eh, I, tiles, max_tiles, w.mx_tab(2, 0, E), w.mx_tab(2, 1, E), out, Lt, Lt, st, ntiles_dev,
                          nullptr, nullptr, nullptr, rows);
     } else {
       k::mx_grouped_gemm(xa, Lt, tiles, max_tiles, w.mx_tab(0, 0, E), w.mx_tab(0, 1, E), g, I, I, st, ntiles_dev,
                          w.mx_tab(1, 0, E), w.mx_tab(1, 1, E), u, rows);
-      k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st);
+      k::hy4_swiglu_clamp2(g, u, eh, P, I, c.swiglu_limit, st, row0_dev, row1_dev);
       k::mx_grouped_gemm(eh, I, tiles, max_tiles, w.mx_tab(2, 0, E), w.mx_tab(2, 1, E), out, Lt, Lt, st, ntiles_dev,
                          nullptr, nullptr, nullptr, rows);
     }
@@ -481,7 +481,7 @@ void hy4_experts_dev(const Hy4Config& c, const Hy4LayerWeights& w, const uint16_
     return;
   }
   k::hy4_fp8_grouped_gemm(xa, Lt, tiles, max_tiles, w.gu_w(), w.gu_s(E), gu, 2 * I, 2 * I, st, ntiles_dev);
-  k::hy4_swiglu_clamp(gu, eh, P, I, c.swiglu_limit, st);
+  k::hy4_swiglu_clamp(gu, eh, P, I, c.swiglu_limit, st, row0_dev, row1_dev);
   k::hy4_fp8_grouped_gemm(eh, I, tiles, max_tiles, w.dn_w(E), w.dn_s(E), out, Lt, Lt, st, ntiles_dev);
   k::hy4_scale_rows(out, rw, P, Lt, st, row0_dev, row1_dev);
 }

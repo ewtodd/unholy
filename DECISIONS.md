@@ -2232,3 +2232,22 @@ Checked (unholy-curve, base 58663af; docs/bench/perf-hy41-bf16-gemm-2026-12-24.t
   Decode logits (16 rows) max |diff| 0: bit-identical.
 - production flags (APU NVFP4 + expert cache 32 + routing log) at 131k: 84.2 -> 67.5 s (1557 -> 1940 tok/s,
   +24.6%); chunks -21.1%, -25.0%, -15.0%, -20.1%.
+
+## 2026-12-24 — Hy4.1 expert epilogues vectorized and bounded to their own rows (+3.0%, +5.1% prod)
+
+After the GEMM tiling changes, a 32k rocprofv3 trace still had swiglu_clamp at 227 ms + scale_rows 58 ms on the APU
+and moe_sum 124/127 + swiglu 23/25 + scale 11/14 ms per card. All four kernels were scalar bf16 per element, and the
+SwiGLU kernels ran over all P pair rows on both sides: on a card only [0, remote0) are local and on the APU only
+[remote0, P) are remote, so SwiGLU computed 1.6x-2.6x the rows that have data (scale_rows already took the bounds).
+
+- swiglu_clamp_kernel, swiglu_clamp2_kernel, scale_rows_kernel and moe_sum_kernel now process 8 columns per thread
+  with uint4 loads and stores (moe_sum's remote add uses two float4 loads; its pidx order is unchanged), with the
+  same per-element arithmetic, rounding and fp32 accumulation order. Host wrappers require dim/I % 8 and size the
+  grid by the vector count.
+- hy4_swiglu_clamp / hy4_swiglu_clamp2 take r0_dev/r1_dev like hy4_scale_rows; hy4_experts_dev passes its existing
+  row0_dev/row1_dev. The card side computes [0, remote0) and the APU [remote0, P).
+
+Checked (unholy-curve, base bc1dce7; docs/bench/perf-hy41-epilogue-2026-12-24.txt):
+- fp8 experts at 131k, probes 32768/131072: 72.7 -> 70.5 s (1804 -> 1859 tok/s, +3.0%); chunks -2.7% to -3.4%.
+  Decode logits (16 rows) max |diff| 0: bit-identical.
+- production flags (APU NVFP4 + cache 32 + routing log): 68.2 -> 64.9 s (1921 -> 2020 tok/s, +5.1%).
