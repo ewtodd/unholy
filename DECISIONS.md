@@ -2179,3 +2179,36 @@ The per-chunk saving scales with depth as the top-k call does (about 0.3 ms at 6
 call, over 6 sparse layers x 64 blocks per card), so the depth gain is real but modest: the top-k was about
 290 ms of a 3.5 s deep chunk per card, not the whole of its 1.1 s depth growth. The rest is idx_scores compute and
 the attention/KV traffic; profile a deep chunk before the next prefill attempt.
+
+## 2026-12-24 — Hy4.1 grouped expert GEMM at 128 rows / 64-K slabs (+15.6% prefill, +20% with production flags)
+
+A rocprofv3 kernel trace of the 32k prefill curve (after the indexer top-k change) put the APU's fp8_grouped_kernel
+at 2036 ms of a ~2.3 s chunk (82 calls for 41 layers x 2 GEMMs, 24.8 ms each): the largest kernel in the model. Its
+tiles were 64 rows with 32-K slabs, no prefetch, and cooperative dequantization of a 128-column weight slab by all
+threads. mx_moe.hip's gemm (the mxfp4 fast path) uses 128-row tiles and 64-K slabs with the next slab loaded into
+registers while the WMMAs run; this port does the same for both fp8 and NVFP4 grouped GEMMs:
+
+- Tiles up to kMoeTileRows (128) rows (hy4_expert_tile_rows returns 128 for non-mx prefill; moe_dispatch already
+  supported it, and the scratch/remote tile arrays are sized from P / kHy4TileRows so they hold enough).
+- KS = 64 (one fp8 128x128 scale block, or 4 NVFP4 16-value groups per column per slab), sA/sW 128 x 72 uint16
+  each (37 KB LDS), next slab's A and W loads into registers before the WMMAs; lds_barrier() for the two LDS
+  barriers so the gfx12 barrier does not wait for those outstanding global loads (dev.hip.hpp's note).
+- Each thread handles column tid & 127, half tid >> 7 of the K slab: fp8 32 codes (two uint4) and one scale;
+  NVFP4 one uint4 (two 16-value groups) and two scale bytes. Dequantization uses e4m3x4_scaled and e2m1x8_scaled
+  (NVFP4's e4m3 scale x e2m1 products are exact in bf16), rounded with f32_to_bf16 as the oracle does.
+- 8 WMMA row fragments with `i < mtiles` instead of 4 fixed, same k order 0,16,...,K-16 and same per-element math.
+- Dense fp8 linears (64-row tiles) run through the same kernel with mtiles = 4.
+
+Checked (unholy-curve, base dc0808c, logs in /work/runs/2026-12-24-hy41-grouped-gemm-ab and -prod-ab):
+- fp8 experts, ctx 131072, probes 32768/131072: 102.9 -> 89.0 s (1274 -> 1473 tok/s, +15.6%); per chunk 32k
+  2312 -> 2151 ms (-7.0%), 65k 3110 -> 2713 (-12.8%), 98k 3157 -> 2756 (-12.7%), 131k 2449 -> 2236 (-8.7%).
+  Decode logits (16 rows) max |diff| 0: bit-identical.
+- production flags (--apu-experts-gguf SPARK-4Bit --expert-cache 32 --routing-log), ctx 131072: 100.8 -> 84.0 s
+  (1300 -> 1561 tok/s, +20.1%); per chunk -9.5%, -15.9%, -19.0%, -12.5%. With the expert cache, logits are not
+  comparable run to run (two runs of the same binary differed by KL 7.2e-3, top-1 93.75%: swaps depend on
+  timing); without the cache, NVFP4 at ctx 32768 dropped 25.5 -> 21.1 s (+21%) and was bit-identical (max |diff| 0).
+- To verify the check caught real placement churn and not a kernel bug, both repeats were run: same binary with
+  the cache differed, NVFP4 without the cache matched exactly on both builds.
+
+Profiled after the change the next targets are the cards' dense bf16 GEMMs (bf16_kernel, ~850 ms per card per
+32k chunk) and the separate swiglu_clamp/scale_rows kernels (285 ms of the APU's chunk).

@@ -419,7 +419,7 @@ size_t hy4_expert_bytes(const Hy4Config& c, Hy4ExpertFormat f) {
 }
 
 int hy4_expert_tile_rows(bool mx, int tokens) {
-  if (!mx) return tokens <= kHy4GemvTokens ? k::kHy4GemvRows : k::kHy4TileRows;
+  if (!mx) return tokens <= kHy4GemvTokens ? k::kHy4GemvRows : k::kMoeTileRows;
   return k::mx_use_gemv(tokens) ? k::kMxGemvTileRows : k::kMoeTileRows;
 }
 

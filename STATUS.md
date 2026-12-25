@@ -164,7 +164,12 @@ Indexer top-k (2026-12-24, `docs/bench/perf-hy41-indexer-2026-12-24.txt`): `hy4_
 pooled-group selection (12-bit histogram, ordered compaction, bitonic sort; 2.4-4.1x faster at 16k-524k, bit-exact
 in `unholy-hy4-topk-test`) and `idx_scores_kernel` stages a 64-key tile once per block. A/B against `8a22c978`:
 524k curve 443.8 -> 436.8 s (1181 -> 1200 tok/s, +1.6%), deep chunks 2.9-5.4% shorter, decode logits bit-identical
-at 32k/131k/262k. Not committed yet.
+at 32k/131k/262k. Committed as `dc0808c`.
+
+Grouped expert GEMM (2026-12-24, `docs/bench/perf-hy41-grouped-gemm-2026-12-24.txt`): 128-row tiles and 64-K
+prefetched slabs in `fp8_grouped_kernel` (both fp8 and NVFP4). 131k curve 1274 -> 1473 tok/s (+15.6%, bit-identical);
+production flags (APU NVFP4 + cache) 1300 -> 1561 tok/s (+20.1%). It was the largest kernel in a 32k trace (2036 ms
+of a 2.3 s chunk on the APU).
 
 Open items:
 
@@ -199,10 +204,13 @@ traces, not new measurements, except where a number is quoted from `docs/bench/`
   `idx_scores_kernel` now shares each 64-key pooled tile across the pass's queries. Measured: 524k curve +1.6%
   overall, deep chunks 2.9-5.4% shorter, logits bit-identical (see the Hy4.1 section). The audit's estimate that
   indexer scores + top-k were the whole ~1.1 s depth growth was too high: top-k was ~290 ms per 3.5 s deep chunk
-  per card, and idx_scores compute remains, so profile a deep chunk before the next attempt there. Next:
-  upgrade `fp8_grouped_kernel` (`src/kernels/hy4.hip`) to the `mx_moe.hip` tiling and fuse the gather / SwiGLU /
-  scale epilogues. Served-only prefill loses time to 262k sub-100 B Engram `pread`s per 2048-token step
-  (`src/model/hy4.hip:1077-1102`) competing with BF16 expert-cache fills on `/scratch`.
+ per card, and idx_scores compute remains, so profile a deep chunk before the next attempt there. Done 2026-12-24
+ (second step): `fp8_grouped_kernel` now uses 128-row tiles and 64-K prefetched slabs (mx_moe tiling; profile had
+ it at 2036 ms of a 2.3 s chunk on the APU). Measured: 131k curve 1274 -> 1473 tok/s (+15.6%, bit-identical);
+ production NVFP4/cache flags 1300 -> 1561 tok/s (+20.1%) (see `docs/bench/perf-hy41-grouped-gemm-2026-12-24.txt`).
+ Next: the cards' dense bf16 `bf16_kernel` (~850 ms/card/32k chunk) and fusing the SwiGLU / scale epilogues
+ (285 ms of the APU's chunk). Served-only prefill loses time to 262k sub-100 B Engram `pread`s per 2048-token step
+ (`src/model/hy4.hip:1077-1102`) competing with BF16 expert-cache fills on `/scratch`.
 - **Hy4.1 decode.** `draft()` (`src/engine/hy4_resident.hip:1320-1365`) puts the whole DFly2.1 compute behind the
   `drafted_` event that gates card 1's next step (`:1294`) and blocks the host; splitting the shared-state
   dependency from the drafter compute should hide 5-7 ms/step. Verify rows still scale APU bytes

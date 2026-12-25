@@ -1,0 +1,33 @@
+Hy4.1 grouped expert GEMM tiling, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Change: fp8_grouped_kernel (kernels/hy4.hip) now holds tiles of up to kMoeTileRows (128) rows instead of 64, reads
+64-K slabs (one fp8 scale block) with the next slab's loads in registers during the WMMAs (lds_barrier separates LDS
+from the outstanding global loads), and has each thread dequantize one column's half of the slab (NVFP4: two 16-value
+groups). Same per-element arithmetic and k order as before. Expert routing tiles for non-mx prefill are 128 rows
+(model/hy4.hip hy4_expert_tile_rows), halving the number of weight reads per expert on the cards and the APU.
+Why: a rocprofv3 kernel trace of a 32k curve (new top-k build) showed fp8_grouped_kernel<0> at 2036 ms of a 2.3 s
+chunk on the APU (82 calls), and the cards' dense bf16 GEMMs at ~850 ms each; see the profile note below.
+
+A/B on unholy-curve: base = dc0808c, new = dc0808c + this change. Logs under /work/runs/2026-12-24-hy41-grouped-gemm-*
+fp8 experts (no GGUF), ctx 131072, chunk 4096, probes 32768,131072, decode-steps 8:
+  base 131064 tokens in 102.9 s (1274 tok/s); new 89.0 s (1473 tok/s): +15.6%.
+  chunks (base -> new ms): 32768 2312->2151 (-7.0%), 65544 3110->2713 (-12.8%), 98312 3157->2756 (-12.7%),
+  131072 2449->2236 (-8.7%).  decode logits, 16 rows: max |diff| 0, KL 0, top-1 1.0000 (bit-identical).
+production flags (--apu-experts-gguf SPARK-4Bit, --expert-cache 32, --routing-log), ctx 131072:
+  base 131064 tokens in 100.8 s (1300 tok/s); new 84.0 s (1561 tok/s): +20.1%.
+  chunks: 32768 2355->2132 (-9.5%), 65544 2946->2478 (-15.9%), 98312 2950->2390 (-19.0%),
+  131072 2469->2161 (-12.5%).  decode median 66.8/66.9 ms at 32k, 74.8/72.3 at 131k (noise).
+  (Logits with the expert cache are not comparable run to run: two runs of the same binary differed by KL 7.2e-3,
+  top-1 93.75%, because the cache's swaps depend on timing. Without the cache, NVFP4 A/B at ctx 32768, probes
+  32768: base 25.5 s (1284 tok/s) -> new 21.1 s (1550 tok/s), +21%, decode logits max |diff| 0.)
+  Note the 32k curve single-run prefill averages include the probe and start-up; the per-chunk times above are the
+  steady figures.
+
+Profile (rocprofv3 --kernel-trace, new top-k build, 32k curve, 8 chunks, tools/box/trace-summary.py):
+  APU (dev 2): fp8_grouped_kernel<0> 2036 ms/step (82 calls, 24.8 ms each), swiglu_clamp 227, scale_rows 58,
+               remote_partial 31, gather_remote 25; ~97.9% busy, 3675 ms/step in streamOpsWait.
+  card 0: bf16_kernel<unsigned short> 854, mla_attn (32+64 heads) 516, fp8_grouped_kernel<0> 190, moe_sum 124,
+          ihc_fused 96, copy_remote_tokens 40, swiglu_clamp 23, pack_q 21, gather_rows 15, hy4_topk 8, idx_scores 6.
+  card 1: bf16_kernel 826, mla_attn 513, fp8_grouped_kernel<0> 237, moe_sum 127, ihc_fused 98, ... hy4_topk 8,
+          idx_scores 6.
+  Next targets visible there: the cards' dense bf16 GEMMs (~850 ms each) and the separate swiglu/scale kernels
+  (285 ms on the APU); the indexer is tiny at 32k and grows with depth.

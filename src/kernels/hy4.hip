@@ -1311,25 +1311,14 @@ __device__ __forceinline__ int c_row(int i, int e, int lane) {
 #endif
 }
 
-constexpr int BM = kHy4TileRows, BN = 128, GNT = 256;
+constexpr int BM = kMoeTileRows, BN = 128, GNT = 256, KS = 64, STR = KS + 8;
 
 // gemm_wmma.hip's bf16_kernel with the weights e4m3 x bf16 block scales (dequantized to bf16 as the oracle does) and
-// the rows of one expert tile per blockIdx.y.
+// the rows of one expert tile per blockIdx.y. Tiles hold up to kMoeTileRows rows; blocks 64-K slabs (one scale
+// block), the next slab's loads in flight while the WMMAs run (as mx_moe.hip's gemm), and a wave's lane dequantizes
+// its own column's slice. Same per-element arithmetic and k order as before (bit-identical).
 // The NVFP4 scale byte (unsigned e4m3; 0 and 0x7f mean zero, as ggml_ue4m3_to_fp32).
 __device__ __forceinline__ float ue4m3_to_f32(uint8_t x) { return x == 0 || x == 0x7f ? 0.0f : e4m3_to_f32(x & 0x7f); }
-
-// Eight consecutive weights k .. k + 7 (k % 8 == 0) of NVFP4 row `row` (codes [N][K / 2], scales [N][K / 16]; within
-// each 16-value group byte j holds values j (low nibble) and j + 8): their bf16 values, exact, packed in pairs.
-__device__ __forceinline__ uint4 nvfp4_eight(const uint8_t* W, const uint8_t* S, size_t row, int K, int k) {
-  const uint2 raw = *reinterpret_cast<const uint2*>(W + row * (K / 2) + (k / 16) * 8);
-  const float s = ue4m3_to_f32(S[row * (K / 16) + k / 16]);
-  const int sh = (k & 8) ? 4 : 0;
-  float f[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) f[j] = e2m1_to_f32(((j < 4 ? raw.x >> (8 * j) : raw.y >> (8 * (j - 4))) >> sh) & 15u) * s;
-  const auto pair = [&](int j) { return uint32_t(f32_to_bf16(f[j])) | (uint32_t(f32_to_bf16(f[j + 1])) << 16); };
-  return uint4{pair(0), pair(2), pair(4), pair(6)};
-}
 
 // kFmt 0: e4m3 [N][K] with bf16 128x128 scales (s_tab -> bf16); 1: NVFP4 (s_tab -> uint8 [N][K / 16]).
 template <int kFmt>
@@ -1344,74 +1333,129 @@ __global__ __launch_bounds__(GNT) void fp8_grouped_kernel(const bf16* __restrict
   const uint8_t* W = w_tab[tile.expert];
   const void* Sv = s_tab[tile.expert];
   if (!W || tile.rows <= 0) return;
-  constexpr int KS = 32, STR = KS + 8;
   __shared__ alignas(16) uint16_t sA[BM * STR];
   __shared__ alignas(16) uint16_t sW[BN * STR];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-  const int n0 = blockIdx.x * BN, M = tile.rows;
+  const int n0 = blockIdx.x * BN, M = tile.rows, kb = K / 128;
+  const int mtiles = (M + 15) >> 4;
   const bf16* Ag = A + size_t(tile.row0) * K;
-  const int kb = K / 128;
-  float8_t acc[4];
-  for (int i = 0; i < 4; ++i)
+  float8_t acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+#pragma unroll
     for (int e = 0; e < 8; ++e) acc[i][e] = 0.0f;
-  for (int k0 = 0; k0 < K; k0 += KS) {
-    {
-      const int r = tid >> 2, c = (tid & 3) * 8;
-      uint4 v = {0, 0, 0, 0};
-      if (r < M) v = *reinterpret_cast<const uint4*>(Ag + size_t(r) * K + k0 + c);
-      *reinterpret_cast<uint4*>(&sA[r * STR + c]) = v;
+  // This thread's slab registers: 4 chunks of the A slab (128 rows x 64 K = 1024 uint4 over 256 threads), and
+  // its column's slice of the weight slab (thread tid: column tid & 127, half tid >> 7 of the 64 K).
+  uint4 ra[4];
+  uint4 wr[2];
+  uint16_t wsc2 = 0;
+  float wsc = 0.0f;
+  const int wcol = tid & 127, whalf = tid >> 7;
+  const auto load_slab = [&](int k0) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * GNT, r = idx >> 3, c = (idx & 7) * 8;
+      ra[q] = r < M ? *reinterpret_cast<const uint4*>(Ag + size_t(r) * K + k0 + c) : uint4{0, 0, 0, 0};
     }
-    for (int it = tid; it < BN * 4; it += GNT) {
-      const int r = it >> 2, c = (it & 3) * 8;
-      uint4 vals = {0, 0, 0, 0};
-      if (n0 + r < N) {
-        const size_t row = n0 + r;
-        if constexpr (kFmt == 1) {
-          vals = nvfp4_eight(W, static_cast<const uint8_t*>(Sv), row, K, k0 + c);
-        } else {
-          const bf16* S = static_cast<const bf16*>(Sv);
-          const uint2 raw = *reinterpret_cast<const uint2*>(W + row * K + k0 + c);
-          const float s = bf16_to_f32(S[(row / 128) * kb + (k0 + c) / 128]);
-          float f[8];
-          e4m3x4_to_f32(raw.x, f);
-          e4m3x4_to_f32(raw.y, f + 4);
-          const auto pair = [&](int j) {
-            return uint32_t(f32_to_bf16(f[j] * s)) | (uint32_t(f32_to_bf16(f[j + 1] * s)) << 16);
-          };
-          vals = uint4{pair(0), pair(2), pair(4), pair(6)};
+    const int cn = n0 + wcol;
+    wr[0] = wr[1] = uint4{0, 0, 0, 0};
+    wsc = 0.0f;
+    wsc2 = 0;
+    if (cn < N) {
+      if constexpr (kFmt == 1) {
+        wr[0] = *reinterpret_cast<const uint4*>(W + size_t(cn) * (K / 2) + k0 / 2 + whalf * 16);
+        wsc2 = *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(Sv) + size_t(cn) * (K / 16) + k0 / 16 +
+                                                  whalf * 2);
+      } else {
+        const int c0 = k0 + whalf * 32;
+        wr[0] = *reinterpret_cast<const uint4*>(W + size_t(cn) * K + c0);
+        wr[1] = *reinterpret_cast<const uint4*>(W + size_t(cn) * K + c0 + 16);
+        wsc = bf16_to_f32(static_cast<const bf16*>(Sv)[size_t(cn / 128) * kb + k0 / 128]);
+      }
+    }
+  };
+  // The slab's registers -> sW (bf16 e4m3 x bf16 scale as the oracle rounds it; NVFP4's products are exact in bf16).
+  const auto store_slab = [&]() {
+    uint16_t* dst = &sW[wcol * STR + whalf * 32];
+    if constexpr (kFmt == 1) {
+      const uint32_t raw[4] = {wr[0].x, wr[0].y, wr[0].z, wr[0].w};
+      const uint32_t sc[2] = {uint32_t(wsc2 & 0xff), uint32_t(wsc2 >> 8)};
+#pragma unroll
+      for (int g = 0; g < 2; ++g) {
+        const float s = ue4m3_to_f32(uint8_t(sc[g]));
+        float f[16];
+        e2m1x8_scaled(raw[2 * g], s, f, f + 8);
+        e2m1x8_scaled(raw[2 * g + 1], s, f + 4, f + 12);
+        uint32_t o[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          o[j] = uint32_t(f32_to_bf16(f[2 * j])) | (uint32_t(f32_to_bf16(f[2 * j + 1])) << 16);
+        *reinterpret_cast<uint4*>(dst + g * 16) = uint4{o[0], o[1], o[2], o[3]};
+        *reinterpret_cast<uint4*>(dst + g * 16 + 8) = uint4{o[4], o[5], o[6], o[7]};
+      }
+    } else {
+      uint32_t o[16];
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        const uint32_t raw[4] = {wr[q].x, wr[q].y, wr[q].z, wr[q].w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          float f[4];
+          e4m3x4_scaled(raw[i], wsc, f);
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int a = q * 8 + i * 2 + j;
+            o[a] = uint32_t(f32_to_bf16(f[2 * j])) | (uint32_t(f32_to_bf16(f[2 * j + 1])) << 16);
+          }
         }
       }
-      *reinterpret_cast<uint4*>(&sW[r * STR + c]) = vals;
+#pragma unroll
+      for (int q = 0; q < 4; ++q)
+        *reinterpret_cast<uint4*>(dst + q * 8) = uint4{o[4 * q], o[4 * q + 1], o[4 * q + 2], o[4 * q + 3]};
     }
-    __syncthreads();
+  };
+  load_slab(0);
+  for (int k0 = 0; k0 < K; k0 += KS) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * GNT, r = idx >> 3, c = (idx & 7) * 8;
+      *reinterpret_cast<uint4*>(&sA[r * STR + c]) = ra[q];
+    }
+    store_slab();
+    if (k0 + KS < K) load_slab(k0 + KS);
+    lds_barrier();  // sA/sW visible; the next slab's global loads stay in flight
 #pragma unroll
     for (int kk = 0; kk < KS; kk += 16) {
 #if defined(UH_GFX12)
       const int ko = kk + (lane >> 4) * 8;
       const bf16x8_t bfv = *reinterpret_cast<const bf16x8_t*>(&sW[(wave * 16 + (lane & 15)) * STR + ko]);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const bf16x8_t afv = *reinterpret_cast<const bf16x8_t*>(&sA[(i * 16 + (lane & 15)) * STR + ko]);
-        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(afv, bfv, acc[i]);
-      }
+      for (int i = 0; i < 8; ++i)
+        if (i < mtiles) {
+          const bf16x8_t afv = *reinterpret_cast<const bf16x8_t*>(&sA[(i * 16 + (lane & 15)) * STR + ko]);
+          acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(afv, bfv, acc[i]);
+        }
 #else
       const uint16_t* pb = &sW[(wave * 16 + (lane & 15)) * STR + kk];
       const bf16x8_t b0 = *reinterpret_cast<const bf16x8_t*>(pb), b1 = *reinterpret_cast<const bf16x8_t*>(pb + 8);
       const bf16x16_t bfv = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const uint16_t* pa = &sA[(i * 16 + (lane & 15)) * STR + kk];
-        const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(pa), a1 = *reinterpret_cast<const bf16x8_t*>(pa + 8);
-        const bf16x16_t afv = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(afv, bfv, acc[i]);
-      }
+      for (int i = 0; i < 8; ++i)
+        if (i < mtiles) {
+          const uint16_t* pa = &sA[(i * 16 + (lane & 15)) * STR + kk];
+          const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(pa), a1 = *reinterpret_cast<const bf16x8_t*>(pa + 8);
+          const bf16x16_t afv = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+          acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(afv, bfv, acc[i]);
+        }
 #endif
     }
-    __syncthreads();
+    lds_barrier();  // before the next slab's stores overwrite sA/sW
   }
   const int n = n0 + wave * 16 + (lane & 15);
   if (n < N)
-    for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int m = c_row(i, e, lane);
         if (m < M) C[size_t(tile.row0 + m) * ldc + n] = f32_to_bf16(acc[i][e]);
