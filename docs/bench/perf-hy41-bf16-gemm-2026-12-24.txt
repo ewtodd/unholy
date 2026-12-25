@@ -1,0 +1,19 @@
+Hy4.1 dense bf16 GEMM tiling, 2026-12-24, son-of-anton (2x R9700 + Strix Halo APU).
+Change: kernels/gemm_wmma.hip bf16_kernel (the dense bf16 linear GEMMs: attention projections, shared expert, head)
+now uses 128-row tiles, 64-K slabs with the next slab loaded into registers during the WMMAs (lds_barrier keeps the
+gfx12 barrier off the global loads) and one thread per column-half of the slab, same k order and per-element math as
+the 64 x 32 kernel. A rocprofv3 trace of the 32k curve put bf16_kernel<unsigned short> at 854/826 ms per card per
+chunk (227 calls); the kernel's 64-row tiles re-read each weight matrix once per 64 rows.
+
+A/B on unholy-curve: base = 58663af, new = 58663af + this change. Logs in /work/runs/2026-12-24-hy41-bf16-gemm-ab
+(fp8 experts) and -prod-ab (production flags). 131k context, 4096-token chunks, probes 32768,131072, decode 8.
+fp8 experts (no GGUF):
+  base 131064 tokens in 89.0 s (1473 tok/s); new 72.7 s (1804 tok/s): +22.5%.
+  chunks (base -> new ms): 32768 2129->1681 (-21.0%), 65544 2669->2197 (-17.7%), 98312 2764->2243 (-18.9%),
+  131072 2236->1785 (-20.2%).  decode logits, 16 rows: max |diff| 0, KL 0, top-1 1.0000 (bit-identical).
+production flags (--apu-experts-gguf SPARK-4Bit --expert-cache 32 --routing-log):
+  base 131064 tokens in 84.2 s (1557 tok/s); new 67.5 s (1940 tok/s): +24.6%.
+  chunks: 32768 2108->1663 (-21.1%), 65544 2640->1980 (-25.0%), 98312 2394->2035 (-15.0%),
+  131072 2159->1725 (-20.1%).  decode median 70.9/69.6 ms at 32k, 73.7/72.3 at 131k (noise).
+  (Expert-cache logits vary between runs by placement as noted in perf-hy41-grouped-gemm-2026-12-24.txt; the
+  bit-identity check is the no-cache fp8 run above, which exercises every dense bf16 GEMM in all 42 layers.)

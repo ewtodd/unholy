@@ -30,7 +30,7 @@ typedef float float8_t __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x8_t __attribute__((ext_vector_type(8)));
 typedef __bf16 bf16x16_t __attribute__((ext_vector_type(16)));
 
-constexpr int BM = 64, BN = 128, NT = 256;
+constexpr int BM = 128, BN = 128, NT = 256, KS = 64, STR = KS + 8;
 
 __device__ __forceinline__ int c_row(int i, int e, int lane) {
 #if defined(UH_GFX12)
@@ -42,69 +42,87 @@ __device__ __forceinline__ int c_row(int i, int e, int lane) {
 
 // ---- bf16 x bf16 ----
 // Grouped (blockIdx.z = g): A row m of group g at A + (m * a_rows_stride + g * a_group_stride), W rows
-// g * N + n, C at C + m * ldc + g * c_group_stride.
+// g * N + n, C at C + m * ldc + g * c_group_stride. Tiles of up to BM rows x BN columns, 64-K slabs with the next
+// slab's loads in registers during the WMMAs (lds_barrier keeps gfx12's barrier from waiting on global loads), each
+// thread staging one column's half of the slab. Same k order and per-element arithmetic as the 64 x 32 kernel.
 template <typename TOut>
 __global__ __launch_bounds__(NT) void bf16_kernel(const bf16* __restrict__ A, int lda, size_t a_group,
                                                   const bf16* __restrict__ W, TOut* __restrict__ C, int ldc,
                                                   size_t c_group, int M, int N, int K) {
 #if defined(UH_GFX12) || defined(UH_GFX11)
-  constexpr int KS = 32, STR = KS + 8;
   __shared__ alignas(16) uint16_t sA[BM * STR];
   __shared__ alignas(16) uint16_t sW[BN * STR];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, g = blockIdx.z;
-  const bf16* Ag = A + size_t(g) * a_group;
-  const size_t wrow0 = size_t(g) * N;
-  float8_t acc[4];
-  for (int i = 0; i < 4; ++i)
+  const int mtiles = (min(BM, M - m0) + 15) >> 4;
+  const bf16* Ag = A + size_t(g) * a_group + size_t(m0) * lda;
+  const size_t wrow0 = size_t(g) * N + n0;
+  float8_t acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+#pragma unroll
     for (int e = 0; e < 8; ++e) acc[i][e] = 0.0f;
+  const int wcol = tid & 127, whalf = tid >> 7;
+  uint4 ra[4], rw[4];
+  const auto load_slab = [&](int k0) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * NT, r = idx >> 3, c = (idx & 7) * 8;
+      ra[q] = m0 + r < M && k0 + c < K ? *reinterpret_cast<const uint4*>(Ag + size_t(r) * lda + k0 + c)
+                                       : uint4{0, 0, 0, 0};
+    }
+    const int c0 = k0 + whalf * 32;
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      rw[q] = n0 + wcol < N && c0 + q * 8 < K ? *reinterpret_cast<const uint4*>(W + (wrow0 + wcol) * K + c0 + q * 8)
+                                               : uint4{0, 0, 0, 0};
+  };
+  load_slab(0);
   for (int k0 = 0; k0 < K; k0 += KS) {
-    {  // A: 64 x 32, 8 per thread
-      const int r = tid >> 2, c = (tid & 3) * 8;
-      uint4 v = {0, 0, 0, 0};
-      if (m0 + r < M) v = *reinterpret_cast<const uint4*>(Ag + size_t(m0 + r) * lda + k0 + c);
-      *reinterpret_cast<uint4*>(&sA[r * STR + c]) = v;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int idx = tid + q * NT, r = idx >> 3, c = (idx & 7) * 8;
+      *reinterpret_cast<uint4*>(&sA[r * STR + c]) = ra[q];
     }
-    for (int idx = tid; idx < BN * 4; idx += NT) {  // W: 128 x 32, 8 per item
-      const int r = idx >> 2, c = (idx & 3) * 8;
-      // Kept in registers (a local array here was spilled to scratch).
-      uint4 vals = {0, 0, 0, 0};
-      if (n0 + r < N) {
-        const size_t row = wrow0 + n0 + r;
-        vals = *reinterpret_cast<const uint4*>(W + row * K + k0 + c);
-      }
-      *reinterpret_cast<uint4*>(&sW[r * STR + c]) = vals;
-    }
-    __syncthreads();
+    uint16_t* dst = &sW[wcol * STR + whalf * 32];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) *reinterpret_cast<uint4*>(dst + q * 8) = rw[q];
+    if (k0 + KS < K) load_slab(k0 + KS);
+    lds_barrier();
 #pragma unroll
     for (int kk = 0; kk < KS; kk += 16) {
 #if defined(UH_GFX12)
       const int ko = kk + (lane >> 4) * 8;
       const bf16x8_t bfv = *reinterpret_cast<const bf16x8_t*>(&sW[(wave * 16 + (lane & 15)) * STR + ko]);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const bf16x8_t afv = *reinterpret_cast<const bf16x8_t*>(&sA[(i * 16 + (lane & 15)) * STR + ko]);
-        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(afv, bfv, acc[i]);
-      }
+      for (int i = 0; i < 8; ++i)
+        if (i < mtiles) {
+          const bf16x8_t afv = *reinterpret_cast<const bf16x8_t*>(&sA[(i * 16 + (lane & 15)) * STR + ko]);
+          acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(afv, bfv, acc[i]);
+        }
 #else
       const uint16_t* pb = &sW[(wave * 16 + (lane & 15)) * STR + kk];
       const bf16x8_t b0 = *reinterpret_cast<const bf16x8_t*>(pb), b1 = *reinterpret_cast<const bf16x8_t*>(pb + 8);
       const bf16x16_t bfv = __builtin_shufflevector(b0, b1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const uint16_t* pa = &sA[(i * 16 + (lane & 15)) * STR + kk];
-        const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(pa), a1 = *reinterpret_cast<const bf16x8_t*>(pa + 8);
-        const bf16x16_t afv = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(afv, bfv, acc[i]);
-      }
+      for (int i = 0; i < 8; ++i)
+        if (i < mtiles) {
+          const uint16_t* pa = &sA[(i * 16 + (lane & 15)) * STR + kk];
+          const bf16x8_t a0 = *reinterpret_cast<const bf16x8_t*>(pa), a1 = *reinterpret_cast<const bf16x8_t*>(pa + 8);
+          const bf16x16_t afv = __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+          acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(afv, bfv, acc[i]);
+        }
 #endif
     }
-    __syncthreads();
+    lds_barrier();
   }
   const int n = n0 + wave * 16 + (lane & 15);
   TOut* Cg = C + size_t(g) * c_group;
   if (n < N)
-    for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (i >= mtiles) break;
+#pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int m = m0 + c_row(i, e, lane);
         if (m < M) {
@@ -112,6 +130,7 @@ __global__ __launch_bounds__(NT) void bf16_kernel(const bf16* __restrict__ A, in
           else Cg[size_t(m) * ldc + n] = acc[i][e];
         }
       }
+    }
 #endif
 }
 

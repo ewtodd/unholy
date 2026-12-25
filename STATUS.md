@@ -171,6 +171,10 @@ prefetched slabs in `fp8_grouped_kernel` (both fp8 and NVFP4). 131k curve 1274 -
 production flags (APU NVFP4 + cache) 1300 -> 1561 tok/s (+20.1%). It was the largest kernel in a 32k trace (2036 ms
 of a 2.3 s chunk on the APU).
 
+Dense bf16 GEMM (2026-12-24, `docs/bench/perf-hy41-bf16-gemm-2026-12-24.txt`): 128-row tiles and 64-K prefetched
+slabs in `bf16_kernel` (the cards' dense projections, ~850 ms per card per 32k chunk in the trace). 131k curve
+1473 -> 1804 tok/s (+22.5%, bit-identical); production flags 1557 -> 1940 tok/s (+24.6%).
+
 Open items:
 
 - [x] The `/etc/nixos` Hy4.1 changes are deployed; `hy4.1` llm-mode serves `hy4.1-flash` from binary `8a22c978`.

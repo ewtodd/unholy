@@ -2212,3 +2212,23 @@ Checked (unholy-curve, base dc0808c, logs in /work/runs/2026-12-24-hy41-grouped-
 
 Profiled after the change the next targets are the cards' dense bf16 GEMMs (bf16_kernel, ~850 ms per card per
 32k chunk) and the separate swiglu_clamp/scale_rows kernels (285 ms of the APU's chunk).
+
+## 2026-12-24 — Hy4.1 dense bf16 GEMM at 128 rows / 64-K slabs (+22.5% prefill, +24.6% with production flags)
+
+After the grouped expert GEMM and indexer top-k changes, a rocprofv3 kernel trace of the 32k curve showed the cards'
+dense bf16 GEMMs (bf16_kernel, 227 calls per chunk) at 854 ms on card 0 and 826 ms on card 1, the largest kernel on
+the cards. It shared the old grouped kernel's shape: 64-row x 128-column tiles, KS=32, no prefetch, cooperative
+loads. Each 64-row tile re-reads the whole weight matrix; with 128-row tiles the weight traffic halves.
+
+bf16_kernel (kernels/gemm_wmma.hip) now uses BM = 128, KS = 64 with the next slab's A and W loads in registers during
+the WMMAs and lds_barrier for the two LDS barriers (the gfx12 barrier no longer waits on those loads), one thread per
+column-half of the slab (thread tid: column tid & 127, half tid >> 7, 4 uint4 each), and 8 WMMA row fragments with
+i < mtiles. K % 32 shapes are zero-padded in the last slab (adding zero products leaves the fp32 accumulator
+unchanged). Same k order and per-element arithmetic as before. The skinny M <= 64 path is unchanged.
+
+Checked (unholy-curve, base 58663af; docs/bench/perf-hy41-bf16-gemm-2026-12-24.txt):
+- fp8 experts at 131k, probes 32768/131072: 89.0 -> 72.7 s (1473 -> 1804 tok/s, +22.5%); chunks 32k 2129 -> 1681
+  ms (-21.0%), 65k 2669 -> 2197 (-17.7%), 98k 2764 -> 2243 (-18.9%), 131k 2236 -> 1785 (-20.2%).
+  Decode logits (16 rows) max |diff| 0: bit-identical.
+- production flags (APU NVFP4 + expert cache 32 + routing log) at 131k: 84.2 -> 67.5 s (1557 -> 1940 tok/s,
+  +24.6%); chunks -21.1%, -25.0%, -15.0%, -20.1%.
